@@ -231,7 +231,19 @@ describe('XAUUSD_EMA50_PULLBACK_TREND_V1', () => {
 
   test('symbolCustom backtest runner can execute the logic without paper/live services', async () => {
     const logic = new XauusdEma50PullbackTrendV1();
-    const candles = buildPullbackCandles({ direction: 'BUY' });
+    const signalCandles = buildPullbackCandles({ direction: 'BUY' });
+    const lastSignalCandle = signalCandles[signalCandles.length - 1];
+    const nextOpen = lastSignalCandle.close;
+    const candles = [...signalCandles, {
+      time: new Date(Date.parse(lastSignalCandle.time) + 30 * 60 * 1000).toISOString(),
+      open: nextOpen,
+      high: nextOpen + 1,
+      low: nextOpen - 1,
+      close: nextOpen,
+      volume: 100,
+      tickVolume: 100,
+      spread: 20,
+    }];
 
     const result = await runSymbolCustomBacktestSimulation({
       symbolCustom: {

@@ -25,6 +25,8 @@
 10. [常见 MT5 错误](#10-常见-mt5-错误)
 11. [开发注意事项](#11-开发注意事项)
 12. [Troubleshooting](#12-troubleshooting)
+13. [SymbolCustom: XAUUSD EMA50 Pullback Trend V1](#symbolcustom-xauusd-ema50-pullback-trend-v1)
+14. [SymbolCustom: XAUUSD Volume Profile Strategy V1](#symbolcustom-xauusd-volume-profile-strategy-v1)
 
 ---
 
@@ -609,6 +611,7 @@ POST /api/backtest
 - **新功能默认关闭**：任何能影响真实账户行为的开关（自动平仓、自动加仓、自动改 SL/TP）默认必须 `false`，要显式 opt-in。看 `tradeManagementConfig.js` 的写法。
 - **live trading 改动要保守**：改 `tradeExecutor` / `riskManager` / `strategyDailyStopService` 之前先想 worst case；先 paper / backtest 验证。
 - **backtest 与 live sizing 一致**：lot 计算、commission、swap、stops level 不能两边规则不同，否则回测白做。共享 `src/utils/instrumentValuation.js` 和 `src/utils/backtestCostModel.js`。
+- **SymbolCustom 也必须走真实 broker sizing**：新增 SymbolCustom 前，先在 `src/config/instruments.js` 为对应 symbol 配好 `minLot`、`lotStep`、`contractSize`、`pipSize`、`pipValue`。SymbolCustom backtest 默认启用 Aggressive Min-Lot Mode：理论手数低于 broker 最小手数时仍按 `minLot` 开仓，并在交易明细里记录 `theoreticalLotSize`、`aggressiveMinLotApplied`、`requestedRiskAmount`、`plannedRiskAmount`。
 - **positionMonitor 必须容错**：单次扫描里某个仓位计算出错，绝不能让整个 monitor loop 挂掉。所有 per-position 逻辑包 try/catch，保证下一个仓位还能扫。
 - **所有交易动作要写 audit log**：开单 / 改单 / 部分平 / 全平 / 风控阻断 → `auditService.{orderPlaced,orderClosed,positionManaged,riskBlocked}`，不写 audit 出问题没法复盘。
 - **所有自动操作必须可配置**：partial close ratio、trailing distance、breakeven trigger、early adverse R 阈值都从 policy 拿，不要硬编码到代码里。
@@ -693,6 +696,320 @@ Get-NetTCPConnection -LocalPort 5000 -State Listen | ForEach-Object { Get-Proces
 - 单笔 lot 超 `symbol_info.volume_max` → 拆单。
 - 同 symbol 仓位数量到了 `MAX_POSITIONS_PER_SYMBOL` → 等其它仓位关闭或调高上限（小心！）。
 - broker 账户级别 volume 限制 → 联系 broker 升级。
+
+---
+
+## SymbolCustom: XAUUSD EMA50 Pullback Trend V1
+
+新增的 XAUUSD 专用品种策略逻辑：
+
+`XAUUSD_EMA50_PULLBACK_TREND_V1`
+
+它位于：
+
+- `src/symbolCustom/logics/XauusdEma50PullbackTrendV1.js`
+- `src/symbolCustom/registry.js`
+- `src/config/defaultSymbolCustoms.js`
+
+### 策略原理
+
+该逻辑来自最近一年 XAUUSD M30 结构分析：黄金 M30 更偏趋势延续，而不是纯震荡反转。因此策略只在主趋势方向寻找回踩后的再启动。
+
+核心规则：
+
+- 使用 `EMA200` 判断主趋势。
+- 使用 `EMA50` 判断趋势中的动态支撑 / 阻力。
+- 最近 `4` 根 M30 必须回踩或触碰 `EMA50`。
+- 多头要求价格重新收回 `EMA20`，且 `RSI14` 从 `50` 下方回到上方。
+- 空头要求价格重新跌回 `EMA20` 下方，且 `RSI14` 从 `50` 上方跌到下方。
+- 止损为 `2.0 * ATR14`。
+- 止盈为 `1.8R`。
+- 最长持仓 `96` 根 M30，约 `48` 小时。
+
+### 默认参数
+
+默认草稿会通过 `/api/symbol-customs/defaults/ensure` 创建，名字为：
+
+`XAUUSD EMA50 Pullback Trend V1`
+
+默认安全状态：
+
+- `paperEnabled=false`
+- `liveEnabled=false`
+- `allowLive=false`
+- `parameters.enabled=false`
+
+也就是说，它不会自动参与 paper 或 live，需要手动启用后才能验证。
+
+关键参数：
+
+| 参数 | 默认值 | 含义 |
+|------|--------|------|
+| `setupTimeframe` | `30m` | 使用 M30 结构判断。 |
+| `trendEmaFast` | `20` | 回踩后重新启动的短均线确认。 |
+| `pullbackEma` | `50` | 趋势回踩参考均线。 |
+| `trendEmaSlow` | `200` | 主趋势过滤。 |
+| `pullbackLookbackBars` | `4` | 最近几根 K 线内必须触碰 EMA50。 |
+| `rsiPeriod` | `14` | RSI 动能周期。 |
+| `rsiMidline` | `50` | 多空动能分界线。 |
+| `atrPeriod` | `14` | ATR 风险周期。 |
+| `slAtrMultiplier` | `2.0` | 止损距离。 |
+| `riskReward` | `1.8` | 止盈 R 倍数。 |
+| `maxBarsInTrade` | `96` | 时间止损。 |
+| `spreadMaxPoints` | `60` | 点差过大时过滤。 |
+| `spreadAtrMaxRatio` | `0.05` | 点差相对 ATR 过高时过滤。 |
+| `allowedUtcHours` | `[0,1,3,4,5,7,8,9,10,11,12,14,15,17,19,22,23]` | 屏蔽回测中表现较差的 UTC 小时。 |
+
+当前优化候选参数：
+
+```json
+{
+  "enabled": true,
+  "allowedUtcHours": [0,1,3,4,5,7,8,9,10,11,12,14,15,17,19,22,23],
+  "riskReward": 1.8,
+  "maxDailyLosses": 3
+}
+```
+
+### API / 回测入口
+
+SymbolCustom API 前缀：
+
+`/api/symbol-customs`
+
+常用入口：
+
+- `POST /api/symbol-customs/defaults/ensure`：创建缺失的默认 SymbolCustom 草稿。
+- `GET /api/symbol-customs/by-symbol/XAUUSD`：查看 XAUUSD 下的 SymbolCustom 草稿。
+- `POST /api/symbol-customs/:id/backtest`：对某个 SymbolCustom 运行回测。
+- `POST /api/symbol-customs/:id/analyze-paper-once`：手动跑一次 paper 分析。
+- `POST /api/symbol-customs/:id/sync-schema`：把已注册逻辑的新参数同步到数据库记录。
+
+### UI 显示位置
+
+加载默认草稿后，dashboard 的对应页面会显示该策略：
+
+- `SymbolCustom Manager` 页面：XAUUSD 列表会显示 `Logic` 列；选中 `XAUUSD_EMA50_PULLBACK_TREND_V1` 后，Editor 顶部会显示 `Strategy Profile`，包含 M30 结构、EMA50 回踩、ATR 风险和候选 preset。
+- `Backtest` 页面：切到 `Execution Mode = SymbolCustom` 并选择 `XAUUSD` 后，SymbolCustom 摘要区也会显示同一份 `Strategy Profile`。
+
+### 验证
+
+新增测试：
+
+`tests/xauusd-ema50-pullback-trend-v1.test.js`
+
+覆盖：
+
+- 默认禁用状态。
+- BUY / SELL 触发。
+- ATR SL / TP。
+- live scope 默认阻止。
+- 点差过滤。
+- 96 根 M30 时间止损。
+- SymbolCustom backtest runner 能执行该逻辑。
+
+相关测试命令：
+
+```powershell
+npx jest tests/xauusd-ema50-pullback-trend-v1.test.js tests/symbol-custom-registry.test.js tests/symbol-custom-seed-service.test.js --runInBand
+npm test -- --runInBand
+```
+
+最近一次验证结果：`119` 个 test suites、`881` 个 tests 全部通过。
+
+---
+
+## SymbolCustom: XAUUSD Volume Profile Strategy V1
+
+新增的 XAUUSD M1/M5 短线 SymbolCustom 策略：
+
+`XAUUSD_VOLUME_PROFILE_STRATEGY_V1`
+
+信号里的策略名统一为：
+
+`XAUUSD Volume Profile`
+
+代码位置：
+
+- `src/symbolCustom/logics/XauusdVolumeProfileStrategyV1.js`
+- `src/symbolCustom/registry.js`
+- `src/config/defaultSymbolCustoms.js`
+- `src/services/symbolCustomPaperRuntimeService.js`
+- `public/js/symbolCustomManager.js`
+
+### 策略原理
+
+第一版是成交量确认型价格行为策略，优先用于 `XAUUSD` 的 M1/M5 短线交易。
+
+核心逻辑：
+
+- `setupTimeframe=5m`：用 M5 `EMA20 > EMA50` 判断多头趋势，`EMA20 < EMA50` 判断空头趋势。
+- `minTrendEmaSeparationAtr`：可选 M5 EMA 分离度过滤，弱趋势环境下拒绝追突破。
+- `entryTimeframe=1m`：用 M1 最新收盘突破过去 `breakoutLookback=8` 根 K 线高低点触发。
+- `entrySessionRangesUtc=[[1,5],[15,18]]`：默认只在两个连续 UTC 流动性窗口开新仓；已有仓位仍会继续执行 SL、TP 和超时平仓。
+- `RVOL`：当前 M1 成交量 / 最近 `volumeAvgPeriod=20` 根 M1 平均成交量。
+- `VWAP`：优先使用当日 M1 intraday candles 计算，不依赖主策略指标模块。
+- `SL/TP`：只用固定结构 SL 和固定 TP，不使用保本。
+- `maxHoldingMinutes=30`：超过 30 分钟返回 `CLOSE`，回测退出原因为 `MAX_HOLDING_TIME_EXIT`。
+
+默认只打开：
+
+- `enableBreakoutContinuation=true`
+- `enableExhaustionReversal=false`
+
+`EXHAUSTION_REVERSAL` 模块已经保留为可选模块，默认关闭，后续适合单独 A/B 回测。
+
+### 默认参数
+
+```json
+{
+  "enabled": true,
+  "symbols": ["XAUUSD"],
+  "setupTimeframe": "5m",
+  "entryTimeframe": "1m",
+  "higherTimeframe": "15m",
+  "enableBreakoutContinuation": true,
+  "enableExhaustionReversal": false,
+  "allowBuySignals": true,
+  "allowSellSignals": true,
+  "restrictEntrySessionUtc": true,
+  "entrySessionRangesUtc": [[1, 5], [15, 18]],
+  "volumeAvgPeriod": 20,
+  "rvolContinuation": 1.6,
+  "rvolReversal": 2.2,
+  "emaFast": 20,
+  "emaSlow": 50,
+  "minTrendEmaSeparationAtr": 0,
+  "atrPeriod": 14,
+  "breakoutLookback": 8,
+  "bodyAtrThreshold": 0.45,
+  "wickRatioThreshold": 1.8,
+  "vwapToleranceAtr": 0.25,
+  "riskReward": 1.5,
+  "maxHoldingMinutes": 30,
+  "slAtrBuffer": 0.2,
+  "minStopAtr": 0.35,
+  "maxStopAtr": 2.5,
+  "maxSpreadPoints": 35,
+  "cooldownMinutes": 10,
+  "maxTradesPerDay": 5,
+  "maxConsecutiveLossesPerDay": 2,
+  "maxRollingConsecutiveLosses": 0,
+  "rollingLossCooldownMinutes": 1440,
+  "minConfidence": 65
+}
+```
+
+### 三年 A/B 优化草稿
+
+使用 paper/demo MT5 历史数据对 `2023-05-30` 至 `2026-05-30` 做三年研究回测：
+
+- M1：`1,065,025` 根。
+- M5：`213,033` 根。
+- M15：`71,016` 根。
+- 最佳候选：`buy_only_sep_0_40_roll_2_24h`。
+- 草稿覆盖参数：`allowSellSignals=false`、`minTrendEmaSeparationAtr=0.4`、`maxRollingConsecutiveLosses=2`、`rollingLossCooldownMinutes=1440`。
+- 最佳候选结果：119 笔交易，PF `1.75`，最大回撤 `41.41`，最大连续亏损 `5`；每笔扣除重成本 `1` 后净收益仍为 `+94.97`。
+- 报告：`reports/xauusd-volume-profile-buy-only-ab-result.json`。
+
+这只是 SymbolCustom 草稿参数，不会自动打开 paper/live。建议先继续 paper trading 验证，再单独决定是否推进。
+
+默认草稿仍然保持：
+
+- `paperEnabled=false`
+- `liveEnabled=false`
+- `allowLive=false`
+
+也就是说，策略参数本身可用于回测，但不会自动进入 paper/live，必须手动启用。
+
+### 信号输出
+
+触发时会返回完整字段：
+
+- `symbol`
+- `side`
+- `strategyName=XAUUSD Volume Profile`
+- `moduleName`
+- `entry`
+- `stopLoss`
+- `takeProfit`
+- `riskReward`
+- `confidence` 和 `score`
+- `reason`
+- `indicators`
+
+示例 reason：
+
+`BREAKOUT_CONTINUATION BUY: M5 EMA20 > EMA50, M1 close broke 8-bar high, RVOL=1.82, body=0.63ATR, close above VWAP, RR=1.5`
+
+### 风控与保护
+
+策略内部支持：
+
+- 同 symbol 已有未平仓 position 时拒绝重复开仓。
+- `maxTradesPerDay` 每日交易次数限制。
+- `cooldownMinutes` 开仓冷却。
+- `maxSpreadPoints` 点差过滤。
+- `restrictEntrySessionUtc` 和 `entrySessionRangesUtc` UTC 入场时段过滤。
+- `maxConsecutiveLossesPerDay` 同日、同 symbol、同策略连续亏损暂停。
+- `maxRollingConsecutiveLosses` 和 `rollingLossCooldownMinutes` 可选跨日连续亏损冷却。
+- `maxHoldingMinutes` 强制时间平仓。
+
+这些逻辑只作用于该 SymbolCustom，不会改变全局风控、dashboard、telegram、paper trading、MT5 live trading 模块。
+
+### UI 显示
+
+Dashboard 的这些位置会显示该策略：
+
+- `SymbolCustom Manager`：XAUUSD 列表中会出现 `XAUUSD_VOLUME_PROFILE_STRATEGY_V1`；选中后 Editor 顶部显示 `Strategy Profile`。
+- `Backtest` 页面：切换 `Execution Mode = SymbolCustom` 并选择 XAUUSD 后，SymbolCustom 摘要区域显示同一份 profile。
+- `Load Defaults` 会优先选中新建的 XAUUSD Volume Profile draft。
+
+### 回测输出
+
+SymbolCustom runner 已扩展交易明细字段：
+
+- 每笔交易记录 `strategyName`
+- 每笔交易记录 `moduleName`
+- 每笔交易记录 `indicators`
+- 每笔交易记录真实 broker lot sizing 字段：`lotSize`、`theoreticalLotSize`、`minLot`、`lotStep`、`aggressiveMinLotApplied`、`requestedRiskAmount`、`plannedRiskAmount`
+- `MAX_HOLDING_TIME_EXIT` 可作为真实回测退出原因保存
+
+summary 增加：
+
+- `avgWin`
+- `avgLoss`
+- `maxConsecutiveLosses`
+- `dailyTradeCounts`
+- `modulePerformance`
+
+### 验证
+
+新增测试：
+
+`tests/xauusd-volume-profile-strategy-v1.test.js`
+
+覆盖：
+
+- 默认配置。
+- enabled 开关。
+- BUY / SELL 突破信号。
+- BUY-only 方向过滤。
+- EMA 分离度震荡过滤。
+- 完整 signal 字段和 indicators snapshot。
+- 点差拒绝日志。
+- UTC 入场时段拒绝。
+- 同日连续亏损暂停。
+- 跨日连续亏损冷却。
+- 30 分钟强制平仓信号。
+- backtest runner 保存 `MAX_HOLDING_TIME_EXIT` 和模块表现。
+- 源文件不依赖原项目主策略类或执行服务。
+
+相关测试命令：
+
+```powershell
+npx jest --runTestsByPath tests/xauusd-volume-profile-strategy-v1.test.js tests/symbol-custom-registry.test.js tests/symbol-custom-seed-service.test.js tests/symbol-custom-paper-runtime-service.test.js tests/symbol-custom-manager-ui-helper.test.js --runInBand
+```
 
 ---
 

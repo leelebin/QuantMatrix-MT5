@@ -772,7 +772,8 @@ function calculateExitAdjustment(position, currentPrice, instrument, exitPlan = 
     !instrument
     || !Number.isFinite(currentMarketPrice)
     || !Number.isFinite(Number(entryPrice))
-    || !Number.isFinite(Number(currentSl))
+    || !['BUY', 'SELL'].includes(type)
+    || (currentSl != null && (!Number.isFinite(Number(currentSl)) || Number(currentSl) < 0))
     || !Number.isFinite(Number(atrAtEntry))
     || Number(atrAtEntry) <= 0
   ) {
@@ -792,7 +793,7 @@ function calculateExitAdjustment(position, currentPrice, instrument, exitPlan = 
     ? Number(instrument.spread || 0) * Number(instrument.pipSize || 0)
     : 0;
   const bufferDistance = Number(plan.breakeven.extraBufferPips || 0) * Number(instrument.pipSize || 0);
-  const currentStop = Number(currentSl);
+  const currentStop = Number(currentSl ?? 0);
   const positionEntry = Number(entryPrice);
   const profitDistance = type === 'BUY'
     ? currentMarketPrice - positionEntry
@@ -829,16 +830,15 @@ function calculateExitAdjustment(position, currentPrice, instrument, exitPlan = 
     phase = 'breakeven';
   }
 
-  if (type === 'BUY' && newSl <= currentStop) {
-    return { shouldUpdate: false, newSl: currentSl, phase, planUsed: plan };
-  }
-  if (type === 'SELL' && newSl >= currentStop) {
+  const roundedSl = roundPrice(newSl, instrument);
+  if (phase === 'initial' || !Number.isFinite(roundedSl) || roundedSl <= 0
+    || (currentStop > 0 && (type === 'BUY' ? roundedSl <= currentStop : roundedSl >= currentStop))) {
     return { shouldUpdate: false, newSl: currentSl, phase, planUsed: plan };
   }
 
   return {
     shouldUpdate: true,
-    newSl: roundPrice(newSl, instrument),
+    newSl: roundedSl,
     phase,
     planUsed: plan,
   };
@@ -914,7 +914,8 @@ function calculateBreakevenStop(position, currentPrice, instrument, config = nul
     !instrument
     || !Number.isFinite(currentMarketPrice)
     || !Number.isFinite(Number(entryPrice))
-    || !Number.isFinite(Number(currentSl))
+    || !['BUY', 'SELL'].includes(type)
+    || (currentSl != null && (!Number.isFinite(Number(currentSl)) || Number(currentSl) < 0))
     || !Number.isFinite(Number(atrAtEntry))
     || Number(atrAtEntry) <= 0
   ) {
@@ -938,7 +939,7 @@ function calculateBreakevenStop(position, currentPrice, instrument, config = nul
     ? Number(instrument.spread || 0) * Number(instrument.pipSize || 0)
     : 0;
   const bufferDistance = Number(effectiveConfig.extraBufferPips || 0) * Number(instrument.pipSize || 0);
-  const currentStop = Number(currentSl);
+  const currentStop = Number(currentSl ?? 0);
   const positionEntry = Number(entryPrice);
   const profitDistance = type === 'BUY'
     ? currentMarketPrice - positionEntry
@@ -955,10 +956,6 @@ function calculateBreakevenStop(position, currentPrice, instrument, config = nul
       newSl = positionEntry + spreadCompensation + bufferDistance;
       phase = 'breakeven';
     }
-
-    if (newSl <= currentStop) {
-      return { shouldUpdate: false, newSl: currentSl, phase, configUsed: effectiveConfig };
-    }
   } else {
     if (profitDistance >= effectiveConfig.trailStartAtrMultiple * atr) {
       newSl = currentMarketPrice + (effectiveConfig.trailDistanceAtrMultiple * atr);
@@ -967,15 +964,17 @@ function calculateBreakevenStop(position, currentPrice, instrument, config = nul
       newSl = positionEntry - spreadCompensation - bufferDistance;
       phase = 'breakeven';
     }
+  }
 
-    if (newSl >= currentStop) {
-      return { shouldUpdate: false, newSl: currentSl, phase, configUsed: effectiveConfig };
-    }
+  const roundedSl = roundPrice(newSl, instrument);
+  if (phase === 'initial' || !Number.isFinite(roundedSl) || roundedSl <= 0
+    || (currentStop > 0 && (type === 'BUY' ? roundedSl <= currentStop : roundedSl >= currentStop))) {
+    return { shouldUpdate: false, newSl: currentSl, phase, configUsed: effectiveConfig };
   }
 
   return {
     shouldUpdate: true,
-    newSl: roundPrice(newSl, instrument),
+    newSl: roundedSl,
     phase,
     configUsed: effectiveConfig,
   };

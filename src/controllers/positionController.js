@@ -9,14 +9,49 @@ const positionMonitor = require('../services/positionMonitor');
 const { paperPositionsDb } = require('../config/db');
 const { LIVE_TRADE_COLUMNS, buildCsv, buildExportFilename } = require('../utils/tradeExport');
 const { parseStrategyFromBrokerComment } = require('../utils/tradeComment');
+const { buildTradeAccountFields } = require('../utils/tradeAccountIdentity');
 
 function getTradeFilters(source = {}) {
   return {
     symbol: source.symbol || undefined,
     strategy: source.strategy || undefined,
     status: source.status || undefined,
+    accountKey: source.accountKey || undefined,
+    accountLogin: source.accountLogin || undefined,
+    accountServer: source.accountServer || undefined,
     startDate: source.startDate || undefined,
     endDate: source.endDate || undefined,
+  };
+}
+
+function hasNumericProfitLoss(trade = {}) {
+  if (trade.profitLoss == null || trade.profitLoss === '') return false;
+  return Number.isFinite(Number(trade.profitLoss));
+}
+
+function isClosedTrade(trade = {}) {
+  return String(trade.status || '').toUpperCase() === 'CLOSED';
+}
+
+function buildLedgerStats(trades = []) {
+  const countedTrades = trades.filter((trade) => isClosedTrade(trade) && hasNumericProfitLoss(trade));
+  if (countedTrades.length === 0) {
+    return {
+      totalTrades: 0,
+      winRate: 0,
+      totalProfit: 0,
+      averageProfit: 0,
+    };
+  }
+
+  const winners = countedTrades.filter((trade) => Number(trade.profitLoss) > 0);
+  const totalProfit = countedTrades.reduce((sum, trade) => sum + Number(trade.profitLoss), 0);
+
+  return {
+    totalTrades: countedTrades.length,
+    winRate: parseFloat((winners.length / countedTrades.length).toFixed(4)),
+    totalProfit: parseFloat(totalProfit.toFixed(2)),
+    averageProfit: parseFloat((totalProfit / countedTrades.length).toFixed(2)),
   };
 }
 
@@ -112,6 +147,29 @@ function mergeLivePositions(localPositions = [], mt5Positions = [], paperPositio
   });
 }
 
+function normalizePositionScope(scope) {
+  return String(scope || '').trim().toLowerCase();
+}
+
+function isPaperLikePosition(position = {}) {
+  const source = String(position.source || position.scope || '').toLowerCase();
+  return position.isPaper === true
+    || source.startsWith('paper')
+    || source.includes('_paper')
+    || source.includes('paper_');
+}
+
+function filterPositionsByScope(positions = [], scope) {
+  const normalized = normalizePositionScope(scope);
+  if (normalized === 'live') {
+    return positions.filter((position) => !isPaperLikePosition(position));
+  }
+  if (normalized === 'paper') {
+    return positions.filter((position) => isPaperLikePosition(position));
+  }
+  return positions;
+}
+
 // @desc    Get all open positions
 // @route   GET /api/positions
 exports.getPositions = async (req, res) => {
@@ -130,7 +188,7 @@ exports.getPositions = async (req, res) => {
       }
     }
 
-    res.json({ success: true, data: positions });
+    res.json({ success: true, data: filterPositionsByScope(positions, req.query && req.query.scope) });
   } catch (err) {
     res.status(500).json({ success: false, message: err.message });
   }
@@ -188,6 +246,61 @@ exports.getTradeStats = async (req, res) => {
     const filters = getTradeFilters(req.query);
     const stats = await Trade.getStats(filters);
     res.json({ success: true, data: stats });
+  } catch (err) {
+    res.status(500).json({ success: false, message: err.message });
+  }
+};
+
+// @desc    List account-separated trade-history partitions
+// @route   GET /api/trades/accounts
+exports.getTradeAccounts = async (req, res) => {
+  try {
+    const accounts = await tradeLedgerService.getAccounts();
+    if (mt5Service.isConnected()) {
+      try {
+        const accountInfo = await mt5Service.getAccountInfo();
+        const activeAccount = buildTradeAccountFields(accountInfo, {
+          scope: 'live',
+          identitySource: 'active_mt5_account',
+        });
+        if (activeAccount.accountKey) {
+          const existing = accounts.find((account) => account.accountKey === activeAccount.accountKey);
+          if (existing) {
+            existing.isCurrent = true;
+          } else {
+            accounts.unshift({
+              ...activeAccount,
+              tradeCount: 0,
+              firstTradeAt: null,
+              lastTradeAt: null,
+              isCurrent: true,
+            });
+          }
+        }
+      } catch (_) {
+        // Persisted account partitions remain available when the live terminal is unavailable.
+      }
+    }
+    res.json({ success: true, data: accounts, count: accounts.length });
+  } catch (err) {
+    res.status(500).json({ success: false, message: err.message });
+  }
+};
+
+// @desc    Get canonical trade ledger statistics
+// @route   GET /api/trades/ledger/stats
+exports.getTradeLedgerStats = async (req, res) => {
+  try {
+    const filters = getTradeFilters(req.query);
+    const source = tradeLedgerService.normalizeLedgerSource(req.query.source || 'canonical');
+    const trades = await tradeLedgerService.getRows({ source, filters });
+    const stats = buildLedgerStats(trades);
+
+    res.json({
+      success: true,
+      source,
+      data: stats,
+    });
   } catch (err) {
     res.status(500).json({ success: false, message: err.message });
   }

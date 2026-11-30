@@ -440,10 +440,12 @@ describe('XAUUSD_VOLUME_PROFILE_STRATEGY_V1', () => {
         setup: [
           { time: '2026-05-01T00:00:00Z', open: 100, high: 101, low: 99, close: 100 },
           { time: '2026-05-01T00:01:00Z', open: 100, high: 104, low: 99, close: 104 },
+          { time: '2026-05-01T00:02:00Z', open: 104, high: 105, low: 103, close: 104 },
         ],
         entry: [
           { time: '2026-05-01T00:00:00Z', open: 100, high: 101, low: 99, close: 100 },
           { time: '2026-05-01T00:01:00Z', open: 100, high: 104, low: 99, close: 104 },
+          { time: '2026-05-01T00:02:00Z', open: 104, high: 105, low: 103, close: 104 },
         ],
         higher: [],
       },
@@ -454,7 +456,8 @@ describe('XAUUSD_VOLUME_PROFILE_STRATEGY_V1', () => {
 
     expect(result.trades).toHaveLength(1);
     expect(result.trades[0]).toEqual(expect.objectContaining({
-      exitReason: 'MAX_HOLDING_TIME_EXIT',
+      exitReason: 'MANUAL_CLOSE',
+      exitReasonDetail: 'MAX_HOLDING_TIME_EXIT',
       strategyName: 'XAUUSD Volume Profile',
       moduleName: 'BREAKOUT_CONTINUATION',
       indicators: { rvol: 1.8 },

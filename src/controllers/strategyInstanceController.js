@@ -8,8 +8,10 @@ const breakevenService = require('../services/breakevenService');
 const { normalizeExecutionPolicy } = require('../services/executionPolicyService');
 const {
   getRuntimeMatrix,
+  syncConfiguredSymbolsToRuntimeUnion,
   updateRuntimeMatrix,
 } = require('../services/strategyRuntimeMatrixService');
+const { getAllSymbols } = require('../config/instruments');
 
 async function ensureStrategyExists(strategyName) {
   const strategy = await Strategy.findByName(strategyName);
@@ -136,6 +138,21 @@ exports.upsertStrategyInstance = async (req, res) => {
 
     await ensureStrategyExists(strategyName);
     await StrategyInstance.upsert(strategyName, symbol, patch);
+    if (
+      req.body.enabled !== undefined
+      || req.body.paperEnabled !== undefined
+      || req.body.liveEnabled !== undefined
+    ) {
+      const [strategies, instances] = await Promise.all([
+        Strategy.findAll(),
+        StrategyInstance.findAll(),
+      ]);
+      await syncConfiguredSymbolsToRuntimeUnion({
+        strategies,
+        instances,
+        symbols: getAllSymbols(),
+      });
+    }
     const effectiveInstance = await getStrategyInstance(symbol, strategyName, {
       activeProfile,
       scope: req.query?.scope,

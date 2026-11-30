@@ -21,6 +21,7 @@ const DEFAULT_RISK_CONFIG = Object.freeze({
   maxRiskPerTradePct: null,
   maxDailyLossR: null,
   maxConsecutiveLosses: null,
+  allowAggressiveMinLot: false,
 });
 
 const DEFAULT_SESSION_FILTER = Object.freeze({
@@ -234,9 +235,21 @@ const SymbolCustom = {
     if (!partial || source.riskConfig !== undefined) {
       const riskConfig = source.riskConfig === undefined && partial
         ? undefined
-        : normalizeObjectWithDefaults(source.riskConfig, DEFAULT_RISK_CONFIG, 'riskConfig', errors);
+        : normalizeObjectWithDefaults(
+          source.riskConfig,
+          partial ? {} : DEFAULT_RISK_CONFIG,
+          'riskConfig',
+          errors
+        );
       if (riskConfig && Object.prototype.hasOwnProperty.call(riskConfig, 'riskWeight') && riskConfig.riskWeight != null) {
         riskConfig.riskWeight = normalizeNumberOrNull(riskConfig.riskWeight, 'riskConfig.riskWeight', errors);
+      }
+      if (riskConfig && Object.prototype.hasOwnProperty.call(riskConfig, 'allowAggressiveMinLot')) {
+        riskConfig.allowAggressiveMinLot = normalizeBoolean(
+          riskConfig.allowAggressiveMinLot,
+          'riskConfig.allowAggressiveMinLot',
+          errors
+        );
       }
       cleaned.riskConfig = riskConfig;
     }

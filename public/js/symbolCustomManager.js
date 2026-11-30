@@ -6,12 +6,19 @@
   }
 }(typeof self !== 'undefined' ? self : this, function createSymbolCustomManagerUtils() {
   const PLACEHOLDER_SYMBOL_CUSTOM = 'PLACEHOLDER_SYMBOL_CUSTOM';
-  const PHASE_1_LIVE_WARNING = 'SymbolCustom live execution is not supported in Phase 1. This field is saved for future use only.';
+  const PHASE_1_LIVE_WARNING = 'SymbolCustom live execution is active only when live runtime is enabled and this record has liveEnabled=true, allowLive=true, isPrimaryLive=true, and passes runtime safety gates.';
   const SYMBOL_CUSTOM_MT5_NOT_CONNECTED = 'SYMBOL_CUSTOM_MT5_NOT_CONNECTED';
   const SYMBOL_CUSTOM_MT5_NOT_CONNECTED_MESSAGE = 'MT5 is not connected. Please connect MT5 first before running historical SymbolCustom backtest.';
   const SYMBOL_CUSTOM_MT5_NOT_CONNECTED_HINT = 'Go to Dashboard/Diagnostics and connect MT5, then retry.';
   const USDJPY_JPY_MACRO_REVERSAL_V1 = 'USDJPY_JPY_MACRO_REVERSAL_V1';
+  const XAUUSD_EMA50_PULLBACK_TREND_V1 = 'XAUUSD_EMA50_PULLBACK_TREND_V1';
+  const XAUUSD_MICROSTRUCTURE_SCALP_V1 = 'XAUUSD_MICROSTRUCTURE_SCALP_V1';
+  const XAUUSD_VOLUME_PROFILE_STRATEGY_V1 = 'XAUUSD_VOLUME_PROFILE_STRATEGY_V1';
+  const XAUUSD_ASIA_RANGE_BREAKOUT_LN_NY_V1 = 'XAUUSD_ASIA_RANGE_BREAKOUT_LN_NY_V1';
   const PAPER_TRIAL_CANDIDATE_PRESET = 'buy_session_conservative';
+  const XAUUSD_EMA50_PULLBACK_TREND_PRESET = 'xauusd_m30_ema50_pullback_trend_default';
+  const XAUUSD_VOLUME_PROFILE_STRATEGY_PRESET = 'xauusd_m1_m5_volume_profile_buy_only_sep_0_40_roll_2_24h';
+  const XAUUSD_ASIA_RANGE_BREAKOUT_PRESET = 'xauusd_m5_asia_range_breakout_ln_ny_v1';
   const PAPER_TRIAL_PARAMETERS = Object.freeze({
     enableBuy: true,
     enableSell: false,
@@ -21,6 +28,139 @@
     cooldownBarsAfterSL: 18,
     maxDailyLosses: 3,
     maxDailyTrades: 6,
+  });
+  const XAUUSD_EMA50_PULLBACK_TREND_PARAMETERS = Object.freeze({
+    logicId: XAUUSD_EMA50_PULLBACK_TREND_V1,
+    mode: 'SYMBOLCUSTOM',
+    source: 'symbolCustom',
+    symbol: 'XAUUSD',
+    setupTimeframe: '30m',
+    entryTimeframe: '30m',
+    higherTimeframe: '30m',
+    enableBuy: true,
+    enableSell: true,
+    trendEmaFast: 20,
+    pullbackEma: 50,
+    trendEmaSlow: 200,
+    pullbackLookbackBars: 4,
+    pullbackToleranceAtr: 0.05,
+    rsiPeriod: 14,
+    rsiMidline: 50,
+    atrPeriod: 14,
+    slAtrMultiplier: 2,
+    riskReward: 1.8,
+    maxBarsInTrade: 96,
+    maxMinutesInTrade: 2880,
+    maxDailyTrades: 4,
+    maxDailyLosses: 3,
+    maxConsecutiveLosses: 3,
+    useSpreadFilter: true,
+    spreadMaxPoints: 60,
+    spreadPointSize: 0.01,
+    spreadAtrMaxRatio: 0.05,
+    rejectIfSpreadUnavailable: false,
+    minAtr: 0,
+    shortAtrPeriod: 5,
+    longAtrPeriod: 20,
+    maxAtrSpikeRatio: 2.8,
+    allowedUtcHours: [0, 1, 3, 4, 5, 7, 8, 9, 10, 11, 12, 14, 15, 17, 19, 22, 23],
+    blockNewsWindow: false,
+    minSignalScore: 70,
+  });
+  const XAUUSD_VOLUME_PROFILE_STRATEGY_PARAMETERS = Object.freeze({
+    logicId: XAUUSD_VOLUME_PROFILE_STRATEGY_V1,
+    strategyName: 'XAUUSD Volume Profile',
+    mode: 'SYMBOLCUSTOM',
+    source: 'symbolCustom',
+    enabled: true,
+    symbols: ['XAUUSD'],
+    setupTimeframe: '5m',
+    entryTimeframe: '1m',
+    higherTimeframe: '15m',
+    enableBreakoutContinuation: true,
+    enableExhaustionReversal: false,
+    allowBuySignals: true,
+    allowSellSignals: false,
+    conservativeConfirm: true,
+    restrictEntrySessionUtc: true,
+    entrySessionRangesUtc: [[1, 5], [15, 18]],
+    volumeAvgPeriod: 20,
+    rvolContinuation: 1.6,
+    rvolReversal: 2.2,
+    emaFast: 20,
+    emaSlow: 50,
+    minTrendEmaSeparationAtr: 0.4,
+    atrPeriod: 14,
+    breakoutLookback: 8,
+    bodyAtrThreshold: 0.45,
+    wickRatioThreshold: 1.8,
+    vwapToleranceAtr: 0.25,
+    riskReward: 1.5,
+    maxHoldingMinutes: 30,
+    slAtrBuffer: 0.2,
+    minStopAtr: 0.35,
+    maxStopAtr: 2.5,
+    maxSpreadPoints: 35,
+    spreadPointSize: 0.01,
+    rejectIfSpreadUnavailable: false,
+    cooldownMinutes: 10,
+    maxTradesPerDay: 5,
+    maxConsecutiveLossesPerDay: 2,
+    maxRollingConsecutiveLosses: 2,
+    rollingLossCooldownMinutes: 1440,
+    minConfidence: 65,
+    debugSignal: true,
+  });
+  const XAUUSD_ASIA_RANGE_BREAKOUT_PARAMETERS = Object.freeze({
+    logicId: XAUUSD_ASIA_RANGE_BREAKOUT_LN_NY_V1,
+    mode: 'SYMBOLCUSTOM',
+    source: 'symbolCustom',
+    symbol: 'XAUUSD',
+    setupTimeframe: '15m',
+    entryTimeframe: '5m',
+    higherTimeframe: '1h',
+    enableBuy: true,
+    enableSell: true,
+    asiaRangeStartUtcHour: 0,
+    asiaRangeEndUtcHour: 7,
+    entrySessionRangesUtc: [[7, 12], [13, 18]],
+    minAsiaRangeBars: 36,
+    maxAsiaRangeH1Atr: 0.8,
+    breakoutBufferAtr: 0.1,
+    minBreakoutBodyAtr: 0.4,
+    maxOppositeWickBodyRatio: 1.2,
+    atrPeriod: 14,
+    atrMedianLookbackBars: 5760,
+    minAtrMedianSamples: 120,
+    minAtrMedianRatio: 1,
+    rejectIfAtrMedianUnavailable: false,
+    m15FastEmaPeriod: 20,
+    m15SlowEmaPeriod: 50,
+    higherFastEmaPeriod: 20,
+    higherSlowEmaPeriod: 50,
+    strongReverseTrendAtr: 0.8,
+    stopMode: 'swing_or_atr',
+    swingLookbackBars: 12,
+    slAtrMultiplier: 1,
+    minStopAtr: 0.8,
+    maxSwingStopAtr: 1.8,
+    tp1R: 1.2,
+    tp2R: 2,
+    maxBarsInTrade: 72,
+    maxMinutesInTrade: 720,
+    cooldownBarsAfterAnyExit: 6,
+    cooldownBarsAfterSL: 24,
+    maxDailyTrades: 2,
+    maxDailyLosses: 2,
+    maxConsecutiveLosses: 2,
+    useSpreadFilter: true,
+    spreadMaxPoints: 60,
+    spreadPointSize: 0.01,
+    spreadAtrMaxRatio: 0.08,
+    rejectIfSpreadUnavailable: false,
+    blockNewsWindow: true,
+    minSignalScore: 72,
+    debugSignal: true,
   });
 
   const JSON_FIELD_DEFAULTS = Object.freeze({
@@ -78,7 +218,7 @@
 
   function shouldShowLiveWarning(value) {
     if (typeof value === 'boolean') return value === true;
-    return Boolean(value && value.liveEnabled === true);
+    return Boolean(value && (value.liveEnabled === true || value.allowLive === true));
   }
 
   function getSchemaFieldKey(field) {
@@ -139,22 +279,107 @@
     return Object.entries(PAPER_TRIAL_PARAMETERS).every(([key, value]) => valuesEqual(params[key], value));
   }
 
+  function hasXauusdEma50PullbackParameters(record = {}) {
+    const params = record.parameters && typeof record.parameters === 'object' && !Array.isArray(record.parameters)
+      ? record.parameters
+      : {};
+    return Object.entries(XAUUSD_EMA50_PULLBACK_TREND_PARAMETERS).every(([key, value]) => valuesEqual(params[key], value));
+  }
+
+  function hasXauusdVolumeProfileParameters(record = {}) {
+    const params = record.parameters && typeof record.parameters === 'object' && !Array.isArray(record.parameters)
+      ? record.parameters
+      : {};
+    return Object.entries(XAUUSD_VOLUME_PROFILE_STRATEGY_PARAMETERS).every(([key, value]) => valuesEqual(params[key], value));
+  }
+
+  function hasXauusdAsiaRangeBreakoutParameters(record = {}) {
+    const params = record.parameters && typeof record.parameters === 'object' && !Array.isArray(record.parameters)
+      ? record.parameters
+      : {};
+    return Object.entries(XAUUSD_ASIA_RANGE_BREAKOUT_PARAMETERS).every(([key, value]) => valuesEqual(params[key], value));
+  }
+
+  function getSymbolCustomStrategyProfile(record = {}) {
+    const logicName = getLogicName(record);
+    if (logicName === XAUUSD_ASIA_RANGE_BREAKOUT_LN_NY_V1) {
+      return {
+        logicName: XAUUSD_ASIA_RANGE_BREAKOUT_LN_NY_V1,
+        label: 'XAUUSD Asia Range Breakout London/NY',
+        symbol: 'XAUUSD',
+        parameterEnabled: record.parameters && record.parameters.enabled === true,
+        timeframes: 'setup 15m / entry 5m / higher 1h',
+        setup: 'Build UTC 00-07 Asia range, enter only on closed M5 London/New York breakout with 0.1 ATR buffer and body >= 0.4 ATR',
+        risk: 'Swing-or-ATR stop, TP1 1.2R, TP2 2R, timeout 72 M5 bars',
+        filters: 'Asia range <= 0.8 H1 ATR, M15 momentum confirmation, H1 strong reverse-trend block, spread and USD-news guards',
+        candidatePreset: XAUUSD_ASIA_RANGE_BREAKOUT_PRESET,
+        candidatePresetApplied: hasXauusdAsiaRangeBreakoutParameters(record),
+        status: 'Draft SymbolCustom strategy; paper/live switches remain off until MT5 validation and forward evidence pass',
+        note: 'This strategy is separate from the live EMA50 pullback strategy and should be validated independently.',
+      };
+    }
+
+    if (logicName === XAUUSD_VOLUME_PROFILE_STRATEGY_V1) {
+      return {
+        logicName: XAUUSD_VOLUME_PROFILE_STRATEGY_V1,
+        label: 'XAUUSD Volume Profile Strategy',
+        symbol: 'XAUUSD',
+        parameterEnabled: record.parameters && record.parameters.enabled === true,
+        timeframes: 'setup 5m / entry 1m / higher 15m',
+        setup: 'XAUUSD Volume Profile: BUY-only, M5 EMA20/EMA50 trend with >= 0.40 ATR separation, M1 RVOL breakout, VWAP continuation, wick filter',
+        risk: 'Fixed SL/TP only, RR 1:1.5, no breakeven, timeout 30 minutes',
+        filters: 'Spread <= 35 points, cooldown 10 minutes, max 5 trades/day, halt after 2 same-day losses, rolling 2-loss cooldown 24 hours',
+        candidatePreset: XAUUSD_VOLUME_PROFILE_STRATEGY_PRESET,
+        candidatePresetApplied: hasXauusdVolumeProfileParameters(record),
+        status: 'Draft SymbolCustom strategy; breakout module enabled, exhaustion reversal implemented but default off',
+        note: 'This is the dedicated XAUUSD Volume Profile SymbolCustom logic.',
+      };
+    }
+
+    if (logicName !== XAUUSD_EMA50_PULLBACK_TREND_V1) return null;
+
+    return {
+      logicName: XAUUSD_EMA50_PULLBACK_TREND_V1,
+      label: 'XAUUSD M30 EMA50 Pullback Trend',
+      symbol: 'XAUUSD',
+      parameterEnabled: record.parameters && record.parameters.enabled === true,
+      timeframes: 'setup 30m / entry 30m / higher 30m',
+      setup: 'EMA200 trend filter, EMA50 pullback, EMA20 reclaim, RSI14 midline confirmation',
+      risk: 'SL 2.0 ATR14, TP 1.8R, timeout 96 M30 bars',
+      filters: 'Spread <= 60 points or <= 5% ATR, ATR spike guard <= 2.8x',
+      candidatePreset: XAUUSD_EMA50_PULLBACK_TREND_PRESET,
+      candidatePresetApplied: hasXauusdEma50PullbackParameters(record),
+      status: 'Live-ready research strategy after validation; runtime still requires liveEnabled, allowLive, isPrimaryLive, and safety gates',
+      note: 'The UI profile is informational. Enable live only after validation and runtime safety review.',
+    };
+  }
+
   function buildPaperReadiness(record = {}, runtimeStatus = {}) {
     const logicName = getLogicName(record);
+    const paperAllowedLogics = [
+      USDJPY_JPY_MACRO_REVERSAL_V1,
+      XAUUSD_EMA50_PULLBACK_TREND_V1,
+      XAUUSD_MICROSTRUCTURE_SCALP_V1,
+      XAUUSD_VOLUME_PROFILE_STRATEGY_V1,
+      XAUUSD_ASIA_RANGE_BREAKOUT_LN_NY_V1,
+    ];
     const isUsdjpyPaperLogic = logicName === USDJPY_JPY_MACRO_REVERSAL_V1;
     const candidatePresetApplied = isUsdjpyPaperLogic && hasPaperTrialCandidateParameters(record);
     return {
       backtestValidated: candidatePresetApplied,
       candidatePresetApplied,
       candidatePreset: candidatePresetApplied ? PAPER_TRIAL_CANDIDATE_PRESET : '',
-      paperAllowedByLogic: isUsdjpyPaperLogic,
+      paperAllowedByLogic: paperAllowedLogics.includes(logicName),
       paperEnabled: record.paperEnabled === true,
       envEnabled: runtimeStatus.enabled === true,
       envLoaded: runtimeStatus.loaded === true
         || (!Object.prototype.hasOwnProperty.call(runtimeStatus, 'loaded')
           && Object.prototype.hasOwnProperty.call(runtimeStatus, 'enabled')),
       liveEnabled: record.liveEnabled === true,
-      note: 'To start paper trial, manually enable paperEnabled and set SYMBOL_CUSTOM_PAPER_ENABLED=true. Live remains blocked.',
+      allowLive: record.allowLive === true,
+      isPrimaryLive: record.isPrimaryLive === true,
+      liveReadySwitches: record.liveEnabled === true && record.allowLive === true && record.isPrimaryLive === true,
+      note: 'Paper uses paperEnabled plus SYMBOL_CUSTOM_PAPER_ENABLED. Live uses liveEnabled, allowLive, isPrimaryLive, runtime env, and safety gates.',
     };
   }
 
@@ -262,6 +487,7 @@
       status: normalizeString(source.status) || 'draft',
       paperEnabled: source.paperEnabled === true,
       liveEnabled: source.liveEnabled === true,
+      allowLive: source.allowLive === true,
       isPrimaryLive: source.isPrimaryLive === true,
       timeframes: {
         setupTimeframe: normalizeString(source.setupTimeframe),
@@ -300,6 +526,14 @@
     const source = values || {};
     const errors = [];
     const record = source.record || {};
+    const storedParameters = source.parameters || record.parameters || {};
+    const parameters = {
+      ...storedParameters,
+    };
+    if (storedParameters.enabled === false) {
+      parameters.enabled = true;
+      parameters.backtestEnabledOverride = true;
+    }
     const initialBalance = Number(source.initialBalance == null || source.initialBalance === ''
       ? 500
       : source.initialBalance);
@@ -308,7 +542,7 @@
       startDate: normalizeString(source.startDate),
       endDate: normalizeString(source.endDate),
       initialBalance,
-      parameters: source.parameters || record.parameters || {},
+      parameters,
       costModel: source.costModel || { spread: 0, commissionPerTrade: 0, slippage: 0 },
       options: {
         ...(source.options || {}),
@@ -372,8 +606,18 @@
     SYMBOL_CUSTOM_MT5_NOT_CONNECTED_MESSAGE,
     SYMBOL_CUSTOM_MT5_NOT_CONNECTED_HINT,
     USDJPY_JPY_MACRO_REVERSAL_V1,
+    XAUUSD_EMA50_PULLBACK_TREND_V1,
+    XAUUSD_MICROSTRUCTURE_SCALP_V1,
+    XAUUSD_VOLUME_PROFILE_STRATEGY_V1,
+    XAUUSD_ASIA_RANGE_BREAKOUT_LN_NY_V1,
     PAPER_TRIAL_CANDIDATE_PRESET,
+    XAUUSD_EMA50_PULLBACK_TREND_PRESET,
+    XAUUSD_VOLUME_PROFILE_STRATEGY_PRESET,
+    XAUUSD_ASIA_RANGE_BREAKOUT_PRESET,
     PAPER_TRIAL_PARAMETERS,
+    XAUUSD_EMA50_PULLBACK_TREND_PARAMETERS,
+    XAUUSD_VOLUME_PROFILE_STRATEGY_PARAMETERS,
+    XAUUSD_ASIA_RANGE_BREAKOUT_PARAMETERS,
     JSON_FIELD_DEFAULTS,
     DEFAULT_PARAMETER_SCHEMA,
     parseJsonField,
@@ -386,6 +630,10 @@
     findMissingParameterKeys,
     hasMissingLogicSchema,
     buildSchemaSyncWarning,
+    hasXauusdEma50PullbackParameters,
+    hasXauusdVolumeProfileParameters,
+    hasXauusdAsiaRangeBreakoutParameters,
+    getSymbolCustomStrategyProfile,
     buildPaperReadiness,
     buildSymbolCustomSymbolSummaries,
     flattenSymbolCustomReportRow,

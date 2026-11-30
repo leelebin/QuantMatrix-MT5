@@ -1,9 +1,9 @@
-const mt5Service = require('./mt5Service');
 const {
   estimateFetchLimit,
   filterCandlesByRange,
   normalizeDateRange,
 } = require('../utils/candleRange');
+const historicalCandleService = require('./historicalCandleService');
 
 const SYMBOL_CUSTOM_ENTRY_TIMEFRAME_REQUIRED = 'SYMBOL_CUSTOM_ENTRY_TIMEFRAME_REQUIRED';
 const SYMBOL_CUSTOM_BACKTEST_DATE_RANGE_REQUIRED = 'SYMBOL_CUSTOM_BACKTEST_DATE_RANGE_REQUIRED';
@@ -27,8 +27,6 @@ const TIMEFRAME_ALIASES = Object.freeze({
   w1: '1w',
 });
 
-let mt5ConnectPromise = null;
-
 function buildHttpError(message, statusCode, details = undefined) {
   const error = new Error(message);
   error.statusCode = statusCode;
@@ -38,7 +36,8 @@ function buildHttpError(message, statusCode, details = undefined) {
 
 function isMt5NotConnectedError(error) {
   const message = String(error?.message || error || '');
-  return /MT5 not connected/i.test(message)
+  return error?.code === 'MT5_HISTORICAL_DATA_UNAVAILABLE'
+    || /MT5 not connected/i.test(message)
     || /MT5 is not connected/i.test(message)
     || (/connect\(\) first/i.test(message) && /MT5/i.test(message));
 }
@@ -55,28 +54,6 @@ function buildMt5NotConnectedError() {
   error.reasonCode = SYMBOL_CUSTOM_MT5_NOT_CONNECTED;
   error.hint = SYMBOL_CUSTOM_MT5_NOT_CONNECTED_HINT;
   return error;
-}
-
-async function ensureMt5ConnectedForHistoricalCandles() {
-  if (typeof mt5Service.isConnected === 'function' && mt5Service.isConnected()) {
-    return;
-  }
-
-  if (typeof mt5Service.connect !== 'function') {
-    return;
-  }
-
-  if (!mt5ConnectPromise) {
-    mt5ConnectPromise = mt5Service.connect()
-      .catch(() => {
-        throw buildMt5NotConnectedError();
-      })
-      .finally(() => {
-        mt5ConnectPromise = null;
-      });
-  }
-
-  await mt5ConnectPromise;
 }
 
 function normalizeTimeframe(timeframe) {
@@ -126,16 +103,32 @@ function normalizeDateRangeForSymbolCustom(startDate, endDate) {
   }
 }
 
+function resolveCandleVolume(candle = {}) {
+  const realVolume = Number(candle.volume ?? candle.real_volume);
+  if (Number.isFinite(realVolume) && realVolume > 0) return realVolume;
+
+  const tickVolume = Number(candle.tickVolume ?? candle.tick_volume);
+  if (Number.isFinite(tickVolume) && tickVolume > 0) return tickVolume;
+
+  return Number.isFinite(realVolume) ? realVolume : 0;
+}
+
+const { sourceEpochFields } = require('../utils/candleTimeLineage');
+
 function normalizeCandle(candle = {}) {
   const time = candle.time || candle.datetime || candle.timestamp || candle.date || null;
-  return {
+  const normalized = {
+    ...sourceEpochFields(candle.sourceEpoch, candle.sourceEpochUnit),
     time,
     open: Number(candle.open),
     high: Number(candle.high),
     low: Number(candle.low),
     close: Number(candle.close),
-    volume: Number(candle.volume ?? candle.tickVolume ?? candle.tick_volume ?? 0),
+    volume: resolveCandleVolume(candle),
   };
+  if (candle.spread != null) normalized.spread = Number(candle.spread);
+  if (candle.spreadPrice != null) normalized.spreadPrice = Number(candle.spreadPrice);
+  return normalized;
 }
 
 function isValidCandle(candle = {}) {
@@ -156,18 +149,27 @@ function normalizeCandles(candles = []) {
 
 async function fetchHistoricalCandles({ symbol, timeframe, start, endExclusive, limit }) {
   const fetchLimit = limit || estimateFetchLimit(timeframe, start, endExclusive, 10);
-  let rawCandles;
   try {
-    await ensureMt5ConnectedForHistoricalCandles();
-    rawCandles = await mt5Service.getCandles(symbol, timeframe, start, fetchLimit, endExclusive);
+    const window = await historicalCandleService.getCandlesWindow({
+      symbol,
+      timeframe,
+      startTime: start,
+      endTime: endExclusive,
+      limit: fetchLimit,
+    });
+    const candles = filterCandlesByRange(normalizeCandles(window.candles || []), start, endExclusive);
+    Object.defineProperty(candles, 'cacheDiagnostics', {
+      value: window.diagnostics || null,
+      enumerable: false,
+      configurable: true,
+    });
+    return candles;
   } catch (error) {
     if (isMt5NotConnectedError(error)) {
       throw buildMt5NotConnectedError();
     }
     throw error;
   }
-  const normalized = normalizeCandles(rawCandles);
-  return filterCandlesByRange(normalized, start, endExclusive);
 }
 
 async function getSymbolCustomCandles({

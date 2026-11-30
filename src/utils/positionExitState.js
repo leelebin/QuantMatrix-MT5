@@ -96,6 +96,9 @@ function calculateExitMetrics(position, closedSnapshot = {}) {
 
 function resolveStructureAnchor(signal) {
   const candidate = signal?.structureAnchor
+    ?? signal?.metadata?.structureAnchor
+    ?? signal?.entrySwing
+    ?? signal?.metadata?.entrySwing
     ?? signal?.indicatorsSnapshot?.structureAnchor
     ?? signal?.indicatorsSnapshot?.structureLevel;
   const numericCandidate = Number(candidate);
@@ -112,6 +115,9 @@ function buildManagedPositionState({
 } = {}) {
   const initialSl = Number(signal?.sl);
   const targetRMultiple = resolveTargetRMultiple(entryPrice, signal?.tp, initialSl);
+  const structureAnchor = resolveStructureAnchor(signal);
+  const requireNewStructureForProtection = signal?.requireNewStructureForProtection === true
+    || signal?.metadata?.requireNewStructureForProtection === true;
 
   return {
     originalLotSize: lotSize,
@@ -120,7 +126,11 @@ function buildManagedPositionState({
     exitPlanSnapshot: cloneValue(exitPlan),
     partialsExecutedIndices: [],
     maxFavourablePrice: entryPrice,
-    structureAnchor: resolveStructureAnchor(signal),
+    structureAnchor,
+    initialStructureAnchor: structureAnchor,
+    structureAnchorTime: null,
+    protectiveStructureFormed: false,
+    requireNewStructureForProtection,
     higherTfTrend: normalizeHigherTfTrendSnapshot(
       signal?.higherTfTrend
       ?? signal?.indicatorsSnapshot?.higherTfTrend

@@ -5,8 +5,10 @@
  */
 
 const TradeLog = require('../models/TradeLog');
+const PaperTradingState = require('../models/PaperTradingState');
 const notificationHubService = require('./notificationHubService');
-const { paperPositionsDb, positionsDb, tradesDb } = require('../config/db');
+const { paperPositionsDb, positionsDb } = require('../config/db');
+const liveTradeArchiveService = require('./liveTradeArchiveService');
 
 const DEFAULT_SCOPE = 'paper';
 
@@ -86,17 +88,36 @@ class DailyReportService {
     return report;
   }
 
+  async generatePreview(date = new Date(), options = {}) {
+    const reportDate = new Date(date);
+    reportDate.setHours(0, 0, 0, 0);
+    const dateStr = formatDateKey(reportDate);
+    const scope = normalizeReportScope(options.scope || process.env.DAILY_REPORT_SCOPE || DEFAULT_SCOPE);
+    const includeSymbolCustom = parseBoolean(
+      options.includeSymbolCustom ?? process.env.DAILY_REPORT_INCLUDE_SYMBOLCUSTOM,
+      true
+    );
+    const data = await this._loadReportData(reportDate, { scope, includeSymbolCustom });
+    return this._buildReportMessage(dateStr, data, { scope, includeSymbolCustom });
+  }
+
   async _loadReportData(reportDate, options = {}) {
     const { start, end } = getDayRange(reportDate);
     const scopes = expandScopes(options.scope);
     const result = {};
 
     if (scopes.includes('paper')) {
-      const closedTrades = await TradeLog.findClosedByDate(reportDate);
+      const baseline = await PaperTradingState.getBaseline();
+      const closedTrades = (await TradeLog.findClosedByDate(reportDate))
+        .filter((trade) => PaperTradingState.isRecordOnOrAfterBaseline(trade, baseline, 'closedAt'));
       const todayTrades = await TradeLog.findToday();
-      const openedToday = todayTrades.filter((trade) => isWithinDay(trade.openedAt, start, end));
+      const openedToday = todayTrades
+        .filter((trade) => isWithinDay(trade.openedAt, start, end))
+        .filter((trade) => PaperTradingState.isRecordOnOrAfterBaseline(trade, baseline, 'openedAt'));
       const openPositions = await paperPositionsDb.find({});
-      const allTimeStats = await TradeLog.getStats();
+      const allTimeStats = await TradeLog.getStats(
+        PaperTradingState.applyBaselineToClosedTradeQuery({}, baseline)
+      );
 
       result.paper = normalizeScopeData({
         scope: 'paper',
@@ -104,19 +125,25 @@ class DailyReportService {
         openedToday,
         openPositions,
         allTimeStats,
+        baseline,
         includeSymbolCustom: options.includeSymbolCustom,
       });
     }
 
     if (scopes.includes('live')) {
-      const closedTrades = await tradesDb
-        .find({ status: 'CLOSED', closedAt: { $gte: start, $lte: end } })
-        .sort({ closedAt: -1 });
-      const openedToday = await tradesDb
-        .find({ openedAt: { $gte: start, $lte: end } })
-        .sort({ openedAt: -1 });
+      const closedTrades = await liveTradeArchiveService.findTrades(
+        { status: 'CLOSED', closedAt: { $gte: start, $lte: end } },
+        { sort: { closedAt: -1 } }
+      );
+      const openedToday = await liveTradeArchiveService.findTrades(
+        { openedAt: { $gte: start, $lte: end } },
+        { sort: { openedAt: -1 } }
+      );
       const openPositions = await positionsDb.find({});
-      const allClosed = await tradesDb.find({ status: 'CLOSED' });
+      const allClosed = await liveTradeArchiveService.findTrades(
+        { status: 'CLOSED' },
+        { sort: { closedAt: -1 } }
+      );
 
       result.live = normalizeScopeData({
         scope: 'live',
@@ -176,7 +203,13 @@ function appendScopeSection(lines, data, options = {}) {
   appendTopTrades(lines, 'Top Losers', data.topLosers);
   appendOpenPositions(lines, data.openPositions);
 
-  lines.push(`<b>All-Time ${data.scope.toUpperCase()}</b>`);
+  const statsLabel = data.scope === 'paper'
+    ? `Current-Cycle ${data.scope.toUpperCase()}`
+    : `All-Time ${data.scope.toUpperCase()}`;
+  lines.push(`<b>${statsLabel}</b>`);
+  if (data.scope === 'paper' && data.baseline?.resetAt) {
+    lines.push(`Initial Balance: ${formatMoney(data.baseline.initialBalance)} | Since: ${escapeHtml(data.baseline.resetAt.toISOString())}`);
+  }
   lines.push(`Trades: ${data.allTimeStats.totalTrades || 0} | WR: ${formatPercent(data.allTimeStats.winRate || 0)} | P/L: ${formatMoney(data.allTimeStats.totalProfit || 0)}`);
   if (data.allTimeStats.profitFactor !== undefined) {
     lines.push(`Profit Factor: ${data.allTimeStats.profitFactor}`);
@@ -257,7 +290,7 @@ function appendOpenPositions(lines, positions) {
   lines.push('');
 }
 
-function normalizeScopeData({ scope, closedTrades, openedToday, openPositions, allTimeStats, includeSymbolCustom }) {
+function normalizeScopeData({ scope, closedTrades, openedToday, openPositions, allTimeStats, baseline, includeSymbolCustom }) {
   const normalizedClosed = closedTrades.map((trade) => ({ ...trade, scope }));
   const normalizedOpened = openedToday.map((trade) => ({ ...trade, scope }));
   const normalizedOpenPositions = openPositions.map((position) => ({ ...position, scope }));
@@ -286,6 +319,7 @@ function normalizeScopeData({ scope, closedTrades, openedToday, openPositions, a
       .filter((trade) => Number(trade.profitLoss) < 0)
       .sort((a, b) => Number(a.profitLoss || 0) - Number(b.profitLoss || 0)),
     allTimeStats: allTimeStats || buildStats([]),
+    baseline: baseline || null,
   };
 }
 

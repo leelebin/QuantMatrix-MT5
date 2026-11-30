@@ -52,6 +52,7 @@ describe('symbolCustomEngine', () => {
       beConfig: { enabled: false },
       entryConfig: { confirmation: 'stub' },
       exitConfig: { style: 'stub' },
+      executionPolicy: { minExecutionScore: 0.71 },
     }, getCandlesFn, { scope: 'paper', timestamp });
 
     expect(signal).toEqual({
@@ -79,6 +80,7 @@ describe('symbolCustomEngine', () => {
       beConfig: { enabled: false },
       entryConfig: { confirmation: 'stub' },
       exitConfig: { style: 'stub' },
+      executionPolicy: { minExecutionScore: 0.71 },
       metadata: {},
       timestamp,
     });
@@ -209,6 +211,7 @@ describe('symbolCustomEngine', () => {
       },
       {
         signal: 'BUY',
+        entryCandleTime: '2026-05-14T03:00:00.000Z',
         confidence: 0.73,
         marketQualityScore: 0.82,
         marketQualityThreshold: 0.6,
@@ -230,6 +233,7 @@ describe('symbolCustomEngine', () => {
       scope: 'paper',
       source: 'symbolCustom',
       signal: 'BUY',
+      entryCandleTime: '2026-05-14T03:00:00.000Z',
       confidence: 0.73,
       rawConfidence: 0.73,
       marketQualityScore: 0.82,

@@ -2,15 +2,17 @@ const SymbolCustom = require('../models/SymbolCustom');
 const SymbolCustomBacktest = require('../models/SymbolCustomBacktest');
 const { isSymbolCustomRegistered } = require('../symbolCustom/registry');
 const { PLACEHOLDER_SYMBOL_CUSTOM } = require('../symbolCustom/logics/PlaceholderSymbolCustom');
-const { SYMBOL_CUSTOM_LIVE_NOT_SUPPORTED_IN_PHASE_1 } = require('./symbolCustomService');
+const { SYMBOL_CUSTOM_LIVE_RUNTIME_SAFETY_GATED } = require('./symbolCustomService');
 
 const RECOMMENDATIONS = Object.freeze({
   DRAFT_ONLY: 'DRAFT_ONLY',
   PAPER_TESTING: 'PAPER_TESTING',
+  LIVE_READY: 'LIVE_READY',
   NEEDS_BACKTEST: 'NEEDS_BACKTEST',
   PLACEHOLDER_ONLY: 'PLACEHOLDER_ONLY',
   DISABLED: 'DISABLED',
 });
+const LIVE_READY_STATUSES = Object.freeze(['validated', 'live_ready']);
 
 function normalizeSymbol(value) {
   return String(value || '').trim().toUpperCase();
@@ -116,16 +118,40 @@ function buildRecommendation(symbolCustom, latestBacktest, warnings) {
     return RECOMMENDATIONS.PAPER_TESTING;
   }
 
+  if (isLiveRuntimeReady(symbolCustom)) {
+    return RECOMMENDATIONS.LIVE_READY;
+  }
+
   return RECOMMENDATIONS.DRAFT_ONLY;
+}
+
+function isLiveRuntimeReady(symbolCustom = {}) {
+  return symbolCustom.liveEnabled === true
+    && symbolCustom.allowLive === true
+    && symbolCustom.isPrimaryLive === true
+    && LIVE_READY_STATUSES.includes(normalizeString(symbolCustom.status))
+    && symbolCustom.parameters?.enabled !== false;
+}
+
+function buildLiveRuntimeWarnings(symbolCustom = {}) {
+  if (
+    symbolCustom.liveEnabled !== true
+    && symbolCustom.allowLive !== true
+    && symbolCustom.isPrimaryLive !== true
+  ) {
+    return [];
+  }
+
+  return isLiveRuntimeReady(symbolCustom)
+    ? []
+    : [SYMBOL_CUSTOM_LIVE_RUNTIME_SAFETY_GATED];
 }
 
 async function buildSymbolCustomSummary(symbolCustom) {
   const warnings = [];
   const latestBacktest = await buildSymbolCustomBacktestSummary(symbolCustom._id);
 
-  if (symbolCustom.liveEnabled === true) {
-    warnings.push(SYMBOL_CUSTOM_LIVE_NOT_SUPPORTED_IN_PHASE_1);
-  }
+  warnings.push(...buildLiveRuntimeWarnings(symbolCustom));
 
   const logicName = resolveLogicName(symbolCustom);
   const recommendation = buildRecommendation(symbolCustom, latestBacktest, warnings);

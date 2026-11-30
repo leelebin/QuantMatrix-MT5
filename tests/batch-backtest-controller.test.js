@@ -1,6 +1,7 @@
 jest.mock('../src/services/backtestEngine', () => ({
   run: jest.fn(),
   getResults: jest.fn(),
+  getResultsPage: jest.fn(),
   getResult: jest.fn(),
   deleteResult: jest.fn(),
 }));
@@ -37,6 +38,7 @@ jest.mock('../src/services/strategyInstanceService', () => ({
 }));
 
 const backtestController = require('../src/controllers/backtestController');
+const backtestEngine = require('../src/services/backtestEngine');
 const batchBacktestService = require('../src/services/batchBacktestService');
 
 function createRes() {
@@ -59,6 +61,24 @@ describe('batch backtest controller', () => {
     jest.clearAllMocks();
   });
 
+  test('getResults returns compatible paginated single backtest history', async () => {
+    backtestEngine.getResultsPage.mockResolvedValue({
+      items: [{ _id: 'bt-51', symbol: 'EURUSD' }],
+      pagination: { page: 2, pageSize: 50, total: 51, totalPages: 2, hasMore: false },
+    });
+    const res = createRes();
+
+    await backtestController.getResults({ query: { page: '2', pageSize: '50' } }, res);
+
+    expect(backtestEngine.getResultsPage).toHaveBeenCalledWith({ page: '2', pageSize: '50' });
+    expect(res.payload).toEqual({
+      success: true,
+      data: [{ _id: 'bt-51', symbol: 'EURUSD' }],
+      count: 1,
+      pagination: { page: 2, pageSize: 50, total: 51, totalPages: 2, hasMore: false },
+    });
+  });
+
   test('runBatchBacktest starts a job and returns its summary', async () => {
     batchBacktestService.startJob.mockResolvedValue({ _id: 'job-1' });
     batchBacktestService.getJob.mockResolvedValue({
@@ -73,6 +93,8 @@ describe('batch backtest controller', () => {
         endDate: '2025-04-10',
         initialBalance: 10000,
         timeframeMode: 'strategy_default',
+        strategyScopeMode: 'paper_enabled_symbol_customs',
+        symbolCustomEnabled: true,
       },
     };
     const res = createRes();
@@ -85,6 +107,8 @@ describe('batch backtest controller', () => {
       endDate: '2025-04-10',
       initialBalance: 10000,
       timeframeMode: 'strategy_default',
+      strategyScopeMode: 'paper_enabled_symbol_customs',
+      symbolCustomEnabled: true,
     }), expect.any(Object));
     expect(res.payload).toEqual(expect.objectContaining({
       success: true,

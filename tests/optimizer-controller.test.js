@@ -69,6 +69,12 @@ function createRes() {
   };
 }
 
+function deferred() {
+  let resolve;
+  const promise = new Promise((done) => { resolve = done; });
+  return { promise, resolve };
+}
+
 function createCandles(startIso, stepMinutes, count) {
   const startMs = new Date(startIso).getTime();
   const stepMs = stepMinutes * 60 * 1000;
@@ -169,7 +175,7 @@ describe('optimizer controller', () => {
 
   test('runOptimizer uses strategy execution timeframes for VolumeFlowHybrid and forwards them to the optimizer service', async () => {
     const primaryCandles = createCandles('2026-03-31T00:00:00.000Z', 5, 700);
-    const higherCandles = createCandles('2026-03-20T00:00:00.000Z', 15, 700);
+    const higherCandles = createCandles('2026-03-28T00:00:00.000Z', 15, 1200);
     const entryCandles = createCandles('2026-03-31T00:00:00.000Z', 1, 4000);
 
     Strategy.findByName.mockResolvedValue({
@@ -210,6 +216,7 @@ describe('optimizer controller', () => {
         startDate: '2026-04-01',
         endDate: '2026-04-05',
         initialBalance: 25000,
+        validationMode: 'legacy_grid',
       },
     };
     const res = createRes();
@@ -229,7 +236,8 @@ describe('optimizer controller', () => {
       '5m',
       expect.any(Date),
       expect.any(Number),
-      expect.any(Date)
+      expect.any(Date),
+      { closedOnly: true }
     );
     expect(mt5Service.getCandles).toHaveBeenNthCalledWith(
       2,
@@ -237,7 +245,8 @@ describe('optimizer controller', () => {
       '15m',
       expect.any(Date),
       expect.any(Number),
-      expect.any(Date)
+      expect.any(Date),
+      { closedOnly: true }
     );
     expect(mt5Service.getCandles).toHaveBeenNthCalledWith(
       3,
@@ -245,7 +254,8 @@ describe('optimizer controller', () => {
       '1m',
       expect.any(Date),
       expect.any(Number),
-      expect.any(Date)
+      expect.any(Date),
+      { closedOnly: true }
     );
     expect(optimizerService.run).toHaveBeenCalledWith(expect.objectContaining({
       symbol: 'XAUUSD',
@@ -375,6 +385,7 @@ describe('optimizer controller', () => {
         strategyType: 'TrendFollowing',
         startDate: '2026-04-01',
         endDate: '2026-04-05',
+        validationMode: 'legacy_grid',
       },
     };
     const res = createRes();
@@ -395,6 +406,86 @@ describe('optimizer controller', () => {
     }));
   });
 
+  test.each([false, true])('runOptimizer guards queued and finalizing jobs (stop while queued: %p)', async (stopWhileQueued) => {
+    const queue = require('../src/services/researchTaskQueueService');
+    const blocker = deferred();
+    const active = queue.enqueue({ type: 'interactive' }, () => blocker.promise);
+    const accepted = deferred();
+    const saving = deferred();
+    const saved = deferred();
+    if (!stopWhileQueued) {
+      OptimizerRun.createFromResult.mockImplementationOnce(() => {
+        saving.resolve();
+        return saved.promise;
+      });
+    }
+    mt5Service.getCandles.mockResolvedValue(createCandles('2026-03-01T00:00:00.000Z', 60, 900));
+    const req = { body: {
+      symbol: 'EURUSD', strategyType: 'TrendFollowing',
+      startDate: '2026-04-01', endDate: '2026-04-05', validationMode: 'legacy_grid',
+    } };
+    const res = createRes();
+    res.json = (payload) => {
+      res.payload = payload;
+      accepted.resolve(payload);
+      return res;
+    };
+    const run = optimizerController.runOptimizer(req, res);
+    try {
+      const response = await accepted.promise;
+      expect(response.success).toBe(true);
+      const { jobId } = response.data;
+      const progress = createRes();
+      optimizerController.getProgress({}, progress);
+      expect(progress.payload.data).toMatchObject({ jobId, phase: 'queued', running: true });
+      const earlyResult = createRes();
+      await optimizerController.getResult({}, earlyResult);
+      expect(earlyResult.statusCode).toBe(409);
+      const duplicate = createRes();
+      await optimizerController.runOptimizer(req, duplicate);
+      expect(duplicate.statusCode).toBe(409);
+      expect(optimizerService.run).not.toHaveBeenCalled();
+
+      if (stopWhileQueued) {
+        const stop = createRes();
+        optimizerController.stopOptimizer({}, stop);
+        expect(stop.payload.data).toMatchObject({ jobId, accepted: true, stopRequested: true });
+        await run;
+        expect(optimizerService.run).not.toHaveBeenCalled();
+        expect(OptimizerRun.createFromResult).not.toHaveBeenCalled();
+      } else {
+        blocker.resolve();
+        await active;
+        await jest.runOnlyPendingTimersAsync();
+        await saving.promise;
+        optimizerController.getProgress({}, progress);
+        expect(progress.payload.data).toMatchObject({ jobId, phase: 'finalizing', running: true });
+        const stop = createRes();
+        optimizerController.stopOptimizer({}, stop);
+        expect(stop.payload.data).toMatchObject({ jobId, accepted: false });
+        saved.resolve({ _id: 'opt-history-1' });
+        await run;
+      }
+
+      optimizerController.getProgress({}, progress);
+      expect(progress.payload.data).toMatchObject({ jobId, phase: stopWhileQueued ? 'stopped' : 'completed', running: false });
+      const result = createRes();
+      await optimizerController.getResult({}, result);
+      expect(result.payload).toMatchObject({ success: true, data: stopWhileQueued
+        ? { stopped: true }
+        : { totalCombinations: 1, historyId: 'opt-history-1' } });
+      expect(result.payload.data).not.toHaveProperty('allResults');
+      await optimizerController.getFullResult({}, result);
+      expect(result.payload.data.allResults).toEqual([]);
+    } finally {
+      saved.resolve({ _id: 'opt-history-1' });
+      blocker.resolve();
+      await active;
+      await jest.runOnlyPendingTimersAsync();
+      await run;
+    }
+  });
+
   test('runOptimizer accepts new backend optimizeFor values', async () => {
     const primaryCandles = createCandles('2026-03-01T00:00:00.000Z', 60, 900);
     mt5Service.getCandles.mockResolvedValue(primaryCandles);
@@ -409,6 +500,7 @@ describe('optimizer controller', () => {
         startDate: '2026-04-01',
         endDate: '2026-04-05',
         optimizeFor: 'robustScore',
+        validationMode: 'legacy_grid',
       },
     };
     const res = createRes();
@@ -440,6 +532,7 @@ describe('optimizer controller', () => {
         strategyType: 'TrendFollowing',
         startDate: '2026-04-01',
         endDate: '2026-04-05',
+        validationMode: 'legacy_grid',
         costModel: {
           spreadPips: '1.2',
           slippagePips: 0.4,

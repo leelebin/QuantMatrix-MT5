@@ -4,6 +4,8 @@ const path = require('path');
 const LOG_DIR = path.resolve(process.cwd(), 'logs');
 const MAX_FILE_BYTES = 5 * 1024 * 1024; // 5 MB
 const MAX_ROTATIONS = 5;
+// Unit/integration tests must never append to or rotate runtime evidence logs.
+const IS_TEST_ENV = process.env.NODE_ENV === 'test' || typeof process.env.JEST_WORKER_ID !== 'undefined';
 
 let initialized = false;
 
@@ -38,6 +40,7 @@ function rotateIfNeeded(filePath) {
 }
 
 function writeLine(fileName, line) {
+  if (IS_TEST_ENV) return;
   try {
     ensureDir();
     const filePath = path.join(LOG_DIR, fileName);
@@ -81,6 +84,7 @@ function executionAudit(record) {
 
 // Install console.log/error mirroring once. Keeps console working.
 function install() {
+  if (IS_TEST_ENV) return;
   if (initialized) return;
   initialized = true;
   ensureDir();

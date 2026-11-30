@@ -304,6 +304,51 @@ describe('symbolPlaybookReportService', () => {
     }));
   });
 
+  test('includes broker profit aliases and losses in net P/L', async () => {
+    mockLiveRows.push(
+      closedTrade({
+        symbol: 'XAUUSD',
+        setupType: 'event_breakout',
+        profitLoss: null,
+        profit: 100,
+        plannedRiskAmount: 50,
+      }),
+      closedTrade({
+        symbol: 'XAUUSD',
+        setupType: 'event_breakout',
+        profitLoss: null,
+        profit: -45.65,
+        plannedRiskAmount: 50,
+      }),
+      closedTrade({
+        symbol: 'XAUUSD',
+        setupType: 'event_breakout',
+        profitLoss: null,
+        profit_loss_usd: -10,
+        plannedRiskAmount: 50,
+      })
+    );
+
+    const report = await getSymbolPlaybookReport({ since: '2026-04-27', scope: 'live' });
+    const xauusd = report.symbols[0];
+
+    expect(xauusd).toEqual(expect.objectContaining({
+      symbol: 'XAUUSD',
+      trades: 3,
+      netPnl: 44.35,
+      grossWin: 100,
+      grossLoss: 55.65,
+      profitFactor: 1.7969,
+      winRate: 0.3333,
+      avgR: 0.2957,
+      maxSingleLoss: -45.65,
+    }));
+    expect(xauusd.setups[0]).toEqual(expect.objectContaining({
+      netPnl: 44.35,
+      maxSingleLoss: -45.65,
+    }));
+  });
+
   test('suggests disable only for enough clearly negative data', async () => {
     mockPaperRows.push(
       closedTrade({ symbol: 'GBPUSD', setupType: 'm15_intraday_pullback', profitLoss: 10 }),

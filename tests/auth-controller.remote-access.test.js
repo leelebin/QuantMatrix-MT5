@@ -79,6 +79,53 @@ describe('auth controller remote access behavior', () => {
     });
   });
 
+  test('issues a transient access token only to a loopback request', async () => {
+    User.findOne.mockResolvedValue({
+      _id: 'local-user-1',
+      email: 'trader@example.com',
+      isActive: true,
+    });
+
+    const res = createRes();
+    await authController.createLocalSession({
+      socket: { remoteAddress: '::ffff:127.0.0.1' },
+      headers: { origin: 'http://localhost:5000', host: 'localhost:5000' },
+    }, res);
+
+    expect(User.findOne).toHaveBeenCalledWith({ isActive: true });
+    expect(res.statusCode).toBe(200);
+    expect(res.payload).toEqual({
+      success: true,
+      data: {
+        accessToken: 'access-token',
+        localOnly: true,
+      },
+    });
+  });
+
+  test('rejects local-session requests that do not originate from loopback', async () => {
+    const res = createRes();
+    await authController.createLocalSession({
+      socket: { remoteAddress: '192.168.1.25' },
+      headers: { origin: 'http://localhost:5000', host: 'localhost:5000' },
+    }, res);
+
+    expect(User.findOne).not.toHaveBeenCalled();
+    expect(res.statusCode).toBe(403);
+    expect(res.payload.message).toContain('only from this machine');
+  });
+
+  test('rejects a cross-origin browser request even when its socket is loopback', async () => {
+    const res = createRes();
+    await authController.createLocalSession({
+      socket: { remoteAddress: '127.0.0.1' },
+      headers: { origin: 'https://untrusted.example', host: 'localhost:5000' },
+    }, res);
+
+    expect(User.findOne).not.toHaveBeenCalled();
+    expect(res.statusCode).toBe(403);
+  });
+
   test('forgotPassword builds reset URLs from the public base URL resolver', async () => {
     User.findOne.mockResolvedValue({
       _id: 'user-1',

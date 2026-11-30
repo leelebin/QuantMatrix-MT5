@@ -16,15 +16,28 @@ const mockBacktestsDb = makeDb();
 const mockBatchBacktestJobsDb = makeDb();
 const mockDecisionAuditDb = makeDb();
 const mockExecutionAuditDb = makeDb();
+const mockTradesDb = makeDb();
+mockTradesDb.__isLazyDatastore = true;
+mockTradesDb.__isLoaded = jest.fn(() => false);
+mockTradesDb.__load = jest.fn(async () => mockTradesDb);
+
+const mockArchiveClosedTrades = jest.fn();
+const mockGetArchiveStatus = jest.fn();
 
 jest.mock('../src/config/db', () => ({
   DATA_DIR: 'C:\\fake-data',
   DATABASES: {
+    trades: { filename: 'trades.db', db: mockTradesDb, lazy: true },
     backtests: { filename: 'backtests.db', db: mockBacktestsDb },
     batchBacktestJobs: { filename: 'batch_backtest_jobs.db', db: mockBatchBacktestJobsDb },
     decisionAudit: { filename: 'decision_audit.db', db: mockDecisionAuditDb },
     executionAudit: { filename: 'execution_audit.db', db: mockExecutionAuditDb },
   },
+}));
+
+jest.mock('../src/services/liveTradeArchiveService', () => ({
+  archiveClosedTrades: mockArchiveClosedTrades,
+  getArchiveStatus: mockGetArchiveStatus,
 }));
 
 const databaseMaintenanceService = require('../src/services/databaseMaintenanceService');
@@ -40,6 +53,26 @@ describe('database maintenance service', () => {
     mockDecisionAuditDb.remove.mockResolvedValue(3);
     mockExecutionAuditDb.count.mockResolvedValue(4);
     mockExecutionAuditDb.remove.mockResolvedValue(4);
+    mockTradesDb.count.mockResolvedValue(999);
+    mockTradesDb.__isLoaded.mockReturnValue(false);
+    mockArchiveClosedTrades.mockResolvedValue({ dryRun: true, eligible: 2 });
+    mockGetArchiveStatus.mockReturnValue({ totalRecords: 10 });
+  });
+
+  test('getDatabaseStatus does not load lazy tradesDb just to count records', async () => {
+    const result = await databaseMaintenanceService.getDatabaseStatus();
+    const trades = result.databases.find((database) => database.name === 'trades');
+
+    expect(trades).toEqual(expect.objectContaining({
+      name: 'trades',
+      lazy: true,
+      loaded: false,
+      count: null,
+      countSkippedReason: 'lazy datastore not loaded',
+      compactSupported: true,
+    }));
+    expect(mockTradesDb.count).not.toHaveBeenCalled();
+    expect(mockTradesDb.__load).not.toHaveBeenCalled();
   });
 
   test('cleanupOldRecords previews supported targets without deleting', async () => {
@@ -107,5 +140,58 @@ describe('database maintenance service', () => {
         compacted: true,
       }),
     ]);
+  });
+
+  test('compactDatabases can compact a selected lazy database by loading it explicitly', async () => {
+    const result = await databaseMaintenanceService.compactDatabases({
+      targets: ['trades'],
+      timeoutMs: 5000,
+    });
+
+    expect(mockTradesDb.__load).toHaveBeenCalledTimes(1);
+    expect(mockTradesDb.persistence.compactDatafile).toHaveBeenCalledTimes(1);
+    expect(result.results[0]).toEqual(expect.objectContaining({
+      name: 'trades',
+      filename: 'trades.db',
+      compacted: true,
+    }));
+  });
+
+  test('getLiveTradeArchiveStatus returns archive summary and dry-run preview', async () => {
+    const result = await databaseMaintenanceService.getLiveTradeArchiveStatus({
+      retentionDays: 45,
+      limit: 100,
+    });
+
+    expect(mockArchiveClosedTrades).toHaveBeenCalledWith(expect.objectContaining({
+      dryRun: true,
+      retentionDays: 45,
+      limit: 100,
+    }));
+    expect(mockGetArchiveStatus).toHaveBeenCalledWith(expect.objectContaining({
+      retentionDays: 45,
+      limit: 100,
+    }));
+    expect(result.archive).toEqual({ totalRecords: 10 });
+    expect(result.preview).toEqual({ dryRun: true, eligible: 2 });
+  });
+
+  test('archiveClosedLiveTrades defaults to dry-run and forwards confirmation options', async () => {
+    mockArchiveClosedTrades.mockResolvedValueOnce({ dryRun: false, archived: 2 });
+
+    const result = await databaseMaintenanceService.archiveClosedLiveTrades({
+      dryRun: false,
+      confirm: 'ARCHIVE_CLOSED_LIVE_TRADES',
+      compact: true,
+      retentionDays: 60,
+    });
+
+    expect(mockArchiveClosedTrades).toHaveBeenCalledWith(expect.objectContaining({
+      dryRun: false,
+      confirm: 'ARCHIVE_CLOSED_LIVE_TRADES',
+      compact: true,
+      retentionDays: 60,
+    }));
+    expect(result).toEqual({ dryRun: false, archived: 2 });
   });
 });

@@ -6,9 +6,14 @@ const symbolCustomReportService = require('../services/symbolCustomReportService
 const symbolCustomOptimizerService = require('../services/symbolCustomOptimizerService');
 const symbolCustomSafetyAuditService = require('../services/symbolCustomSafetyAuditService');
 const symbolCustomPaperRuntimeService = require('../services/symbolCustomPaperRuntimeService');
+const symbolCustomLiveRuntimeService = require('../services/symbolCustomLiveRuntimeService');
+const symbolCustomPaperCandleProviderService = require('../services/symbolCustomPaperCandleProviderService');
 const symbolCustomEvaluationService = require('../services/symbolCustomEvaluationService');
 const symbolCustomPresetComparisonService = require('../services/symbolCustomPresetComparisonService');
 const symbolCustomCandidateValidationService = require('../services/symbolCustomCandidateValidationService');
+const symbolCustomBacktestProgressService = require('../services/symbolCustomBacktestProgressService');
+const symbolCustomBacktestQueueService = require('../services/symbolCustomBacktestQueueService');
+const researchTaskQueueService = require('../services/researchTaskQueueService');
 
 function sendMutationResponse(res, result) {
   const payload = {
@@ -84,7 +89,7 @@ exports.create = async (req, res) => {
 
 exports.ensureDefaults = async (req, res) => {
   try {
-    const result = await symbolCustomSeedService.ensureDefaultSymbolCustomDrafts();
+    const result = await symbolCustomSeedService.ensureDefaultSymbolCustomDrafts(undefined, req.body || {});
     return res.json({
       success: true,
       createdCount: result.createdCount,
@@ -142,16 +147,156 @@ exports.scanPaperRuntimeOnce = async (req, res) => {
   }
 };
 
+exports.liveRuntimeStatus = async (req, res) => {
+  try {
+    return res.json({
+      success: true,
+      ...symbolCustomLiveRuntimeService.getStatus(),
+    });
+  } catch (error) {
+    return handleError(res, error, 'Failed to load SymbolCustom live runtime status');
+  }
+};
+
+exports.startLiveRuntime = async (req, res) => {
+  try {
+    const result = symbolCustomLiveRuntimeService.start({
+      getCandlesFn: symbolCustomPaperCandleProviderService.getSymbolCustomLiveCandles,
+    });
+    return res.json({
+      success: result.success !== false,
+      ...result,
+    });
+  } catch (error) {
+    return handleError(res, error, 'Failed to start SymbolCustom live runtime');
+  }
+};
+
+exports.stopLiveRuntime = async (req, res) => {
+  try {
+    const result = symbolCustomLiveRuntimeService.stop();
+    return res.json({
+      success: true,
+      ...result,
+    });
+  } catch (error) {
+    return handleError(res, error, 'Failed to stop SymbolCustom live runtime');
+  }
+};
+
+exports.scanLiveRuntimeOnce = async (req, res) => {
+  try {
+    const result = await symbolCustomLiveRuntimeService.runLiveScan({
+      getCandlesFn: symbolCustomPaperCandleProviderService.getSymbolCustomLiveCandles,
+    });
+    return res.json({
+      success: true,
+      ...result,
+    });
+  } catch (error) {
+    return handleError(res, error, 'Failed to scan SymbolCustom live runtime');
+  }
+};
+
 exports.runBacktest = async (req, res) => {
   try {
-    const backtest = await symbolCustomBacktestService.runSymbolCustomBacktest({
-      ...(req.body || {}),
+    const requestBody = req.body || {};
+    const payload = {
+      ...requestBody,
       symbolCustomId: req.params.id,
-    });
+    };
+    const progressRunId = requestBody.progressRunId || requestBody.options?.progressRunId;
+    if (progressRunId) payload.progressRunId = progressRunId;
+    const backtest = await researchTaskQueueService.enqueue({
+      type: 'single',
+      id: progressRunId ? `symbol-custom-backtest-${progressRunId}` : undefined,
+    }, () => symbolCustomBacktestService.runSymbolCustomBacktest({ ...payload }));
     const evaluation = symbolCustomEvaluationService.evaluateSymbolCustomBacktest(backtest);
     return res.json({ success: true, backtest, evaluation });
   } catch (error) {
     return handleError(res, error, 'Failed to run SymbolCustom backtest');
+  }
+};
+
+exports.getBacktestProgress = (req, res) => {
+  const progress = symbolCustomBacktestProgressService.getRun(req.params.runId);
+  if (!progress) {
+    return res.status(404).json({
+      success: false,
+      message: 'Backtest progress not found',
+    });
+  }
+  return res.json({
+    success: true,
+    progress,
+  });
+};
+
+exports.createBacktestJobs = async (req, res) => {
+  try {
+    const result = await symbolCustomBacktestQueueService.enqueue(req.body || {});
+    return res.status(202).json({ success: true, ...result });
+  } catch (error) {
+    return handleError(res, error, 'Failed to queue SymbolCustom backtest');
+  }
+};
+
+exports.listBacktestJobs = async (req, res) => {
+  try {
+    const queue = await symbolCustomBacktestQueueService.getQueueSnapshot({
+      queueLimit: req.query?.queueLimit,
+      recentLimit: req.query?.recentLimit,
+    });
+    return res.json({ success: true, queue });
+  } catch (error) {
+    return handleError(res, error, 'Failed to list SymbolCustom backtest jobs');
+  }
+};
+
+exports.getBacktestJob = async (req, res) => {
+  try {
+    const job = await symbolCustomBacktestQueueService.getJob(req.params.jobId);
+    if (!job) {
+      return res.status(404).json({ success: false, message: 'SymbolCustom backtest job not found' });
+    }
+    return res.json({ success: true, job });
+  } catch (error) {
+    return handleError(res, error, 'Failed to load SymbolCustom backtest job');
+  }
+};
+
+function getBacktestCancellationRequester(req = {}) {
+  return req.user?._id
+    || req.user?.id
+    || req.user?.email
+    || req.user?.username
+    || 'dashboard';
+}
+
+exports.cancelBacktestJob = async (req, res) => {
+  try {
+    const result = await symbolCustomBacktestQueueService.cancelJob(req.params.jobId, {
+      reason: req.body?.reason,
+      requestedBy: getBacktestCancellationRequester(req),
+    });
+    const statusCode = result.job?.status === 'cancelling' ? 202 : 200;
+    return res.status(statusCode).json({ success: true, ...result });
+  } catch (error) {
+    return handleError(res, error, 'Failed to cancel SymbolCustom backtest job');
+  }
+};
+
+exports.cancelBacktestJobGroup = async (req, res) => {
+  try {
+    const result = await symbolCustomBacktestQueueService.cancelGroup(req.params.groupId, {
+      reason: req.body?.reason,
+      includeRunning: req.body?.includeRunning === true,
+      requestedBy: getBacktestCancellationRequester(req),
+    });
+    const statusCode = result.cancellingCount > 0 ? 202 : 200;
+    return res.status(statusCode).json({ success: true, ...result });
+  } catch (error) {
+    return handleError(res, error, 'Failed to cancel SymbolCustom backtest group');
   }
 };
 
@@ -245,10 +390,12 @@ exports.applyCandidateParameters = async (req, res) => {
 
 exports.createOptimizerRun = async (req, res) => {
   try {
-    const optimizerRun = await symbolCustomOptimizerService.createOptimizerRun({
-      ...(req.body || {}),
-      symbolCustomId: req.params.id,
-    });
+    const optimizerRun = await researchTaskQueueService.enqueue({
+      type: 'optimizer',
+      requestedWorkers: req.body?.parallelWorkers,
+    }, () => symbolCustomOptimizerService.createOptimizerRun({
+      ...(req.body || {}), symbolCustomId: req.params.id,
+    }));
     return res.json({ success: true, optimizerRun });
   } catch (error) {
     return handleError(res, error, 'Failed to create SymbolCustom optimizer run');
@@ -294,11 +441,12 @@ exports.removeOptimizerRun = async (req, res) => {
 
 exports.listBacktests = async (req, res) => {
   try {
-    const backtests = await symbolCustomBacktestService.listSymbolCustomBacktests(req.query || {});
+    const result = await symbolCustomBacktestService.listSymbolCustomBacktestsPage(req.query || {});
     return res.json({
       success: true,
-      count: backtests.length,
-      backtests,
+      count: result.backtests.length,
+      backtests: result.backtests,
+      pagination: result.pagination,
     });
   } catch (error) {
     return handleError(res, error, 'Failed to list SymbolCustom backtests');
@@ -314,6 +462,21 @@ exports.getBacktestById = async (req, res) => {
     return res.json({ success: true, backtest });
   } catch (error) {
     return handleError(res, error, 'Failed to load SymbolCustom backtest');
+  }
+};
+
+exports.getBacktestChartWindow = async (req, res) => {
+  try {
+    const result = await symbolCustomBacktestService.getSymbolCustomBacktestChartWindow(
+      req.params.backtestId,
+      req.query || {}
+    );
+    if (!result) {
+      return res.status(404).json({ success: false, message: 'SymbolCustom backtest not found' });
+    }
+    return res.json({ success: true, ...result });
+  } catch (error) {
+    return handleError(res, error, 'Failed to load SymbolCustom chart window');
   }
 };
 

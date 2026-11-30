@@ -90,6 +90,8 @@ const baseInstrument = {
 function buildPosition(overrides = {}) {
   return {
     _id: 'pos-1',
+    status: 'OPEN',
+    accountKey: 'fixture-account',
     mt5PositionId: '12345',
     symbol: 'EURUSD',
     strategy: 'TrendFollowing',
@@ -332,7 +334,16 @@ describe('evaluatePosition — partial TP volume validation', () => {
     });
     fakePositionsDb._seed(position);
     const policy = { ...getDefaultTradeManagementPolicy(), allowPartialTakeProfit: true };
-    const partial = jest.fn(async () => ({ ok: true }));
+    const writes = jest.spyOn(fakePositionsDb, 'update');
+    const partial = jest.fn(async () => {
+      // Emulate the coordinator's durable write, outside the consumer's writer.
+      fakePositionsDb._seed({ ...position, lotSize: 0.1, partialCloseCompletedKeys: ['trade_management:partial'] });
+      return { coordinatorVersion: 'durable_partial_close_intent_v1', requestId: 'fixture-request',
+        actionKey: 'trade_management:partial', success: true, applied: true, status: 'CONFIRMED_REMAINDER',
+        receipt: { contract: 'broker_partial_close_receipt_v1', passed: true, requestedSatisfied: true,
+          status: 'CONFIRMED_REMAINDER', accountKey: position.accountKey, positionId: '12345',
+          requestedVolume: 0.1, actualClosedVolume: 0.1, beforeRemainingVolume: 0.2, remainingVolume: 0.1 } };
+    });
 
     const events = await tradeManagementService.evaluatePosition({
       position,
@@ -350,7 +361,40 @@ describe('evaluatePosition — partial TP volume validation', () => {
     expect(position.lotSize).toBeCloseTo(0.10, 6);
     expect(fakePositionsDb._get('pos-1').lotSize).toBeCloseTo(0.10, 6);
     expect(events.map((e) => e.type)).toContain(EVENT.PARTIAL_TP_EXECUTED);
+    for (const [, modifier] of writes.mock.calls) expect(modifier.$set).not.toHaveProperty('lotSize');
+    writes.mockRestore();
   });
+});
+
+describe('partial receipt and stale-position fail-closed gates', () => {
+  test.each([{ success: true }, { brokerAccepted: true, retcode: 10010 }, { success: false }])(
+    'bare callback response %j is pending, not executed, and cannot decrement quantity', async (response) => {
+      const position = buildPosition({ lotSize: 0.2, openedAt: new Date(Date.now() - 30 * 60 * 1000).toISOString() });
+      fakePositionsDb._seed(position);
+      const partial = jest.fn(async () => response); const close = jest.fn(); const modify = jest.fn();
+      const events = await tradeManagementService.evaluatePosition({ position, instrument: baseInstrument,
+        policy: { ...getDefaultTradeManagementPolicy(), allowPartialTakeProfit: true, enableExitOnInvalidation: true },
+        scanMode: 'heavy', currentPrice: 1.103, now: new Date(),
+        actions: { closePositionFn: close, partialCloseFn: partial, modifySlFn: modify } });
+      expect(partial).toHaveBeenCalledTimes(1); expect(close).not.toHaveBeenCalled();
+      expect(modify).not.toHaveBeenCalled(); expect(position.lotSize).toBe(0.2);
+      expect(fakePositionsDb._get(position._id).lotSize).toBe(0.2);
+      expect(events.map((event) => event.type)).toContain(EVENT.PARTIAL_TP_PENDING);
+      expect(events.map((event) => event.type)).not.toContain(EVENT.PARTIAL_TP_EXECUTED);
+    }
+  );
+
+  test.each([{ status: 'RECONCILIATION_PENDING' }, { closeSubmissionState: 'UNKNOWN' },
+    { partialCloseIntent: { state: 'PREPARING' } }, { lotSize: 0.3 }, { type: 'SELL' }])(
+    'stale position with fresh state %j cannot invoke any action callback', async (change) => {
+      const position = buildPosition({ lotSize: 0.2 }); fakePositionsDb._seed({ ...position, ...change });
+      const actions = { modifySlFn: jest.fn(), partialCloseFn: jest.fn(), closePositionFn: jest.fn() };
+      expect((await tradeManagementService._tryModifySl({ position, actions, newSl: 1.1 })).success).toBe(false);
+      expect((await tradeManagementService._tryPartialClose({ position, actions, volume: 0.1 })).success).toBe(false);
+      expect((await tradeManagementService._tryClose({ position, actions, reason: 'fixture' })).success).toBe(false);
+      for (const callback of Object.values(actions)) expect(callback).not.toHaveBeenCalled();
+    }
+  );
 });
 
 describe('evaluatePosition — invalidation only on heavy scan', () => {

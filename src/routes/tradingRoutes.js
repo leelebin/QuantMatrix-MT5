@@ -1,6 +1,6 @@
 const express = require('express');
 const router = express.Router();
-const { protect } = require('../middleware/auth');
+const { protect, authorizeTradingOperator } = require('../middleware/auth');
 const {
   startTrading,
   stopTrading,
@@ -13,12 +13,12 @@ const {
 
 router.use(protect);
 
-router.post('/start', startTrading);
-router.post('/stop', stopTrading);
+router.post('/start', authorizeTradingOperator, startTrading);
+router.post('/stop', authorizeTradingOperator, stopTrading);
 router.get('/status', getStatus);
 router.get('/account', getAccount);
-router.post('/test-order', testOrder);
+router.post('/test-order', authorizeTradingOperator, testOrder);
 router.get('/symbols', getSymbolsStatus);
-router.post('/symbols/rediscover', rediscoverSymbols);
+router.post('/symbols/rediscover', authorizeTradingOperator, rediscoverSymbols);
 
 module.exports = router;

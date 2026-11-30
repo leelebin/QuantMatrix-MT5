@@ -8,6 +8,8 @@ const KNOWN_STRATEGY_NAMES = [
 ];
 
 const TRUNCATED_STRATEGY_LENGTH = 13;
+const BROKER_COMMENT_MAX_LENGTH = 31;
+const SYMBOL_CUSTOM_STRATEGY_LABEL = 'SC';
 
 function normalizeStrategyKey(strategy = '') {
   return String(strategy || '').trim().replace(/[\s_-]+/g, '').toLowerCase();
@@ -57,12 +59,32 @@ function parseStrategyFromBrokerComment(comment = '') {
   return parts.length >= 2 ? normalizeStrategyName(parts[1]) : null;
 }
 
+function isSymbolCustomSignal(signal = {}) {
+  return signal.source === 'symbolCustom' || signal.strategyType === 'SymbolCustom' || Boolean(signal.symbolCustomName);
+}
+
+function formatConfidence(value) {
+  return Number.isFinite(value) ? Number(value).toFixed(2) : 'NA';
+}
+
+function buildSymbolCustomBrokerComment(signal = {}, prefix = 'QM') {
+  const symbol = String(signal.symbol || 'SYM').replace(/[^A-Za-z0-9]/g, '').slice(0, 10) || 'SYM';
+  const side = String(signal.signal || signal.type || 'NA').toUpperCase().slice(0, 1) || 'N';
+  const confidence = formatConfidence(signal.confidence);
+  const raw = [prefix, SYMBOL_CUSTOM_STRATEGY_LABEL, symbol, side, confidence].join('|');
+  return raw.slice(0, BROKER_COMMENT_MAX_LENGTH);
+}
+
 function buildBrokerComment(signal = {}, prefix = 'QM') {
+  if (isSymbolCustomSignal(signal)) {
+    return buildSymbolCustomBrokerComment(signal, prefix);
+  }
+
   const strategy = normalizeStrategyName(signal.strategy || 'Strategy') || 'Strategy';
   const side = signal.signal || signal.type || 'NA';
-  const confidence = Number.isFinite(signal.confidence) ? Number(signal.confidence).toFixed(2) : 'NA';
+  const confidence = formatConfidence(signal.confidence);
   const raw = [prefix, strategy, side, confidence].join('|');
-  return raw.length <= 31 ? raw : raw.slice(0, 31);
+  return raw.length <= BROKER_COMMENT_MAX_LENGTH ? raw : raw.slice(0, BROKER_COMMENT_MAX_LENGTH);
 }
 
 function buildTradeComment(signal = {}, fallbackComment = '') {

@@ -18,6 +18,10 @@ jest.mock('../src/config/db', () => ({
   paperPositionsDb: {
     find: jest.fn(),
   },
+  paperTradingStateDb: {
+    findOne: jest.fn(),
+    update: jest.fn(),
+  },
   positionsDb: {
     find: jest.fn(),
   },
@@ -28,7 +32,7 @@ jest.mock('../src/config/db', () => ({
 
 const TradeLog = require('../src/models/TradeLog');
 const notificationHubService = require('../src/services/notificationHubService');
-const { paperPositionsDb } = require('../src/config/db');
+const { paperPositionsDb, paperTradingStateDb } = require('../src/config/db');
 const dailyReportService = require('../src/services/dailyReportService');
 
 function closedTrade(overrides = {}) {
@@ -59,6 +63,7 @@ describe('dailyReportService v2', () => {
       profitFactor: 0,
     });
     paperPositionsDb.find.mockResolvedValue([]);
+    paperTradingStateDb.findOne.mockResolvedValue(null);
   });
 
   afterEach(() => {

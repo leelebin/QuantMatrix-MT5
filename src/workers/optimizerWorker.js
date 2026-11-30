@@ -47,6 +47,7 @@ async function run() {
   } = workerData;
 
   const results = [];
+  const trials = [];
   let processed = 0;
 
   for (let comboIndex = startIndex; comboIndex < endIndex; comboIndex++) {
@@ -63,17 +64,28 @@ async function run() {
       });
 
       if (simulation.summary.totalTrades >= minimumTrades) {
-        results.push({
+        const row = {
           combinationIndex: comboIndex,
           parameters: simulation.parameters,
           parameterSource: simulation.parameterSource,
           breakevenConfigUsed: simulation.breakevenConfigUsed || sharedRunParams.breakevenConfig || null,
           volumeFlowHybridBreakdown: simulation.volumeFlowHybridBreakdown || null,
           summary: simulation.summary,
+          researchIdentity: simulation.researchIdentity || null,
+        };
+        results.push(row);
+        trials.push({ ...row, status: 'completed' });
+      } else {
+        trials.push({
+          combinationIndex: comboIndex,
+          parameters: simulation.parameters || combo,
+          status: 'insufficient_trades',
+          summary: simulation.summary,
+          researchIdentity: simulation.researchIdentity || null,
         });
       }
     } catch (err) {
-      // Skip failed combinations but continue the search.
+      trials.push({ combinationIndex: comboIndex, parameters: combo, status: 'failed', error: err.message });
     }
 
     processed += 1;
@@ -98,6 +110,7 @@ async function run() {
     type: 'done',
     processed,
     results,
+    trials,
     stopped: stopRequested,
   });
 }

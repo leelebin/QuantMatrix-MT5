@@ -158,4 +158,84 @@ describe('position controller live merge', () => {
       mt5PositionId: '42868592',
     });
   });
+
+  test('scope=live filters paper MT5 positions from the positions endpoint', async () => {
+    Position.findAll.mockResolvedValue([]);
+    positionMonitor.syncPositions.mockResolvedValue([]);
+    paperPositionsDb.find.mockResolvedValue([
+      {
+        _id: 'paper-pos-1',
+        symbol: 'XAUUSD',
+        type: 'SELL',
+        entryPrice: 4668.21,
+        currentSl: 4692.47,
+        currentTp: 4570.69,
+        lotSize: 0.01,
+        mt5PositionId: '42868597',
+        mt5EntryDealId: '41925890',
+        mt5Comment: 'PT|Momentum|SELL|0.60',
+        strategy: 'Momentum',
+        openedAt: new Date('2026-04-24T04:00:31.134Z'),
+        status: 'OPEN',
+      },
+    ]);
+    mt5Service.isConnected.mockReturnValue(true);
+    mt5Service.getPositions.mockResolvedValue([
+      {
+        id: '42868597',
+        symbol: 'XAUUSD',
+        type: 'SELL',
+        volume: 0.01,
+        openPrice: 4668.21,
+        stopLoss: 4692.47,
+        takeProfit: 4570.69,
+        currentPrice: 4674.34,
+        profit: 2.32,
+        comment: 'PT|Momentum|SELL|0.60',
+        time: 1777003231,
+      },
+      {
+        id: '42868592',
+        symbol: 'USDCHF',
+        type: 'BUY',
+        volume: 0.01,
+        openPrice: 0.78732,
+        stopLoss: 0.78648,
+        takeProfit: 0.79,
+        currentPrice: 0.78679,
+        profit: -0.56,
+        comment: 'PT|Momentum|BUY|0.70',
+        time: 1777003230,
+      },
+      {
+        id: '50000001',
+        symbol: 'EURUSD',
+        type: 'BUY',
+        volume: 0.02,
+        openPrice: 1.105,
+        stopLoss: 1.1,
+        takeProfit: 1.115,
+        currentPrice: 1.106,
+        profit: 2.4,
+        comment: 'QM|Breakout|BUY|0.70',
+        time: 1777003232,
+      },
+    ]);
+
+    const req = { query: { scope: 'live' } };
+    const res = createRes();
+
+    await positionController.getPositions(req, res);
+
+    expect(res.statusCode).toBe(200);
+    expect(res.payload.success).toBe(true);
+    expect(res.payload.data).toHaveLength(1);
+    expect(res.payload.data[0]).toMatchObject({
+      symbol: 'EURUSD',
+      source: 'mt5',
+      isPaper: false,
+      isExternal: true,
+      mt5PositionId: '50000001',
+    });
+  });
 });

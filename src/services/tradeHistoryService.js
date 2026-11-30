@@ -1,9 +1,11 @@
 const Trade = require('../models/Trade');
 const { UNKNOWN_STRATEGY } = require('../models/Trade');
 const mt5Service = require('./mt5Service');
-const { buildClosedTradeSnapshot } = require('../utils/mt5Reconciliation');
+const { buildClosedTradeSnapshot, validateBrokerSettlement } = require('../utils/mt5Reconciliation');
 const { buildTradeComment, parseStrategyFromBrokerComment } = require('../utils/tradeComment');
 const { normalizeDateStart, normalizeDateEnd } = require('../utils/tradeExport');
+const { buildTradeAccountFields, pickTradeAccountFields } = require('../utils/tradeAccountIdentity');
+const { hasRiskAccountingOutbox } = require('./liveTradeArchiveService');
 
 const FULL_HISTORY_START = new Date('2020-01-01T00:00:00.000Z');
 const INCREMENTAL_LOOKBACK_MS = 7 * 24 * 60 * 60 * 1000;
@@ -122,7 +124,7 @@ class TradeHistoryService {
     return parseStrategyFromBrokerComment(brokerComment) || UNKNOWN_STRATEGY;
   }
 
-  async _resolveSyncWindow({ mode = 'incremental', symbol, startDate, endDate } = {}) {
+  async _resolveSyncWindow({ mode = 'incremental', symbol, startDate, endDate, accountKey } = {}) {
     const explicitStart = normalizeDateStart(startDate);
     const explicitEnd = normalizeDateEnd(endDate);
 
@@ -137,7 +139,7 @@ class TradeHistoryService {
       return { start: FULL_HISTORY_START, end: new Date() };
     }
 
-    const latestTrade = await Trade.findLatestBrokerTrade({ symbol });
+    const latestTrade = await Trade.findLatestBrokerTrade({ symbol, accountKey });
     const latestTimestamp = [latestTrade?.closedAt, latestTrade?.openedAt, latestTrade?.brokerSyncedAt]
       .map((value) => this._normalizeDate(value))
       .filter(Boolean)
@@ -155,7 +157,7 @@ class TradeHistoryService {
     };
   }
 
-  _buildBrokerTradeRecord(summary, deals = [], existingTrade = null, source = 'history_sync') {
+  _buildBrokerTradeRecord(summary, deals = [], existingTrade = null, source = 'history_sync', accountFields = {}) {
     const orderedDeals = summary?.deals?.length ? summary.deals : deals;
     const entryDeal = summary?.entryDeals?.[0] || null;
 
@@ -187,6 +189,8 @@ class TradeHistoryService {
     const status = this._isClosedSummary(summary) ? 'CLOSED' : 'OPEN';
 
     const record = {
+      ...pickTradeAccountFields({ ...existingTrade, ...accountFields }),
+      brokerSymbol: entryDeal?.symbol || existingTrade?.brokerSymbol || symbol,
       symbol,
       type,
       entryPrice: this._coerceNumber(summary?.entryPrice, existingTrade?.entryPrice ?? null),
@@ -236,12 +240,14 @@ class TradeHistoryService {
 
     if (status === 'CLOSED') {
       const closedSnapshot = buildClosedTradeSnapshot({
+        ...record,
         symbol,
         type,
         entryPrice: record.entryPrice,
         currentPrice: summary?.exitPrice,
         lotSize,
       }, summary, {
+        requireBrokerEvidence: true,
         exitPrice: this._coerceNumber(summary?.exitPrice, existingTrade?.exitPrice ?? null),
         reason: existingTrade?.exitReason || 'EXTERNAL',
         closedAt: this._normalizeDate(existingTrade?.closedAt) || new Date(),
@@ -252,6 +258,9 @@ class TradeHistoryService {
       record.closedAt = closedSnapshot.closedAt;
       record.exitReason = closedSnapshot.exitReason;
       record.profitLoss = closedSnapshot.profitLoss;
+      record.pnlSource = closedSnapshot.pnlSource;
+      record.brokerEvidenceVerified = closedSnapshot.brokerEvidenceVerified;
+      record.settlementReceipt = closedSnapshot.settlementReceipt;
       record.grossProfitLoss = closedSnapshot.grossProfitLoss;
       record.profitPips = closedSnapshot.profitPips;
       record.commission = closedSnapshot.commission;
@@ -283,6 +292,11 @@ class TradeHistoryService {
     const keepClosedState = existingTrade?.status === 'CLOSED' && brokerTrade?.status !== 'CLOSED';
 
     const merged = {
+      ...pickTradeAccountFields({ ...existingTrade, ...brokerTrade }),
+      brokerSymbol: brokerTrade.brokerSymbol || existingTrade.brokerSymbol || null,
+      pnlSource: keepClosedState ? existingTrade.pnlSource : brokerTrade.pnlSource,
+      brokerEvidenceVerified: keepClosedState ? existingTrade.brokerEvidenceVerified : brokerTrade.brokerEvidenceVerified,
+      settlementReceipt: keepClosedState ? existingTrade.settlementReceipt : brokerTrade.settlementReceipt,
       symbol: brokerTrade.symbol || existingTrade.symbol,
       type: brokerTrade.type || existingTrade.type,
       entryPrice: brokerTrade.entryPrice ?? existingTrade.entryPrice ?? null,
@@ -406,6 +420,10 @@ class TradeHistoryService {
   _hasMeaningfulChanges(trade, update) {
     return (
       this._stringChanged(trade.symbol, update.symbol)
+      || this._stringChanged(trade.brokerSymbol, update.brokerSymbol)
+      || this._stringChanged(trade.pnlSource, update.pnlSource)
+      || trade.brokerEvidenceVerified !== update.brokerEvidenceVerified
+      || this._jsonChanged(trade.settlementReceipt, update.settlementReceipt)
       || this._stringChanged(trade.type, update.type)
       || this._stringChanged(trade.strategy, update.strategy)
       || this._stringChanged(trade.reason, update.reason)
@@ -420,6 +438,11 @@ class TradeHistoryService {
       || this._stringChanged(trade.mt5CloseDealId, update.mt5CloseDealId)
       || this._stringChanged(trade.mt5Comment, update.mt5Comment)
       || this._stringChanged(trade.comment, update.comment)
+      || this._stringChanged(trade.accountKey, update.accountKey)
+      || this._stringChanged(trade.accountBroker, update.accountBroker)
+      || this._stringChanged(trade.accountLogin, update.accountLogin)
+      || this._stringChanged(trade.accountServer, update.accountServer)
+      || this._stringChanged(trade.accountMode, update.accountMode)
       || this._numberChanged(trade.entryPrice, update.entryPrice)
       || this._numberChanged(trade.exitPrice, update.exitPrice)
       || this._numberChanged(trade.initialSl, update.initialSl)
@@ -469,14 +492,41 @@ class TradeHistoryService {
     };
   }
 
-  async _syncBrokerTradeGroup({ summary, deals }, mode) {
+  async _syncBrokerTradeGroup({ summary, deals }, mode, accountFields = {}) {
     const refs = this._getReferencePayload(summary, deals);
-    const existingTrade = await Trade.findByBrokerRefs(refs);
+    const existingTrade = await Trade.findByBrokerRefs({
+      ...refs,
+      accountKey: accountFields.accountKey || null,
+    });
+    if (existingTrade && hasRiskAccountingOutbox(existingTrade)) {
+      return { ...this._buildSyncResultPayload('skipped', existingTrade, refs, 'RISK_ACCOUNTING_SOURCE_REQUIRES_REVIEW'),
+        reconciliationStatus: 'needs-review' };
+    }
+    if (this._isClosedSummary(summary)) {
+      // The date-window inventory is navigation, not complete settlement proof.
+      // Re-query the exact position under a before/after account binding.
+      try {
+        const exact = await mt5Service.getPositionDealSummary(refs.positionId);
+        const expected = { ...(existingTrade || {}),
+          accountKey: existingTrade ? existingTrade.accountKey : accountFields.accountKey,
+          mt5PositionId: refs.positionId,
+          brokerSymbol: summary.entryDeals?.[0]?.symbol || deals[0]?.symbol,
+          type: existingTrade?.type || summary.entryDeals?.[0]?.typeName };
+        const receipt = validateBrokerSettlement(exact, expected);
+        if (!receipt.passed) throw new Error(receipt.reasonCode);
+        summary = receipt.summary;
+        deals = summary.deals;
+      } catch (error) {
+        return { ...this._buildSyncResultPayload('skipped', existingTrade, refs, error.message),
+          reconciliationStatus: 'needs-review', brokerEvidenceVerified: false };
+      }
+    }
     const brokerTrade = this._buildBrokerTradeRecord(
       summary,
       deals,
       existingTrade,
-      existingTrade ? 'history_sync' : 'history_import'
+      existingTrade ? 'history_sync' : 'history_import',
+      accountFields
     );
 
     if (!brokerTrade) {
@@ -498,8 +548,14 @@ class TradeHistoryService {
       return this._buildSyncResultPayload('skipped', existingTrade, refs, 'Already up to date');
     }
 
-    const updatedTrade = await Trade.updateById(existingTrade._id, mergedTrade);
-    return this._buildSyncResultPayload('updated', updatedTrade, refs);
+    try {
+      const updatedTrade = await Trade.updateById(existingTrade._id, mergedTrade);
+      return this._buildSyncResultPayload('updated', updatedTrade, refs);
+    } catch (error) {
+      if (error.code !== 'RISK_ACCOUNTING_SOURCE_REQUIRES_REVIEW') throw error;
+      return { ...this._buildSyncResultPayload('skipped', existingTrade, refs, error.code),
+        reconciliationStatus: 'needs-review' };
+    }
   }
 
   async _fetchSummaryByPositionId(positionId, start, end) {
@@ -585,6 +641,10 @@ class TradeHistoryService {
   }
 
   async reconcileTrade(trade) {
+    if (hasRiskAccountingOutbox(trade)) {
+      return { tradeId: trade._id, symbol: trade.symbol, updated: false,
+        reconciliationStatus: 'needs-review', reason: 'RISK_ACCOUNTING_SOURCE_REQUIRES_REVIEW' };
+    }
     const resolved = await this._resolveBrokerSummary(trade);
     if (!resolved?.summary?.deals?.length) {
       return {
@@ -595,11 +655,23 @@ class TradeHistoryService {
       };
     }
 
-    const update = this._buildTradeUpdate(trade, resolved);
+    const expected = { ...trade, mt5PositionId: trade.mt5PositionId || resolved.positionId };
+    const receipt = validateBrokerSettlement(resolved.summary, expected);
+    if (!receipt.passed) return { tradeId: trade._id, symbol: trade.symbol, updated: false,
+      reconciliationStatus: 'needs-review', reason: receipt.reasonCode };
+    resolved.summary = receipt.summary;
+
+    const update = this._buildTradeUpdate(expected, resolved);
     const changed = this._hasMeaningfulChanges(trade, update);
 
     if (changed) {
-      await Trade.updateById(trade._id, update);
+      try {
+        await Trade.updateById(trade._id, update);
+      } catch (error) {
+        if (error.code !== 'RISK_ACCOUNTING_SOURCE_REQUIRES_REVIEW') throw error;
+        return { tradeId: trade._id, symbol: trade.symbol, updated: false,
+          reconciliationStatus: 'needs-review', reason: error.code };
+      }
     }
 
     return {
@@ -618,14 +690,27 @@ class TradeHistoryService {
 
   async syncTradesFromBroker({ mode = 'incremental', limit = 500, symbol, startDate, endDate } = {}) {
     const normalizedMode = mode === 'full' ? 'full' : 'incremental';
-    const window = await this._resolveSyncWindow({ mode: normalizedMode, symbol, startDate, endDate });
-
     const wasConnected = mt5Service.isConnected();
     if (!wasConnected) {
       await mt5Service.connect();
     }
 
     try {
+      const accountInfo = await mt5Service.getAccountInfo();
+      const accountFields = buildTradeAccountFields(accountInfo, {
+        scope: 'live',
+        identitySource: 'mt5_history_sync',
+      });
+      if (!accountFields.accountKey) {
+        throw new Error('MT5 account identity is incomplete; refusing to sync unassigned trade history');
+      }
+      const window = await this._resolveSyncWindow({
+        mode: normalizedMode,
+        symbol,
+        startDate,
+        endDate,
+        accountKey: accountFields.accountKey,
+      });
       const rawDeals = await mt5Service.getDeals(window.start, window.end);
       const groupedTradeHistory = Array.from(this._groupDealsByTrade(rawDeals).values())
         .map((deals) => ({
@@ -646,7 +731,7 @@ class TradeHistoryService {
       const results = [];
 
       for (const tradeGroup of limitedGroups) {
-        results.push(await this._syncBrokerTradeGroup(tradeGroup, normalizedMode));
+        results.push(await this._syncBrokerTradeGroup(tradeGroup, normalizedMode, accountFields));
       }
 
       return {
@@ -657,6 +742,7 @@ class TradeHistoryService {
         skipped: results.filter((result) => result.action === 'skipped').length,
         windowStart: window.start,
         windowEnd: window.end,
+        account: accountFields,
         results,
       };
     } finally {

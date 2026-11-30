@@ -89,6 +89,7 @@ jest.mock('../src/services/mt5Service', () => ({
   connect: jest.fn(),
   disconnect: jest.fn(),
   getDeals: jest.fn(),
+  getAccountInfo: jest.fn(),
   getPositionDealSummary: jest.fn(),
   getDealsByOrder: jest.fn(),
   summarizePositionDeals: jest.fn(),
@@ -133,7 +134,18 @@ describe('trade history service', () => {
     mt5Service.isConnected.mockReturnValue(true);
     mt5Service.connect.mockResolvedValue(true);
     mt5Service.disconnect.mockResolvedValue(true);
-    mt5Service.getPositionDealSummary.mockResolvedValue(null);
+    mt5Service.getAccountInfo.mockResolvedValue({
+      login: '76543210',
+      server: 'Pepperstone-Live01',
+      tradeModeName: 'REAL',
+    });
+    mt5Service.getPositionDealSummary.mockImplementation(async (positionId) => {
+      const lastInventory = mt5Service.getDeals.mock.results.at(-1);
+      const rows = (await lastInventory.value).filter((deal) => deal.positionId === positionId);
+      const accountKey = require('../src/utils/tradeAccountIdentity').buildTradeAccountFields(await mt5Service.getAccountInfo()).accountKey;
+      return { ...summarizeDeals(rows), queryReceipt: { version: 'mt5_position_deals_account_bound_v1',
+        positionId, accountKey, accountVerified: true, hedgingVerified: true } };
+    });
     mt5Service.getDealsByOrder.mockResolvedValue([]);
     mt5Service.summarizePositionDeals.mockImplementation((deals) => summarizeDeals(deals));
   });
@@ -141,9 +153,9 @@ describe('trade history service', () => {
   test('imports missing closed MT5 trades and keeps non-QM strategies as Unknown', async () => {
     mt5Service.getDeals.mockResolvedValue([
       {
-        id: 'entry-1',
-        orderId: 'order-1',
-        positionId: 'position-1',
+        id: '100001',
+        orderId: '300001',
+        positionId: '400001',
         symbol: 'GBPJPY',
         typeName: 'SELL',
         volume: 0.1,
@@ -158,9 +170,9 @@ describe('trade history service', () => {
         time: '2026-04-10T10:00:00.000Z',
       },
       {
-        id: 'exit-1',
-        orderId: 'order-2',
-        positionId: 'position-1',
+        id: '200001',
+        orderId: '300002',
+        positionId: '400001',
         symbol: 'GBPJPY',
         typeName: 'BUY',
         volume: 0.1,
@@ -175,9 +187,9 @@ describe('trade history service', () => {
         time: '2026-04-10T11:00:00.000Z',
       },
       {
-        id: 'entry-2',
-        orderId: 'order-3',
-        positionId: 'position-2',
+        id: '100002',
+        orderId: '300003',
+        positionId: '400002',
         symbol: 'EURUSD',
         typeName: 'BUY',
         volume: 0.2,
@@ -192,9 +204,9 @@ describe('trade history service', () => {
         time: '2026-04-10T10:10:00.000Z',
       },
       {
-        id: 'exit-2',
-        orderId: 'order-4',
-        positionId: 'position-2',
+        id: '200002',
+        orderId: '300004',
+        positionId: '400002',
         symbol: 'EURUSD',
         typeName: 'SELL',
         volume: 0.2,
@@ -225,21 +237,24 @@ describe('trade history service', () => {
     expect(mockTradeRows).toEqual(expect.arrayContaining([
       expect.objectContaining({
         symbol: 'GBPJPY',
+        accountBroker: 'Pepperstone',
+        accountLogin: '76543210',
+        accountServer: 'Pepperstone-Live01',
         strategy: 'MeanReversion',
         type: 'SELL',
         status: 'CLOSED',
-        mt5PositionId: 'position-1',
-        mt5EntryDealId: 'entry-1',
-        mt5CloseDealId: 'exit-1',
+        mt5PositionId: '400001',
+        mt5EntryDealId: '100001',
+        mt5CloseDealId: '200001',
       }),
       expect.objectContaining({
         symbol: 'EURUSD',
         strategy: 'Unknown',
         type: 'BUY',
         status: 'CLOSED',
-        mt5PositionId: 'position-2',
-        mt5EntryDealId: 'entry-2',
-        mt5CloseDealId: 'exit-2',
+        mt5PositionId: '400002',
+        mt5EntryDealId: '100002',
+        mt5CloseDealId: '200002',
       }),
     ]));
   });
@@ -247,9 +262,9 @@ describe('trade history service', () => {
   test('imports missing open MT5 positions without closed fields', async () => {
     mt5Service.getDeals.mockResolvedValue([
       {
-        id: 'entry-open-1',
-        orderId: 'order-open-1',
-        positionId: 'position-open-1',
+        id: '110001',
+        orderId: '310001',
+        positionId: '410001',
         symbol: 'USDCHF',
         typeName: 'BUY',
         volume: 0.15,
@@ -277,8 +292,8 @@ describe('trade history service', () => {
       type: 'BUY',
       strategy: 'TrendFollowing',
       status: 'OPEN',
-      mt5PositionId: 'position-open-1',
-      mt5EntryDealId: 'entry-open-1',
+      mt5PositionId: '410001',
+      mt5EntryDealId: '110001',
       mt5CloseDealId: null,
       exitPrice: null,
       closedAt: null,
@@ -290,9 +305,9 @@ describe('trade history service', () => {
     mt5Service.getDeals
       .mockResolvedValueOnce([
         {
-          id: 'entry-open-2',
-          orderId: 'order-open-2',
-          positionId: 'position-open-2',
+          id: '110002',
+          orderId: '310002',
+          positionId: '410002',
           symbol: 'NAS100',
           typeName: 'BUY',
           volume: 0.1,
@@ -309,9 +324,9 @@ describe('trade history service', () => {
       ])
       .mockResolvedValueOnce([
         {
-          id: 'entry-open-2',
-          orderId: 'order-open-2',
-          positionId: 'position-open-2',
+          id: '110002',
+          orderId: '310002',
+          positionId: '410002',
           symbol: 'NAS100',
           typeName: 'BUY',
           volume: 0.1,
@@ -326,9 +341,9 @@ describe('trade history service', () => {
           time: '2026-04-12T09:00:00.000Z',
         },
         {
-          id: 'exit-open-2',
-          orderId: 'order-open-3',
-          positionId: 'position-open-2',
+          id: '210002',
+          orderId: '310003',
+          positionId: '410002',
           symbol: 'NAS100',
           typeName: 'SELL',
           volume: 0.1,
@@ -355,10 +370,42 @@ describe('trade history service', () => {
       symbol: 'NAS100',
       strategy: 'Unknown',
       status: 'CLOSED',
-      mt5PositionId: 'position-open-2',
-      mt5EntryDealId: 'entry-open-2',
-      mt5CloseDealId: 'exit-open-2',
+      mt5PositionId: '410002',
+      mt5EntryDealId: '110002',
+      mt5CloseDealId: '210002',
       exitPrice: 25145,
     }));
+  });
+
+  test('keeps identical MT5 position ids separate across broker accounts', async () => {
+    const deals = [{
+      id: 'entry-shared',
+      orderId: 'order-shared',
+      positionId: 'position-shared',
+      symbol: 'EURUSD',
+      typeName: 'BUY',
+      volume: 0.1,
+      price: 1.1,
+      profit: 0,
+      commission: 0,
+      swap: 0,
+      fee: 0,
+      comment: 'Manual trade',
+      entryName: 'IN',
+      reasonName: 'CLIENT',
+      time: '2026-04-12T09:00:00.000Z',
+    }];
+    mt5Service.getDeals.mockResolvedValue(deals);
+    mt5Service.getAccountInfo
+      .mockResolvedValueOnce({ login: '1111', server: 'Elev8-Real2', tradeModeName: 'REAL' })
+      .mockResolvedValueOnce({ login: '2222', server: 'Pepperstone-Live01', tradeModeName: 'REAL' });
+
+    const elev8 = await tradeHistoryService.syncTradesFromBroker({ mode: 'full' });
+    const pepperstone = await tradeHistoryService.syncTradesFromBroker({ mode: 'full' });
+
+    expect(elev8.imported).toBe(1);
+    expect(pepperstone.imported).toBe(1);
+    expect(mockTradeRows).toHaveLength(2);
+    expect(new Set(mockTradeRows.map((trade) => trade.accountKey)).size).toBe(2);
   });
 });

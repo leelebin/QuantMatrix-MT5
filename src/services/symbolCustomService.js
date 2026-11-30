@@ -1,5 +1,6 @@
 const SymbolCustom = require('../models/SymbolCustom');
 const { getSymbolCustomLogic } = require('../symbolCustom/registry');
+const symbolCustomBacktestEligibilityService = require('./symbolCustomBacktestEligibilityService');
 
 const SYMBOL_CUSTOM_LIVE_RUNTIME_SAFETY_GATED = 'SYMBOL_CUSTOM_LIVE_RUNTIME_SAFETY_GATED';
 const SYMBOL_CUSTOM_LIVE_NOT_SUPPORTED_IN_PHASE_1 = SYMBOL_CUSTOM_LIVE_RUNTIME_SAFETY_GATED;
@@ -128,6 +129,7 @@ function withSchemaSyncStatus(symbolCustom) {
   return {
     ...symbolCustom,
     schemaSyncStatus: buildSchemaSyncStatus(symbolCustom),
+    backtestEligibility: symbolCustomBacktestEligibilityService.getEligibility(symbolCustom),
   };
 }
 

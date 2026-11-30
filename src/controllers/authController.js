@@ -11,6 +11,38 @@ const {
   isSelfRegistrationAllowed,
 } = require('../services/remoteAccessService');
 
+function isLoopbackAddress(address) {
+  const normalized = String(address || '').trim().toLowerCase();
+  return normalized === '127.0.0.1'
+    || normalized === '::1'
+    || normalized === '::ffff:127.0.0.1';
+}
+
+function isLoopbackHostname(hostname) {
+  const normalized = String(hostname || '').trim().toLowerCase().replace(/^\[|\]$/g, '');
+  return normalized === 'localhost'
+    || normalized === '127.0.0.1'
+    || normalized === '::1';
+}
+
+function isLoopbackRequest(req) {
+  return isLoopbackAddress(req && req.socket && req.socket.remoteAddress)
+    || isLoopbackAddress(req && req.connection && req.connection.remoteAddress);
+}
+
+function isTrustedLocalOrigin(req) {
+  const origin = String(req && req.headers && req.headers.origin || '').trim();
+  const host = String(req && req.headers && req.headers.host || '').trim().toLowerCase();
+  if (!origin || !host) return false;
+
+  try {
+    const parsed = new URL(origin);
+    return isLoopbackHostname(parsed.hostname) && parsed.host.toLowerCase() === host;
+  } catch (_) {
+    return false;
+  }
+}
+
 // @desc    Register user
 // @route   POST /api/auth/register
 exports.register = async (req, res) => {
@@ -71,6 +103,40 @@ exports.getAuthConfig = async (req, res) => {
   });
 };
 
+// @desc    Create a browser session for the local machine only
+// @route   POST /api/auth/local-session
+exports.createLocalSession = async (req, res) => {
+  if (!isLoopbackRequest(req) || !isTrustedLocalOrigin(req)) {
+    return res.status(403).json({
+      success: false,
+      message: 'Local session is available only from this machine and local dashboard origin',
+    });
+  }
+
+  try {
+    const user = await User.findOne({ isActive: true });
+    if (!user) {
+      return res.status(503).json({
+        success: false,
+        message: 'No active local account is available',
+      });
+    }
+
+    return res.json({
+      success: true,
+      data: {
+        accessToken: generateAccessToken(user._id),
+        localOnly: true,
+      },
+    });
+  } catch (error) {
+    return res.status(500).json({
+      success: false,
+      message: 'Unable to create local session',
+    });
+  }
+};
+
 // @desc    Login user
 // @route   POST /api/auth/login
 exports.login = async (req, res) => {
@@ -100,8 +166,8 @@ exports.login = async (req, res) => {
       });
     }
 
-    const accessToken = generateAccessToken(user._id);
-    const refreshToken = generateRefreshToken(user._id);
+    const accessToken = generateAccessToken(user._id, { passwordAuthenticated: true });
+    const refreshToken = generateRefreshToken(user._id, { passwordAuthenticated: true });
 
     await User.findByIdAndUpdate(user._id, { refreshToken });
 
@@ -167,8 +233,9 @@ exports.refreshToken = async (req, res) => {
       });
     }
 
-    const newAccessToken = generateAccessToken(user._id);
-    const newRefreshToken = generateRefreshToken(user._id);
+    const session = { passwordAuthenticated: decoded.passwordAuthenticated === true };
+    const newAccessToken = generateAccessToken(user._id, session);
+    const newRefreshToken = generateRefreshToken(user._id, session);
 
     await User.findByIdAndUpdate(user._id, { refreshToken: newRefreshToken });
 

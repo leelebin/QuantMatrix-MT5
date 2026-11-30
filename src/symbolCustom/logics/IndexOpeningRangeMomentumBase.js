@@ -599,7 +599,7 @@ class IndexOpeningRangeMomentumBase extends BaseSymbolCustom {
 
   analyze(context = {}) {
     const scope = String(context.scope || 'paper').toLowerCase();
-    if (scope === 'live') {
+    if (scope === 'live' && this.allowLiveAnalysis !== true) {
       return {
         signal: 'NONE',
         status: 'BLOCKED',

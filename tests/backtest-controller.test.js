@@ -43,6 +43,7 @@ jest.mock('../src/services/websocketService', () => ({
 
 const backtestController = require('../src/controllers/backtestController');
 const backtestEngine = require('../src/services/backtestEngine');
+const backtestSnapshotService = require('../src/services/backtestSnapshotService');
 const strategyEngine = require('../src/services/strategyEngine');
 const mt5Service = require('../src/services/mt5Service');
 const RiskProfile = require('../src/models/RiskProfile');
@@ -115,12 +116,36 @@ describe('backtest controller', () => {
   });
 
   afterEach(() => {
+    jest.restoreAllMocks();
     jest.useRealTimers();
+  });
+
+  test.each([
+    ['2026-06-02', '2026-06-01', 'endDate must be after startDate'],
+    ['2026-02-30', '2026-03-10', 'Invalid startDate'],
+    ['2026-03-01', '2026-04-31', 'Invalid endDate'],
+  ])('rejects the invalid range %s to %s before connecting to MT5', async (startDate, endDate, message) => {
+    mt5Service.isConnected.mockReturnValue(false);
+    mt5Service.connect.mockRejectedValueOnce(new Error('offline fixture'));
+    const res = createRes();
+    await backtestController.runBacktest({ body: { symbol: 'EURUSD', strategyType: 'Breakout', startDate, endDate } }, res);
+    expect(res.statusCode).toBe(400);
+    expect(res.payload).toEqual({ success: false, code: 'BACKTEST_DATE_RANGE_INVALID', message });
+    expect(mt5Service.connect).not.toHaveBeenCalled();
+    expect(mt5Service.getCandles).not.toHaveBeenCalled();
   });
 
   test('runBacktest fetches candles with an explicit end date and forwards stored parameters', async () => {
     const hourlyCandles = createCandles('2026-03-21T14:00:00.000Z', 60, 360);
     const entryCandles = createCandles('2026-03-31T09:00:00.000Z', 15, 1400);
+    const assertExecutable = backtestSnapshotService.readExecutableSnapshot.bind(backtestSnapshotService);
+    const executableSpy = jest.spyOn(backtestSnapshotService, 'readExecutableSnapshot')
+      .mockImplementation(async (...args) => {
+        const verified = await assertExecutable(...args);
+        hourlyCandles[0].close = -999;
+        entryCandles[0].close = -999;
+        return verified;
+      });
 
     mt5Service.getCandles
       .mockResolvedValueOnce(hourlyCandles)
@@ -150,7 +175,8 @@ describe('backtest controller', () => {
       '1h',
       expect.any(Date),
       expect.any(Number),
-      expect.any(Date)
+      expect.any(Date),
+      { closedOnly: true }
     );
     expect(mt5Service.getCandles).toHaveBeenNthCalledWith(
       2,
@@ -158,7 +184,8 @@ describe('backtest controller', () => {
       '15m',
       expect.any(Date),
       expect.any(Number),
-      expect.any(Date)
+      expect.any(Date),
+      { closedOnly: true }
     );
 
     const primaryFetchArgs = mt5Service.getCandles.mock.calls[0];
@@ -179,6 +206,11 @@ describe('backtest controller', () => {
         trailStartAtrMultiple: 1.5,
       }),
     }));
+    const runInput = backtestEngine.run.mock.calls[0][0];
+    expect(executableSpy).toHaveBeenCalled();
+    expect(runInput.candles[0].close).not.toBe(-999);
+    expect(runInput.lowerTfCandles[0].close).not.toBe(-999);
+    executableSpy.mockRestore();
   });
 
   test('runBacktest derives coherent higher and entry timeframes from an explicit forced timeframe', async () => {

@@ -2,6 +2,7 @@ const express = require('express');
 const { body } = require('express-validator');
 const {
   getAuthConfig,
+  createLocalSession,
   register,
   login,
   logout,
@@ -15,6 +16,7 @@ const validate = require('../middleware/validate');
 const router = express.Router();
 
 router.get('/config', getAuthConfig);
+router.post('/local-session', createLocalSession);
 
 router.post(
   '/register',

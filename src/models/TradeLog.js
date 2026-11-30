@@ -1,14 +1,27 @@
 const { tradeLogDb } = require('../config/db');
+const riskAccountingService = require('../services/riskAccountingService');
 
 const TradeLog = {
   /**
    * Insert a new trade log entry when a paper trade opens
    */
-  async logOpen(trade) {
+  async logOpen(trade, { id } = {}) {
     return await tradeLogDb.insert({
+      ...(id ? { _id: id } : {}),
+      accountKey: trade.accountKey || null,
+      accountBroker: trade.accountBroker || null,
+      accountLogin: trade.accountLogin != null ? String(trade.accountLogin) : null,
+      accountServer: trade.accountServer || null,
+      accountMode: trade.accountMode || null,
+      accountScope: trade.accountScope || trade.scope || 'paper',
+      accountHistoryLabel: trade.accountHistoryLabel || null,
+      accountIdentitySource: trade.accountIdentitySource || null,
       symbol: trade.symbol,
       type: trade.type,               // BUY / SELL
       lotSize: trade.lotSize,
+      ...(trade.paperSignalKey ? { paperSignalKey: trade.paperSignalKey } : {}),
+      ...(trade.fillVolumeSource ? { requestedVolume: trade.requestedVolume,
+        actualFilledVolume: trade.actualFilledVolume, fillVolumeSource: trade.fillVolumeSource } : {}),
       entryPrice: trade.entryPrice,
       exitPrice: null,
       stopLoss: trade.stopLoss,
@@ -32,7 +45,10 @@ const TradeLog = {
       executionScore: trade.executionScore ?? null,
       executionScoreDetails: trade.executionScoreDetails || null,
       plannedRiskAmount: trade.plannedRiskAmount ?? null,
+      sizingMethod: trade.sizingMethod || null,
+      brokerRiskReceipt: trade.brokerRiskReceipt || null,
       targetRMultiple: trade.targetRMultiple ?? null,
+      atrAtEntry: trade.atrAtEntry ?? trade.indicatorsSnapshot?.atr ?? null,
       initialSl: trade.initialSl ?? trade.stopLoss ?? null,
       initialTp: trade.initialTp ?? trade.takeProfit ?? null,
       finalSl: trade.finalSl ?? trade.stopLoss ?? null,
@@ -49,6 +65,7 @@ const TradeLog = {
       entryTimeframe: trade.entryTimeframe || null,
       setupCandleTime: trade.setupCandleTime || null,
       entryCandleTime: trade.entryCandleTime || null,
+      exitCandleTime: null,
       setupType: trade.setupType || null,
       playbookRole: trade.playbookRole || null,
       preferredEntryStyle: trade.preferredEntryStyle || null,
@@ -57,6 +74,7 @@ const TradeLog = {
       liveBias: trade.liveBias || null,
       symbolPlaybookSnapshot: trade.symbolPlaybookSnapshot || null,
       mt5PositionId: trade.mt5PositionId || null,
+      mt5OrderId: trade.mt5OrderId || null,
       mt5DealId: trade.mt5DealId || null,
       mt5Comment: trade.mt5Comment || null,
       comment: trade.comment || null,
@@ -78,13 +96,20 @@ const TradeLog = {
    * Update trade log when a paper trade closes
    */
   async logClose(positionDbId, closeData) {
+    const identity = closeData.expectedLedgerIdentity;
+    const receipt = closeData.settlementReceipt;
+    if (!identity?.accountKey || !identity.mt5PositionId || receipt?.passed !== true
+      || closeData.brokerEvidenceVerified !== true || closeData.pnlSource !== 'BROKER_EXACT_DEALS'
+      || receipt.accountKey !== identity.accountKey || receipt.positionId !== String(identity.mt5PositionId)) {
+      return 0;
+    }
     const holdingTimeMs = closeData.closedAt - closeData.openedAt;
     const holdingTime = TradeLog.formatHoldingTime(holdingTimeMs);
 
-    return await tradeLogDb.update(
-      { positionDbId },
-      {
-        $set: {
+    if (closeData.riskAccounting?.position?._id !== positionDbId) return 0;
+    return await riskAccountingService.commitClosed({
+      scope: 'paper', position: closeData.riskAccounting.position, dealSummary: closeData.riskAccounting.dealSummary,
+      patch: {
           status: 'CLOSED',
           exitPrice: closeData.exitPrice,
           exitReason: closeData.exitReason,
@@ -94,19 +119,26 @@ const TradeLog = {
           swap: closeData.swap || 0,
           fee: closeData.fee || 0,
           grossProfitLoss: closeData.grossProfitLoss ?? null,
+          pnlSource: closeData.pnlSource || null,
+          brokerEvidenceVerified: closeData.brokerEvidenceVerified === true,
+          settlementReceipt: closeData.settlementReceipt || null,
+          mt5CloseDealId: closeData.mt5CloseDealId || null,
+          canonicalCloseObservedAt: closeData.canonicalCloseObservedAt || null,
           finalSl: closeData.finalSl ?? null,
           finalTp: closeData.finalTp ?? null,
           brokerRetcodeClose: closeData.brokerRetcodeClose ?? null,
           brokerRetcodeModify: closeData.brokerRetcodeModify ?? null,
+          postBreakevenCandleCapture: closeData.postBreakevenCandleCapture || null,
           positionSnapshot: closeData.positionSnapshot || null,
           holdingTimeMs,
           holdingTime,
           closedAt: closeData.closedAt,
+          exitCandleTime: closeData.exitCandleTime || null,
+          brokerPnlParityReceipt: closeData.brokerPnlParityReceipt || null,
           realizedRMultiple: closeData.realizedRMultiple ?? null,
           targetRMultipleCaptured: closeData.targetRMultipleCaptured ?? null,
-        },
-      }
-    );
+      },
+    });
   },
 
   /**

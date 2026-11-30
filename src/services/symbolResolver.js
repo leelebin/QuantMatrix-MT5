@@ -27,7 +27,7 @@
  * actually probes the broker) is only run when explicitly requested.
  */
 
-const { CRYPTO_SYMBOL_ALIASES, getAllSymbols } = require('../config/instruments');
+const { BROKER_SYMBOL_ALIASES, getAllSymbols } = require('../config/instruments');
 
 const STATUS = Object.freeze({
   UNKNOWN: 'unknown',     // Never attempted
@@ -76,7 +76,7 @@ class SymbolResolver {
    */
   getCandidates(canonical) {
     const envCandidates = envOverrideCandidates(canonical);
-    const builtin = CRYPTO_SYMBOL_ALIASES[canonical] || [];
+    const builtin = BROKER_SYMBOL_ALIASES[canonical] || [];
     return uniqueOrdered([...envCandidates, ...builtin, canonical]);
   }
 

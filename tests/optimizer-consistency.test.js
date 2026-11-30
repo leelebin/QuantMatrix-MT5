@@ -13,6 +13,7 @@ jest.mock('../src/config/db', () => ({
 
 const backtestEngine = require('../src/services/backtestEngine');
 const optimizerService = require('../src/services/optimizerService');
+const snapshotService = require('../src/services/backtestSnapshotService');
 
 function makeCandles(count, start = 100) {
   return Array.from({ length: count }, (_, index) => {
@@ -108,6 +109,9 @@ describe('optimizer/backtest consistency', () => {
     expect(optimization.minimumTradesWarning).toBe(true);
     expect(optimization.validResults).toBe(0);
     expect(optimization.bestResult).toBeNull();
+    expect(optimization.trialLedgerRows).toEqual([
+      expect.objectContaining({ status: 'insufficient_trades', parameters: expect.any(Object) }),
+    ]);
   });
 
   test('parallel optimizer workers produce the same exact results as sequential mode', async () => {
@@ -147,6 +151,10 @@ describe('optimizer/backtest consistency', () => {
     expect(normalizeOptimizerRows(parallel)).toEqual(normalizeOptimizerRows(sequential));
     expect(parallel.bestResult).toEqual(sequential.bestResult);
     expect(parallel.top10).toEqual(sequential.top10);
+    expect(parallel.trialLedgerRows).toHaveLength(60);
+    expect(parallel.trialLedgerRows.map((row) => row.status)).toEqual(
+      sequential.trialLedgerRows.map((row) => row.status)
+    );
   });
 
   test('optimizer rejects oversized grids before they can exhaust memory', async () => {
@@ -209,4 +217,95 @@ describe('optimizer/backtest consistency', () => {
     expect(optimization.validResults).toBe(0);
     expect(optimization.bestResult).toBeNull();
   });
+
+  test('sequential optimizer refuses a readable legacy snapshot even when candles are injected', async () => {
+    const storeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'qm-optimizer-legacy-'));
+    try {
+      const candles = makeCandles(270, 95);
+      const snapshot = await snapshotService.createSnapshot({
+        datasets: [{ role: 'primary', symbol: 'XTIUSD', timeframe: '1h', candles }],
+      }, { storeDir });
+
+      await expect(optimizerService.run({
+        symbol: 'XTIUSD',
+        strategyType: 'Breakout',
+        timeframe: '1h',
+        candles,
+        dataSnapshot: { snapshotId: snapshot.snapshotId, storeDir },
+        parallelWorkers: 1,
+        paramRanges: {
+          lookback_period: { min: 20, max: 20, step: 1 },
+          body_multiplier: { min: 1.2, max: 1.2, step: 0.1 },
+          slMultiplier: { min: 2, max: 2, step: 0.1 },
+          tpMultiplier: { min: 5, max: 5, step: 0.1 },
+        },
+      })).rejects.toMatchObject({
+        code: 'BACKTEST_SNAPSHOT_LEGACY_UNVERIFIED',
+        statusCode: 409,
+      });
+      expect(optimizerService.getProgress().running).toBe(false);
+    } finally {
+      fs.rmSync(storeDir, { recursive: true, force: true });
+    }
+  });
+
+  test('verified snapshot candles are authoritative in sequential optimizer mode', async () => {
+    const storeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'qm-optimizer-snapshot-'));
+    const snapshotCandles = makeCandles(270, 95);
+    const injectedCandles = makeCandles(270, 9500);
+    const simulateSpy = jest.spyOn(backtestEngine, 'simulate').mockResolvedValue({
+      parameters: { lookback_period: 20, body_multiplier: 1.2, slMultiplier: 2, tpMultiplier: 5 },
+      parameterSource: 'strategyParams',
+      summary: {
+        totalTrades: 5,
+        robustScore: 1,
+        profitFactor: 1.1,
+        returnToDrawdown: 0.5,
+        expectancyPerTrade: 0.1,
+      },
+    });
+    try {
+      const snapshot = await snapshotService.createSnapshot({
+        datasets: [{
+          role: 'primary',
+          symbol: 'XTIUSD',
+          timeframe: '1h',
+          candles: snapshotCandles,
+          diagnostics: {
+            finality: {
+              contract: 'mt5_closed_bars_v1',
+              closedOnly: true,
+              coveragePolicy: 'last_closed_bar_end',
+            },
+          },
+        }],
+      }, { storeDir });
+
+      await optimizerService.run({
+        symbol: 'XTIUSD',
+        strategyType: 'Breakout',
+        timeframe: '1h',
+        candles: injectedCandles,
+        dataSnapshot: { snapshotId: snapshot.snapshotId, storeDir },
+        parallelWorkers: 1,
+        minimumTrades: 5,
+        paramRanges: {
+          lookback_period: { min: 20, max: 20, step: 1 },
+          body_multiplier: { min: 1.2, max: 1.2, step: 0.1 },
+          slMultiplier: { min: 2, max: 2, step: 0.1 },
+          tpMultiplier: { min: 5, max: 5, step: 0.1 },
+        },
+      });
+
+      expect(simulateSpy).toHaveBeenCalledTimes(1);
+      expect(simulateSpy.mock.calls[0][0].candles[0].close).toBe(snapshotCandles[0].close);
+      expect(simulateSpy.mock.calls[0][0].candles[0].close).not.toBe(injectedCandles[0].close);
+    } finally {
+      simulateSpy.mockRestore();
+      fs.rmSync(storeDir, { recursive: true, force: true });
+    }
+  });
 });
+const fs = require('fs');
+const os = require('os');
+const path = require('path');

@@ -1,6 +1,7 @@
 const fs = require('fs');
 const path = require('path');
 const { DATA_DIR, DATABASES } = require('../config/db');
+const liveTradeArchiveService = require('./liveTradeArchiveService');
 
 const CLEANUP_TARGETS = Object.freeze({
   backtests: {
@@ -61,6 +62,9 @@ function getFileSizeBytes(entry) {
 
 async function countSafe(db, query = {}) {
   if (!db || typeof db.count !== 'function') return null;
+  if (db.__isLazyDatastore && typeof db.__isLoaded === 'function' && !db.__isLoaded()) {
+    return null;
+  }
   try {
     return await db.count(query);
   } catch (_err) {
@@ -109,7 +113,14 @@ async function getDatabaseStatus() {
       sizeBytes,
       sizeMb: round2(sizeBytes / 1024 / 1024),
       count: await countSafe(entry.db, {}),
-      compactSupported: Boolean(entry.db?.persistence?.compactDatafile),
+      lazy: Boolean(entry.lazy || entry.db?.__isLazyDatastore),
+      loaded: entry.db?.__isLazyDatastore && typeof entry.db.__isLoaded === 'function'
+        ? entry.db.__isLoaded()
+        : true,
+      countSkippedReason: entry.db?.__isLazyDatastore && typeof entry.db.__isLoaded === 'function' && !entry.db.__isLoaded()
+        ? 'lazy datastore not loaded'
+        : null,
+      compactSupported: Boolean(entry.db?.__isLazyDatastore || entry.db?.persistence?.compactDatafile),
     });
   }
 
@@ -123,8 +134,16 @@ async function getDatabaseStatus() {
   };
 }
 
-function compactOne(entry, timeoutMs = 30000) {
-  if (!entry?.db?.persistence || typeof entry.db.persistence.compactDatafile !== 'function') {
+async function resolveDatastore(db) {
+  if (db && db.__isLazyDatastore && typeof db.__load === 'function') {
+    return db.__load();
+  }
+  return db;
+}
+
+async function compactOne(entry, timeoutMs = 30000) {
+  const db = await resolveDatastore(entry?.db);
+  if (!db?.persistence || typeof db.persistence.compactDatafile !== 'function') {
     return Promise.resolve({ compacted: false, reason: 'compactDatafile not supported' });
   }
 
@@ -134,25 +153,25 @@ function compactOne(entry, timeoutMs = 30000) {
       if (done) return;
       done = true;
       clearTimeout(timer);
-      if (typeof entry.db.removeListener === 'function') {
-        entry.db.removeListener('compactionDone', onDone);
+      if (typeof db.removeListener === 'function') {
+        db.removeListener('compactionDone', onDone);
       }
       resolve(result);
     };
     const onDone = () => finish({ compacted: true });
     const timer = setTimeout(() => {
-      if (typeof entry.db.removeListener === 'function') {
-        entry.db.removeListener('compactionDone', onDone);
+      if (typeof db.removeListener === 'function') {
+        db.removeListener('compactionDone', onDone);
       }
       reject(new Error(`Compaction timed out after ${timeoutMs}ms`));
     }, timeoutMs);
 
     try {
-      if (typeof entry.db.once === 'function') {
-        entry.db.once('compactionDone', onDone);
+      if (typeof db.once === 'function') {
+        db.once('compactionDone', onDone);
       }
-      entry.db.persistence.compactDatafile();
-      if (typeof entry.db.once !== 'function') {
+      db.persistence.compactDatafile();
+      if (typeof db.once !== 'function') {
         finish({ compacted: true, reason: 'compaction event unavailable' });
       }
     } catch (err) {
@@ -255,11 +274,41 @@ async function cleanupOldRecords(options = {}) {
   };
 }
 
+async function getLiveTradeArchiveStatus(options = {}) {
+  const preview = options.preview === false ? null : await liveTradeArchiveService.archiveClosedTrades({
+    dryRun: true,
+    retentionDays: options.retentionDays,
+    limit: options.limit,
+    archiveDir: options.archiveDir,
+    requireBrokerSync: options.requireBrokerSync,
+  });
+
+  return {
+    checkedAt: new Date().toISOString(),
+    archive: liveTradeArchiveService.getArchiveStatus(options),
+    preview,
+  };
+}
+
+async function archiveClosedLiveTrades(options = {}) {
+  return liveTradeArchiveService.archiveClosedTrades({
+    dryRun: options.dryRun !== false,
+    confirm: options.confirm,
+    retentionDays: options.retentionDays,
+    limit: options.limit,
+    archiveDir: options.archiveDir,
+    compact: options.compact === true,
+    requireBrokerSync: options.requireBrokerSync,
+  });
+}
+
 module.exports = {
   CLEANUP_TARGETS,
   getDatabaseStatus,
   compactDatabases,
   cleanupOldRecords,
+  getLiveTradeArchiveStatus,
+  archiveClosedLiveTrades,
   normalizeDatabaseNames,
   normalizeCleanupTargets,
 };

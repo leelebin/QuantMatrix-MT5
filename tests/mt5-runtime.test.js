@@ -13,6 +13,12 @@ const RUNTIME_ENV_KEYS = [
   'MT5_PAPER_PASSWORD',
   'MT5_PAPER_SERVER',
   'MT5_PAPER_PATH',
+  'MT5_ENTRY_DEAL_RETRY_ATTEMPTS',
+  'MT5_ENTRY_DEAL_RETRY_DELAY_MS',
+  'MT5_LIVE_ENTRY_DEAL_RETRY_ATTEMPTS',
+  'MT5_LIVE_ENTRY_DEAL_RETRY_DELAY_MS',
+  'MT5_PAPER_ENTRY_DEAL_RETRY_ATTEMPTS',
+  'MT5_PAPER_ENTRY_DEAL_RETRY_DELAY_MS',
   'MT5_STRICT_RUNTIME_ISOLATION',
 ];
 
@@ -62,7 +68,414 @@ function withCleanRuntimeEnv(overrides, callback) {
   }
 }
 
+function placeApprovedOrder(service, symbol, type, volume, sl, tp, comment) {
+  const accountInfo = { login: 1234, server: 'Fixture', tradeMode: 2, marginMode: 2, currency: 'USD',
+    bridgeSessionId: 'a'.repeat(32) };
+  service.getAccountInfo = jest.fn(async () => accountInfo);
+  const entryAuthorization = { ...service._buildEntryAuthorization(accountInfo, 100),
+    request: { symbol, type: type === 'BUY' ? 0 : 1, volume, sl, tp, comment } };
+  return service.placeOrder(symbol, type, volume, sl, tp, comment,
+    { accountInfo, preflight: { allowed: true, entryAuthorization } });
+}
+
 describe('MT5 scoped runtime services', () => {
+  test('live execution requires an explicit RETAIL_HEDGING bridge attestation', () => {
+    const service = new mt5Service.MT5Service({
+      scope: 'live',
+      symbolResolver: { resolveForBroker: (symbol) => symbol },
+    });
+
+    expect(service.ensureLiveHedgingAccount({
+      marginMode: 2,
+      marginModeName: 'RETAIL_HEDGING',
+      isHedging: true,
+    })).toEqual(expect.objectContaining({
+      marginMode: 2,
+      marginModeName: 'RETAIL_HEDGING',
+      isHedging: true,
+    }));
+
+    for (const unsafe of [
+      { marginMode: 0, marginModeName: 'RETAIL_NETTING', isHedging: false },
+      { marginMode: 1, marginModeName: 'EXCHANGE', isHedging: false },
+      { marginMode: 2, marginModeName: 'RETAIL_HEDGING' },
+      {},
+    ]) {
+      expect(() => service.ensureLiveHedgingAccount(unsafe)).toThrow(
+        expect.objectContaining({ code: 'LIVE_HEDGING_ACCOUNT_REQUIRED' })
+      );
+    }
+  });
+
+  test('entry deal retry window can be configured per MT5 scope', () => {
+    withCleanRuntimeEnv({
+      MT5_ENTRY_DEAL_RETRY_ATTEMPTS: '7',
+      MT5_ENTRY_DEAL_RETRY_DELAY_MS: '300',
+      MT5_LIVE_ENTRY_DEAL_RETRY_ATTEMPTS: '12',
+      MT5_LIVE_ENTRY_DEAL_RETRY_DELAY_MS: '200',
+    }, () => {
+      const live = new mt5Service.MT5Service({
+        scope: 'live',
+        envPrefix: 'MT5_LIVE',
+        symbolResolver: { resolveForBroker: (symbol) => symbol },
+      });
+      const paper = new mt5Service.MT5Service({
+        scope: 'paper',
+        envPrefix: 'MT5_PAPER',
+        symbolResolver: { resolveForBroker: (symbol) => symbol },
+      });
+
+      expect(live.entryDealRetryAttempts).toBe(12);
+      expect(live.entryDealRetryDelayMs).toBe(200);
+      expect(paper.entryDealRetryAttempts).toBe(7);
+      expect(paper.entryDealRetryDelayMs).toBe(300);
+    });
+  });
+
+  test('getCandles forwards an explicit closed-bar start position', async () => {
+    const service = new mt5Service.MT5Service({
+      symbolResolver: { resolveForBroker: (symbol) => symbol },
+    });
+    service.connected = true;
+    service._sendCommand = jest.fn(async () => []);
+
+    await service.getCandles('US30', '5m', null, 500, null, { startPosition: 1 });
+
+    expect(service._sendCommand).toHaveBeenCalledWith('getCandles', {
+      symbol: 'US30',
+      timeframe: '5m',
+      startTime: null,
+      endTime: null,
+      limit: 500,
+      startPosition: 1,
+    });
+  });
+
+  test('getCandles forwards the strict closed-only contract', async () => {
+    const service = new mt5Service.MT5Service({
+      symbolResolver: { resolveForBroker: (symbol) => symbol },
+    });
+    service.connected = true;
+    service._sendCommand = jest.fn(async () => []);
+
+    await service.getCandles(
+      'US30',
+      '5m',
+      new Date('2026-08-10T12:00:00Z'),
+      500,
+      new Date('2026-08-10T16:00:00Z'),
+      { closedOnly: true }
+    );
+
+    expect(service._sendCommand).toHaveBeenCalledWith('getCandles', expect.objectContaining({
+      symbol: 'US30',
+      startTime: '2026-08-10T12:00:00.000Z',
+      endTime: '2026-08-10T16:00:00.000Z',
+      closedOnly: true,
+    }));
+  });
+
+  test('cancelOrder forwards the exact broker order ticket', async () => {
+    const service = new mt5Service.MT5Service({
+      symbolResolver: { resolveForBroker: (symbol) => symbol },
+    });
+    service.connected = true;
+    service._sendCommand = jest.fn(async () => ({
+      orderId: '5020', cancelled: true, brokerAccepted: true,
+    }));
+
+    const result = await service.cancelOrder('5020');
+
+    expect(service._sendCommand).toHaveBeenCalledWith('cancelOrder', { orderId: '5020' });
+    expect(result).toEqual(expect.objectContaining({ orderId: '5020', cancelled: true }));
+  });
+
+  test('placeOrder polls exact deal identities until the broker entry fill is available', async () => {
+    const service = new mt5Service.MT5Service({
+      symbolResolver: { resolveForBroker: (symbol) => symbol },
+      entryDealRetryAttempts: 3,
+      entryDealRetryDelayMs: 0,
+    });
+    service.connected = true;
+    let orderLookups = 0;
+    service._sendCommand = jest.fn(async (command, params) => {
+      if (command === 'placeOrder') {
+        return {
+          positionId: '7001',
+          orderId: '5001',
+          dealId: '0',
+          price: 53058,
+          entryDeal: null,
+        };
+      }
+      if (command === 'getDeals' && params.ticket === '5001') {
+        orderLookups += 1;
+        return orderLookups < 2 ? [] : [{
+          id: '9001',
+          orderId: '5001',
+          positionId: '7001',
+          entryName: 'IN',
+          symbol: 'US30', magic: 202400, comment: 'test', typeName: 'SELL',
+          volume: 0.1,
+          price: 53095,
+          time: '2026-08-03T18:40:56.000Z',
+          timeMsc: 1,
+        }];
+      }
+      if (command === 'getDeals' && params.positionId === '7001') return [];
+      throw new Error(`Unexpected command ${command}`);
+    });
+
+    const result = await placeApprovedOrder(service, 'US30', 'SELL', 0.1, 53120, 52989, 'test');
+
+    expect(result.entryDeal).toEqual(expect.objectContaining({
+      id: '9001',
+      price: 53095,
+    }));
+    expect(result.entryReconciliation).toEqual(expect.objectContaining({
+      status: 'CONFIRMED',
+      source: 'ORDER_DEALS',
+      attempts: 2,
+    }));
+    expect(result.entryReconciliationPending).toBe(false);
+  });
+
+  test('placeOrder uses the volume-weighted price when bridge returns multiple immediate fills', async () => {
+    const service = new mt5Service.MT5Service({
+      symbolResolver: { resolveForBroker: (symbol) => symbol },
+      entryDealRetryDelayMs: 0,
+    });
+    service.connected = true;
+    service._sendCommand = jest.fn(async (command) => {
+      if (command !== 'placeOrder') throw new Error(`Unexpected command ${command}`);
+      return {
+        positionId: '7020',
+        orderId: '5020',
+        dealId: '9021',
+        symbolDigits: 1,
+        price: 99.9,
+        entryDeal: {
+          id: '9021',
+          positionId: '7020',
+          entryName: 'IN',
+          volume: 0.06,
+          price: 101,
+          time: '2026-08-18T10:00:00.010Z',
+          timeMsc: 10,
+        },
+        entryDeals: [{
+          id: '9020',
+          positionId: '7020',
+          entryName: 'IN',
+          volume: 0.04,
+          price: 100,
+          time: '2026-08-18T10:00:00.000Z',
+          timeMsc: 0,
+        }, {
+          id: '9021',
+          positionId: '7020',
+          entryName: 'IN',
+          volume: 0.06,
+          price: 101,
+          time: '2026-08-18T10:00:00.010Z',
+          timeMsc: 10,
+        }],
+      };
+    });
+
+    const result = await placeApprovedOrder(service, 'US30', 'BUY', 0.1, 95, 110, 'test');
+
+    expect(result.entryDeal).toEqual(expect.objectContaining({
+      price: 100.6,
+      volume: 0.1,
+      componentDealIds: ['9020', '9021'],
+    }));
+    expect(result.entryReconciliation).toEqual(expect.objectContaining({
+      status: 'CONFIRMED',
+      source: 'BRIDGE',
+      attempts: 0,
+    }));
+    expect(service._sendCommand).toHaveBeenCalledTimes(1);
+  });
+
+  test('placeOrder preserves DONE_PARTIAL and exposes exact reconciled fill volume', async () => {
+    const service = new mt5Service.MT5Service({
+      symbolResolver: { resolveForBroker: (symbol) => symbol },
+      entryDealRetryDelayMs: 0,
+    });
+    service.connected = true;
+    service._sendCommand = jest.fn(async (command) => {
+      if (command !== 'placeOrder') throw new Error(`Unexpected command ${command}`);
+      return {
+        retcode: 10010,
+        retcodeName: 'DONE_PARTIAL',
+        brokerAccepted: true,
+        brokerAcceptanceStatus: 'DONE_PARTIAL',
+        positionId: '7030',
+        orderId: '5030',
+        dealId: '9031',
+        requestedVolume: 0.1,
+        volume: 0.06,
+        executedVolume: 0.06,
+        symbolDigits: 1,
+        entryDeals: [{
+          id: '9030', positionId: '7030', entryName: 'IN', volume: 0.04,
+          price: 100, time: '2026-08-18T10:00:00.000Z', timeMsc: 0,
+        }, {
+          id: '9031', positionId: '7030', entryName: 'IN', volume: 0.02,
+          price: 101, time: '2026-08-18T10:00:00.010Z', timeMsc: 10,
+        }],
+      };
+    });
+
+    const result = await placeApprovedOrder(service, 'US30', 'BUY', 0.1, 95, 110, 'qmx-partial');
+
+    expect(result).toEqual(expect.objectContaining({
+      retcode: 10010,
+      retcodeName: 'DONE_PARTIAL',
+      brokerAccepted: true,
+      requestedVolume: 0.1,
+      executedVolume: 0.06,
+      entryReconciliationPending: false,
+    }));
+    expect(result.entryDeal).toEqual(expect.objectContaining({
+      positionId: '7030',
+      volume: 0.06,
+      price: 100.3,
+      componentDealIds: ['9030', '9031'],
+    }));
+  });
+
+  test('placeOrder keeps PLACED broker acceptance pending when no deal exists yet', async () => {
+    const service = new mt5Service.MT5Service({
+      symbolResolver: { resolveForBroker: (symbol) => symbol },
+      entryDealRetryAttempts: 1,
+      entryDealRetryDelayMs: 0,
+    });
+    service.connected = true;
+    service._sendCommand = jest.fn(async (command, params) => {
+      if (command === 'placeOrder') {
+        return {
+          retcode: 10008,
+          retcodeName: 'PLACED',
+          brokerAccepted: true,
+          brokerAcceptanceStatus: 'PLACED',
+          positionId: null,
+          orderId: '5040',
+          dealId: '0',
+          requestedVolume: 0.1,
+          volume: 0,
+          executedVolume: null,
+          entryDeal: null,
+          entryDeals: [],
+        };
+      }
+      if (command === 'getDeals' && params.ticket === '5040') return [];
+      throw new Error(`Unexpected command ${command}`);
+    });
+
+    const result = await placeApprovedOrder(service, 'US30', 'SELL', 0.1, 53120, 52989, 'qmx-placed');
+
+    expect(result).toEqual(expect.objectContaining({
+      retcode: 10008,
+      retcodeName: 'PLACED',
+      brokerAccepted: true,
+      orderId: '5040',
+      positionId: null,
+      entryDeal: null,
+      entryReconciliationPending: true,
+      entryReconciliation: expect.objectContaining({
+        status: 'PENDING',
+        code: 'ENTRY_DEAL_UNAVAILABLE',
+      }),
+    }));
+  });
+
+  test('placeOrder reports reconciliation pending instead of trusting result.price', async () => {
+    const service = new mt5Service.MT5Service({
+      symbolResolver: { resolveForBroker: (symbol) => symbol },
+      entryDealRetryAttempts: 2,
+      entryDealRetryDelayMs: 0,
+    });
+    service.connected = true;
+    service._sendCommand = jest.fn(async (command) => {
+      if (command === 'placeOrder') {
+        return {
+          positionId: '7001',
+          orderId: '5001',
+          dealId: '0',
+          price: 53058,
+          entryDeal: null,
+        };
+      }
+      if (command === 'getDeals') return [];
+      throw new Error(`Unexpected command ${command}`);
+    });
+
+    const result = await placeApprovedOrder(service, 'US30', 'SELL', 0.1, 53120, 52989, 'test');
+
+    expect(result.entryDeal).toBeNull();
+    expect(result.entryReconciliationPending).toBe(true);
+    expect(result.entryReconciliation).toEqual(expect.objectContaining({
+      status: 'PENDING',
+      code: 'ENTRY_DEAL_UNAVAILABLE',
+      attempts: 2,
+    }));
+  });
+
+  test('placeOrder default reconciliation window polls ten times over 2.5 seconds', async () => {
+    const wait = jest.fn(async () => {});
+    const service = new mt5Service.MT5Service({
+      symbolResolver: { resolveForBroker: (symbol) => symbol },
+      wait,
+    });
+    service.connected = true;
+    let orderLookups = 0;
+    service._sendCommand = jest.fn(async (command, params) => {
+      if (command === 'placeOrder') {
+        return {
+          positionId: '7010',
+          orderId: '5010',
+          dealId: '0',
+          price: 53058,
+          entryDeal: null,
+        };
+      }
+      if (command === 'getDeals' && params.ticket === '5010') {
+        orderLookups += 1;
+        if (orderLookups < 10) return [];
+        return [{
+          id: '9010',
+          orderId: '5010',
+          positionId: '7010',
+          entryName: 'IN',
+          symbol: 'US30', magic: 202400, comment: 'test', typeName: 'SELL',
+          volume: 0.1,
+          price: 53095,
+          time: '2026-08-03T18:40:56.000Z',
+          timeMsc: 1,
+        }];
+      }
+      if (command === 'getDeals' && params.positionId === '7010') return [];
+      throw new Error(`Unexpected command ${command}`);
+    });
+
+    const result = await placeApprovedOrder(service, 'US30', 'SELL', 0.1, 53120, 52989, 'test');
+
+    expect(service.entryDealRetryAttempts).toBe(10);
+    expect(service.entryDealRetryDelayMs).toBe(250);
+    expect(wait).toHaveBeenCalledTimes(10);
+    expect(wait).toHaveBeenCalledWith(250);
+    expect(result.entryReconciliation).toEqual(expect.objectContaining({
+      status: 'CONFIRMED',
+      attempts: 10,
+    }));
+    expect(result.entryDeal).toEqual(expect.objectContaining({
+      id: '9010',
+      price: 53095,
+    }));
+  });
+
   test('live and paper services use independent symbol resolver caches', () => {
     const live = mt5Service.getScopedService('live');
     const paper = mt5Service.getScopedService('paper');

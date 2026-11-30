@@ -2,12 +2,36 @@ const fs = require('fs');
 const path = require('path');
 
 const SymbolCustom = require('../models/SymbolCustom');
+const { getSymbolCustomLogic } = require('../symbolCustom/registry');
+const { sha256, stableStringify } = require('./backtestDataQualityService');
+const {
+  buildSymbolCustomExecutionCodeIdentity,
+} = require('./researchIdentityService');
+const {
+  DEFAULT_PROMOTION_EVIDENCE_POLICY,
+  PROMOTION_EVIDENCE_MANIFEST_VERSION,
+  resolvePromotionApprovalPublicKey,
+  resolvePromotionEvidenceManifest,
+  verifyPromotionEvidenceManifest,
+} = require('./symbolCustomPromotionEvidenceService');
 const {
   XAUUSD_EMA50_PULLBACK_TREND_V1,
 } = require('../symbolCustom/logics/XauusdEma50PullbackTrendV1');
+const {
+  XAUUSD_LIQUIDITY_PROBABILITY_SCALP_V1,
+} = require('../symbolCustom/logics/XauusdLiquidityProbabilityScalpV1');
+const {
+  NAS100_INDEX_OPENING_RANGE_MOMENTUM_V2,
+} = require('../symbolCustom/logics/Nas100IndexOpeningRangeMomentumV2');
+const {
+  US30_PROBABILITY_RANGE_SCALPER_V1,
+} = require('../symbolCustom/logics/Us30ProbabilityRangeScalperV1');
 
 const LIVE_PROMOTION_ALLOWED_LOGICS = Object.freeze([
   XAUUSD_EMA50_PULLBACK_TREND_V1,
+  XAUUSD_LIQUIDITY_PROBABILITY_SCALP_V1,
+  NAS100_INDEX_OPENING_RANGE_MOMENTUM_V2,
+  US30_PROBABILITY_RANGE_SCALPER_V1,
 ]);
 
 const DEFAULT_LIVE_PROMOTION_THRESHOLDS = Object.freeze({
@@ -82,6 +106,24 @@ function getFlags(symbolCustom = {}) {
     allowLive: symbolCustom.allowLive === true,
     isPrimaryLive: symbolCustom.isPrimaryLive === true,
     status: symbolCustom.status || null,
+  };
+}
+
+function buildCurrentPromotionBinding(symbolCustom = {}) {
+  const logicName = normalizeLogicName(symbolCustom);
+  const logic = getSymbolCustomLogic(logicName);
+  const executionCodeIdentity = logic
+    ? buildSymbolCustomExecutionCodeIdentity({ strategyType: logicName, logic }).executionCodeIdentity
+    : null;
+
+  return {
+    currentExecutionCodeIdentity: executionCodeIdentity,
+    currentParameterHash: sha256(stableStringify(symbolCustom.parameters || {})),
+    currentRiskConfigHash: sha256(stableStringify({
+      riskConfig: symbolCustom.riskConfig || {},
+      sessionFilter: symbolCustom.sessionFilter || {},
+      tradingHours: symbolCustom.tradingHours || {},
+    })),
   };
 }
 
@@ -304,6 +346,7 @@ function evaluateStaticPromotionChecks(symbolCustom, allSymbolCustoms) {
 }
 
 async function evaluateSymbolCustomLivePromotion(options = {}) {
+  const evaluatedAt = options.now || new Date();
   const thresholds = {
     ...cloneValue(DEFAULT_LIVE_PROMOTION_THRESHOLDS),
     ...cloneValue(options.thresholds || {}),
@@ -311,12 +354,36 @@ async function evaluateSymbolCustomLivePromotion(options = {}) {
   const symbolCustom = await resolveSymbolCustom(options);
   const allSymbolCustoms = symbolCustom ? await resolveAllSymbolCustoms(options) : [];
   const { report: validationReport, path: validationReportPath } = resolveValidationReport(options);
+  const {
+    manifest: evidenceManifest,
+    path: evidenceManifestPath,
+    error: evidenceManifestError,
+  } = resolvePromotionEvidenceManifest(options);
+  const {
+    publicKey: approvalPublicKey,
+    path: approvalPublicKeyPath,
+    error: approvalPublicKeyError,
+  } = resolvePromotionApprovalPublicKey(options);
   const checks = [
     ...evaluateStaticPromotionChecks(symbolCustom, allSymbolCustoms),
   ];
+  let evidenceResult = null;
 
   if (symbolCustom) {
     checks.push(...evaluateValidationReportChecks(symbolCustom, validationReport, thresholds));
+    evidenceResult = await verifyPromotionEvidenceManifest({
+      manifest: evidenceManifest,
+      manifestError: evidenceManifestError,
+      symbolCustom,
+      validationReport,
+      currentBinding: buildCurrentPromotionBinding(symbolCustom),
+      approvalPublicKey,
+      approvalPublicKeyError,
+      evaluatedAt,
+      policy: options.evidencePolicy,
+      ledgerVerifier: options.evidenceLedgerVerifier,
+    });
+    checks.push(...evidenceResult.checks);
   }
 
   const summary = summarizeChecks(checks);
@@ -329,17 +396,28 @@ async function evaluateSymbolCustomLivePromotion(options = {}) {
     mode: 'dry_run',
     eligible,
     decision: eligible ? 'PASS' : 'FAIL',
-    generatedAt: (options.now || new Date()).toISOString(),
+    generatedAt: evaluatedAt.toISOString(),
     symbolCustomId: symbolCustom?._id || options.symbolCustomId || null,
     symbolCustomName: symbolCustom?.symbolCustomName || null,
     logicName: symbolCustom ? normalizeLogicName(symbolCustom) : null,
     symbol: symbolCustom?.symbol || null,
     validationReportPath,
+    evidenceManifestPath,
+    evidenceManifestDigest: evidenceResult?.digest || null,
+    approvalPublicKeyPath,
     thresholds,
+    evidencePolicy: evidenceResult?.policy || DEFAULT_PROMOTION_EVIDENCE_POLICY,
     flagsBefore,
     plannedPatch,
     policy: {
       requiresStrictValidationEvidence: true,
+      requiresE4E5PromotionEvidence: true,
+      promotionEvidenceManifestVersion: PROMOTION_EVIDENCE_MANIFEST_VERSION,
+      requiresImmutableTrialLedger: true,
+      requiresOneTimeHoldout: true,
+      requiresFixedVersionForwardPaper: true,
+      requiresHumanApprovalReceipt: true,
+      requiresTrustedEd25519ApprovalSignature: true,
       preservesPaperEnabled: true,
       preservesLiveEnabled: true,
       doesNotStartLiveRuntime: true,
@@ -386,7 +464,10 @@ async function promoteSymbolCustomToLiveReady(options = {}) {
 module.exports = {
   LIVE_PROMOTION_ALLOWED_LOGICS,
   DEFAULT_LIVE_PROMOTION_THRESHOLDS,
+  DEFAULT_PROMOTION_EVIDENCE_POLICY,
+  PROMOTION_EVIDENCE_MANIFEST_VERSION,
   LIVE_READY_PATCH,
+  buildCurrentPromotionBinding,
   evaluateSymbolCustomLivePromotion,
   promoteSymbolCustomToLiveReady,
 };

@@ -1,3 +1,4 @@
+const { isTradingOperator } = require('../middleware/auth');
 const User = require('../models/User');
 
 // @desc    Get current user profile
@@ -35,6 +36,9 @@ exports.updateMe = async (req, res) => {
 
     if (name) fieldsToUpdate.name = name;
     if (email) {
+      if (isTradingOperator(req.user) && req.passwordAuthenticated !== true) {
+        return res.status(403).json({ success: false, message: 'Password sign-in is required to change a trading operator email' });
+      }
       const existingUser = await User.findOne({ email: email.toLowerCase() });
       if (existingUser && existingUser._id !== req.user._id) {
         return res.status(400).json({

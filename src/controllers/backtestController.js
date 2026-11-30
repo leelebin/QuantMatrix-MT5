@@ -1,12 +1,16 @@
 const backtestEngine = require('../services/backtestEngine');
+const backtestSnapshotService = require('../services/backtestSnapshotService');
+const backtestDataQualityService = require('../services/backtestDataQualityService');
 const batchBacktestService = require('../services/batchBacktestService');
-const mt5Service = require('../services/mt5Service');
+const historicalCandleService = require('../services/historicalCandleService');
+const researchTaskQueueService = require('../services/researchTaskQueueService');
 const strategyEngine = require('../services/strategyEngine');
 const websocketService = require('../services/websocketService');
 const breakevenService = require('../services/breakevenService');
 const Strategy = require('../models/Strategy');
 const OptimizerRun = require('../models/OptimizerRun');
 const RiskProfile = require('../models/RiskProfile');
+const { backtestsDb } = require('../config/db');
 const { getStrategyInstance } = require('../services/strategyInstanceService');
 const { resolveStrategyParameters } = require('../config/strategyParameters');
 const {
@@ -26,6 +30,7 @@ const {
 } = require('../utils/candleRange');
 
 const VALID_STRATEGIES = ['TrendFollowing', 'MeanReversion', 'MultiTimeframe', 'Momentum', 'Breakout', 'VolumeFlowHybrid'];
+const DEFAULT_BACKTEST_INITIAL_BALANCE = 500;
 
 async function resolveBacktestParameterPreset({ symbol, strategyType, parameterPreset = 'default', runtimeOverrides = null }) {
   const instrument = getInstrument(symbol);
@@ -99,6 +104,8 @@ exports.runBacktest = async (req, res) => {
       strategyParams,
       parameterPreset,
       costModel,
+      simulationContractVersion = 'v2_next_bar_open',
+      dataPolicy = 'strict',
     } = req.body;
 
     // Validate inputs
@@ -136,11 +143,6 @@ exports.runBacktest = async (req, res) => {
       });
     }
 
-    // Connect to MT5 if needed (for fetching historical data)
-    if (!mt5Service.isConnected()) {
-      await mt5Service.connect();
-    }
-
     const executionConfig = timeframe
       ? getForcedTimeframeExecutionConfig(symbol, strategyType, timeframe)
       : (getStrategyExecutionConfig(symbol, strategyType) || instrument);
@@ -157,7 +159,13 @@ exports.runBacktest = async (req, res) => {
     const entryTimeframe = executionConfig.entryTimeframe || null;
 
     const candleRequests = [
-      mt5Service.getCandles(symbol, tf, fetchStart, candleLimit, endExclusive),
+      historicalCandleService.getCandlesWindow({
+        symbol,
+        timeframe: tf,
+        startTime: fetchStart,
+        endTime: endExclusive,
+        limit: candleLimit,
+      }, { priority: 100 }),
     ];
 
     let higherTfMeta = null;
@@ -165,7 +173,13 @@ exports.runBacktest = async (req, res) => {
       const higherTfStart = getWarmupStart(start, higherTimeframe, DEFAULT_WARMUP_BARS);
       const higherTfLimit = estimateFetchLimit(higherTimeframe, higherTfStart, endExclusive);
       higherTfMeta = { timeframe: higherTimeframe, start: higherTfStart, limit: higherTfLimit };
-      candleRequests.push(mt5Service.getCandles(symbol, higherTimeframe, higherTfStart, higherTfLimit, endExclusive));
+      candleRequests.push(historicalCandleService.getCandlesWindow({
+        symbol,
+        timeframe: higherTimeframe,
+        startTime: higherTfStart,
+        endTime: endExclusive,
+        limit: higherTfLimit,
+      }, { priority: 100 }));
     }
 
     let lowerTfMeta = null;
@@ -173,11 +187,17 @@ exports.runBacktest = async (req, res) => {
       const lowerTfStart = getWarmupStart(start, entryTimeframe, DEFAULT_WARMUP_BARS);
       const lowerTfLimit = estimateFetchLimit(entryTimeframe, lowerTfStart, endExclusive);
       lowerTfMeta = { timeframe: entryTimeframe, start: lowerTfStart, limit: lowerTfLimit };
-      candleRequests.push(mt5Service.getCandles(symbol, entryTimeframe, lowerTfStart, lowerTfLimit, endExclusive));
+      candleRequests.push(historicalCandleService.getCandlesWindow({
+        symbol,
+        timeframe: entryTimeframe,
+        startTime: lowerTfStart,
+        endTime: endExclusive,
+        limit: lowerTfLimit,
+      }, { priority: 100 }));
     }
 
     const responses = await Promise.all(candleRequests);
-    const rawCandles = responses[0];
+    const rawCandles = responses[0].candles || [];
     const candles = filterCandlesByRange(rawCandles, fetchStart, endExclusive);
     const inRangeCandles = filterCandlesByRange(rawCandles, start, endExclusive);
 
@@ -191,33 +211,133 @@ exports.runBacktest = async (req, res) => {
       `[Backtest] Candle fetch: ${rawCandles.length} raw, ${candles.length} with warmup, ${inRangeCandles.length} in range`
     );
 
-    if (!candles || candles.length < DEFAULT_WARMUP_BARS + 2 || inRangeCandles.length < 50) {
-      return res.status(400).json({
-        success: false,
-        message: `Insufficient historical data for ${symbol} in the selected range: got ${inRangeCandles.length} candles, need at least 50 after warmup (effective end ${effectiveEnd.toISOString()})`,
-      });
-    }
-
     let higherTfCandles = null;
     if (higherTfMeta) {
-      higherTfCandles = filterCandlesByRange(responses[1], higherTfMeta.start, endExclusive);
+      higherTfCandles = filterCandlesByRange(responses[1].candles || [], higherTfMeta.start, endExclusive);
     }
 
     let lowerTfCandles = null;
     if (lowerTfMeta) {
       const lowerIndex = higherTfMeta ? 2 : 1;
-      lowerTfCandles = filterCandlesByRange(responses[lowerIndex], lowerTfMeta.start, endExclusive);
+      lowerTfCandles = filterCandlesByRange(responses[lowerIndex].candles || [], lowerTfMeta.start, endExclusive);
+    }
+
+    const snapshotStartedAt = Date.now();
+    const snapshot = await backtestSnapshotService.createSnapshot({
+      dataPolicy,
+      metadata: {
+        runType: 'single',
+        strategyType,
+        requestedPeriod: { start: start.toISOString(), endExclusive: endExclusive.toISOString() },
+      },
+      datasets: [
+        {
+          role: 'primary',
+          symbol,
+          timeframe: tf,
+          candles,
+          requestedRange: { from: fetchStart.toISOString(), to: endExclusive.toISOString() },
+          diagnostics: responses[0].diagnostics || null,
+        },
+        ...(higherTfMeta ? [{
+          role: 'higher',
+          symbol,
+          timeframe: higherTimeframe,
+          candles: higherTfCandles,
+          requestedRange: { from: higherTfMeta.start.toISOString(), to: endExclusive.toISOString() },
+          diagnostics: responses[1].diagnostics || null,
+        }] : []),
+        ...(lowerTfMeta ? [{
+          role: 'entry',
+          symbol,
+          timeframe: entryTimeframe,
+          candles: lowerTfCandles,
+          requestedRange: { from: lowerTfMeta.start.toISOString(), to: endExclusive.toISOString() },
+          diagnostics: responses[higherTfMeta ? 2 : 1].diagnostics || null,
+        }] : []),
+      ],
+    }, { priority: 100 });
+    const insufficientData = !candles || candles.length < DEFAULT_WARMUP_BARS + 2 || inRangeCandles.length < 50;
+    const validity = insufficientData
+      ? {
+          ...snapshot.validity,
+          status: 'invalid_data',
+          valid: false,
+          promotionEligible: false,
+          errors: [
+            ...(snapshot.validity.errors || []),
+            {
+              code: 'insufficient_candles',
+              message: `Got ${inRangeCandles.length} in-range candles; at least 50 plus warmup are required.`,
+            },
+          ],
+        }
+      : snapshot.validity;
+
+    const dataSnapshot = {
+      snapshotId: snapshot.snapshotId,
+      schemaVersion: snapshot.schemaVersion,
+      datasetCount: snapshot.datasets.length,
+      datasets: snapshot.datasets.map((dataset) => ({
+        role: dataset.role,
+        symbol: dataset.symbol,
+        timeframe: dataset.timeframe,
+        count: dataset.count,
+        range: dataset.range,
+        chunkHashes: dataset.chunks.map((chunk) => chunk.hash),
+        calendarHash: dataset.calendarHash,
+        spreadSource: dataset.spreadSource,
+      })),
+    };
+
+    if (!validity.valid) {
+      const saved = await backtestsDb.insert({
+        status: 'invalid_data',
+        symbol,
+        strategy: strategyType,
+        timeframe: tf,
+        period: { start: start.toISOString(), end: effectiveEnd.toISOString() },
+        initialBalance: Number(initialBalance) || DEFAULT_BACKTEST_INITIAL_BALANCE,
+        validity,
+        dataSnapshot,
+        simulationContract: { version: simulationContractVersion },
+        timeContract: backtestDataQualityService.TIME_CONTRACT,
+        performance: {
+          fetchMs: responses.reduce((sum, response) => sum + Number(response.diagnostics?.fetchMs || 0), 0),
+          cacheMs: responses.reduce((sum, response) => sum + Number(response.diagnostics?.storeMs || 0), 0),
+          snapshotMs: Date.now() - snapshotStartedAt,
+        },
+        candleDiagnostics: responses.map((response) => response.diagnostics || null),
+        createdAt: new Date(),
+      });
+      return res.status(422).json({
+        success: false,
+        message: validity.errors[0]?.message || 'Backtest data failed the strict integrity gate.',
+        data: { backtestId: saved._id, status: 'invalid_data', validity, dataSnapshot },
+      });
+    }
+
+    const { datasets: hydratedDatasets } = await backtestSnapshotService.readExecutableSnapshot(snapshot.snapshotId, { priority: 100 });
+    const executableCandles = hydratedDatasets.primary;
+    const executableHigherTfCandles = higherTfMeta ? hydratedDatasets.higher : null;
+    const executableLowerTfCandles = lowerTfMeta ? hydratedDatasets.entry : null;
+    if (!Array.isArray(executableCandles)) {
+      const error = new Error('Executable snapshot primary dataset is unavailable');
+      error.code = 'BACKTEST_SNAPSHOT_DATASET_UNAVAILABLE';
+      error.statusCode = 409;
+      throw error;
     }
 
     // Run backtest
-    const result = await backtestEngine.run({
+    const simulationStartedAt = Date.now();
+    const runParams = {
       symbol,
       strategyType,
       timeframe: tf,
-      candles,
-      higherTfCandles,
-      lowerTfCandles,
-      initialBalance: initialBalance || 10000,
+      candles: executableCandles,
+      higherTfCandles: executableHigherTfCandles,
+      lowerTfCandles: executableLowerTfCandles,
+      initialBalance: Number(initialBalance) || DEFAULT_BACKTEST_INITIAL_BALANCE,
       tradeStartTime: (effectiveStart || start).toISOString(),
       tradeEndTime: effectiveEnd.toISOString(),
       storedStrategyParameters: presetResolution.strategyInstance.parameters,
@@ -230,14 +350,41 @@ exports.runBacktest = async (req, res) => {
       executionPolicy: presetResolution.strategyInstance.executionPolicy,
       includeChartData: true,
       costModel: costModel || null,
-    });
+      validity,
+      dataSnapshot,
+      simulationContractVersion,
+      timeContract: backtestDataQualityService.TIME_CONTRACT,
+      performance: {
+        fetchMs: responses.reduce((sum, response) => sum + Number(response.diagnostics?.fetchMs || 0), 0),
+        cacheMs: responses.reduce((sum, response) => sum + Number(response.diagnostics?.storeMs || 0), 0),
+        snapshotMs: Date.now() - snapshotStartedAt,
+      },
+    };
+    const result = await researchTaskQueueService.enqueue({
+      type: 'single',
+      candleCount: executableCandles.length
+        + (executableHigherTfCandles?.length || 0)
+        + (executableLowerTfCandles?.length || 0),
+    }, () => backtestEngine.run(runParams));
+    result.performance = {
+      ...(result.performance || {}),
+      queueAndRunMs: Date.now() - simulationStartedAt,
+    };
 
     console.log(`[Backtest] Completed: ${result.summary.totalTrades} trades, WR: ${(result.summary.winRate * 100).toFixed(1)}%, PF: ${result.summary.profitFactor}`);
+    const withDiagnosticTimeframe = (diagnostics, diagnosticTimeframe) => (
+      diagnostics ? { ...diagnostics, timeframe: diagnosticTimeframe } : null
+    );
+    result.candleDiagnostics = {
+      primary: withDiagnosticTimeframe(responses[0].diagnostics || null, tf),
+      higher: higherTfMeta ? withDiagnosticTimeframe(responses[1].diagnostics || null, higherTimeframe) : null,
+      entry: lowerTfMeta ? withDiagnosticTimeframe(responses[higherTfMeta ? 2 : 1].diagnostics || null, entryTimeframe) : null,
+    };
 
     res.json({ success: true, data: result });
   } catch (err) {
     console.error('[Backtest] Error:', err.message);
-    res.status(500).json({ success: false, message: err.message });
+    res.status(err.statusCode || 500).json({ success: false, message: err.message, ...(err.code ? { code: err.code } : {}) });
   }
 };
 
@@ -322,14 +469,10 @@ exports.runAllStrategies = async (req, res) => {
       });
     }
 
-    if (!mt5Service.isConnected()) {
-      await mt5Service.connect();
-    }
-
     const normalizedRange = normalizeDateRange(startDate, endDate);
     const { start, endExclusive } = clampDateRangeToNow(normalizedRange.start, normalizedRange.endExclusive);
     const rangeEnd = new Date(endExclusive.getTime() - 1);
-    const balance = initialBalance || 10000;
+    const balance = Number(initialBalance) || DEFAULT_BACKTEST_INITIAL_BALANCE;
 
     const candleCache = new Map();
     const fetchCandles = async (sym, tf) => {
@@ -337,8 +480,13 @@ exports.runAllStrategies = async (req, res) => {
       const key = `${sym}|${tf}|${fetchStart.getTime()}|${endExclusive.getTime()}`;
       if (!candleCache.has(key)) {
         const limit = estimateFetchLimit(tf, fetchStart, endExclusive);
-        candleCache.set(key, mt5Service.getCandles(sym, tf, fetchStart, limit, endExclusive)
-          .then((raw) => ({ raw, fetchStart })));
+        candleCache.set(key, historicalCandleService.getCandlesWindow({
+          symbol: sym,
+          timeframe: tf,
+          startTime: fetchStart,
+          endTime: endExclusive,
+          limit,
+        }).then((window) => ({ raw: window.candles || [], fetchStart, diagnostics: window.diagnostics || null })));
       }
       return candleCache.get(key);
     };
@@ -367,11 +515,12 @@ exports.runAllStrategies = async (req, res) => {
         const higherTimeframe = executionConfig.higherTimeframe || null;
         const entryTimeframe = executionConfig.entryTimeframe || null;
 
-        const [{ raw: mainRaw, fetchStart }, higherResp, lowerResp] = await Promise.all([
+        const [mainResp, higherResp, lowerResp] = await Promise.all([
           fetchCandles(symbol, tf),
           higherTimeframe ? fetchCandles(symbol, higherTimeframe) : null,
           entryTimeframe ? fetchCandles(symbol, entryTimeframe) : null,
         ]);
+        const { raw: mainRaw, fetchStart } = mainResp;
 
         const candles = filterCandlesByRange(mainRaw, fetchStart, endExclusive);
         const inRangeCandles = filterCandlesByRange(mainRaw, start, endExclusive);
@@ -394,13 +543,65 @@ exports.runAllStrategies = async (req, res) => {
           ? new Date(inRangeCandles[inRangeCandles.length - 1].time)
           : new Date(Math.min(rangeEnd.getTime(), fallbackNow.getTime()));
 
+        const snapshot = await backtestSnapshotService.createSnapshot({
+          dataPolicy: 'strict',
+          metadata: {
+            runType: 'single',
+            batchMode: 'allStrategies',
+            strategyType,
+            requestedPeriod: { start: start.toISOString(), endExclusive: endExclusive.toISOString() },
+          },
+          datasets: [
+            {
+              role: 'primary',
+              symbol,
+              timeframe: tf,
+              candles,
+              source: 'historicalProvider',
+              requestedRange: { from: fetchStart.toISOString(), to: endExclusive.toISOString() },
+              diagnostics: mainResp.diagnostics || null,
+            },
+            ...(higherTfCandles ? [{
+              role: 'higher',
+              symbol,
+              timeframe: higherTimeframe,
+              candles: higherTfCandles,
+              source: 'historicalProvider',
+              requestedRange: { from: higherResp.fetchStart.toISOString(), to: endExclusive.toISOString() },
+              diagnostics: higherResp.diagnostics || null,
+            }] : []),
+            ...(lowerTfCandles ? [{
+              role: 'entry',
+              symbol,
+              timeframe: entryTimeframe,
+              candles: lowerTfCandles,
+              source: 'historicalProvider',
+              requestedRange: { from: lowerResp.fetchStart.toISOString(), to: endExclusive.toISOString() },
+              diagnostics: lowerResp.diagnostics || null,
+            }] : []),
+          ],
+        }, { priority: 100 });
+        if (!snapshot.validity?.valid) {
+          entry.error = snapshot.validity?.errors?.[0]?.message
+            || 'Backtest data failed the strict integrity gate.';
+          entry.validity = snapshot.validity;
+          results.push(entry);
+          continue;
+        }
+        const { datasets: hydratedDatasets } = await backtestSnapshotService.readExecutableSnapshot(snapshot.snapshotId, { priority: 100 });
+        const dataSnapshot = {
+          snapshotId: snapshot.snapshotId,
+          schemaVersion: snapshot.schemaVersion,
+          datasetCount: snapshot.datasets.length,
+        };
+
         const result = await backtestEngine.run({
           symbol,
           strategyType,
           timeframe: tf,
-          candles,
-          higherTfCandles,
-          lowerTfCandles,
+          candles: hydratedDatasets.primary,
+          higherTfCandles: higherTimeframe ? hydratedDatasets.higher : null,
+          lowerTfCandles: entryTimeframe ? hydratedDatasets.entry : null,
           initialBalance: balance,
           tradeStartTime: (effectiveStart || start).toISOString(),
           tradeEndTime: effectiveEnd.toISOString(),
@@ -411,6 +612,10 @@ exports.runAllStrategies = async (req, res) => {
           strategyInstance,
           executionPolicy: strategyInstance.executionPolicy,
           costModel: costModel || null,
+          validity: snapshot.validity,
+          dataSnapshot,
+          simulationContractVersion: 'v2_next_bar_open',
+          timeContract: backtestDataQualityService.TIME_CONTRACT,
         });
 
         entry.summary = result.summary;
@@ -437,7 +642,7 @@ exports.runAllStrategies = async (req, res) => {
     });
   } catch (err) {
     console.error('[Backtest-All] Error:', err.message);
-    res.status(500).json({ success: false, message: err.message });
+    res.status(err.statusCode || 500).json({ success: false, message: err.message, ...(err.code ? { code: err.code } : {}) });
   }
 };
 
@@ -445,9 +650,17 @@ exports.runAllStrategies = async (req, res) => {
 // @route   GET /api/backtest/results
 exports.getResults = async (req, res) => {
   try {
-    const limit = parseInt(req.query.limit) || 50;
-    const results = await backtestEngine.getResults(limit);
-    res.json({ success: true, data: results, count: results.length });
+    const pageSize = req.query.pageSize || req.query.limit || 50;
+    const result = await backtestEngine.getResultsPage({
+      page: req.query.page,
+      pageSize,
+    });
+    res.json({
+      success: true,
+      data: result.items,
+      count: result.items.length,
+      pagination: result.pagination,
+    });
   } catch (err) {
     res.status(500).json({ success: false, message: err.message });
   }
@@ -493,6 +706,8 @@ exports.runBatchBacktest = async (req, res) => {
       runModel,
       symbolCustomEnabled,
       costModel,
+      simulationContractVersion = 'v2_next_bar_open',
+      dataPolicy = 'strict',
     } = req.body;
     const job = await batchBacktestService.startJob(
       {
@@ -506,6 +721,8 @@ exports.runBatchBacktest = async (req, res) => {
         runModel,
         symbolCustomEnabled,
         costModel,
+        simulationContractVersion,
+        dataPolicy,
       },
       {
         onProgress: (data) => {

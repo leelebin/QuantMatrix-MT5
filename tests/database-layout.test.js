@@ -3,6 +3,14 @@ const path = require('path');
 const { DATA_DIR, DATA_GROUP_DIRS, DATABASES } = require('../src/config/db');
 
 describe('database layout', () => {
+  test('accounting journal is retained in trading storage, not disposable history', () => {
+    expect(DATABASES.riskAccountingJournal).toMatchObject({ group: 'trading', filename: 'risk_accounting_journal.db',
+      path: path.join(DATA_GROUP_DIRS.trading, 'risk_accounting_journal.db') });
+  });
+  test('durable close claims belong to trading storage, not disposable history', () => {
+    expect(DATABASES.positionCloseClaims).toMatchObject({ group: 'trading', filename: 'position_close_claims.db',
+      path: path.join(DATA_GROUP_DIRS.trading, 'position_close_claims.db') });
+  });
   test('keeps important config data separate from disposable history data', () => {
     expect(DATA_GROUP_DIRS).toEqual({
       config: path.join(DATA_DIR, 'config'),

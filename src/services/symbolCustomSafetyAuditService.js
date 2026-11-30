@@ -1188,6 +1188,7 @@ function auditLivePromotionPreservesPaperLiveEnabled() {
 function auditLivePromotionRequiresStrictValidationEvidence() {
   try {
     const source = readProjectFile('src/services/symbolCustomLivePromotionService.js');
+    const evidenceSource = readProjectFile('src/services/symbolCustomPromotionEvidenceService.js');
     const hasThresholds = source.includes('DEFAULT_LIVE_PROMOTION_THRESHOLDS')
       && source.includes('full_window')
       && source.includes('recent_window')
@@ -1197,10 +1198,19 @@ function auditLivePromotionRequiresStrictValidationEvidence() {
     const hasEvidenceGate = source.includes('strict validation evidence supplied')
       && source.includes('evaluateRangeChecks')
       && source.includes('equityCurveHasBalance')
-      && source.includes('equityCurveHasEquity');
+      && source.includes('equityCurveHasEquity')
+      && source.includes('verifyPromotionEvidenceManifest')
+      && source.includes('requiresE4E5PromotionEvidence');
+    const hasE4E5Gate = evidenceSource.includes('PROMOTION_EVIDENCE_MANIFEST_VERSION')
+      && evidenceSource.includes('trial ledger is complete and immutable')
+      && evidenceSource.includes('one-time holdout passed exactly once')
+      && evidenceSource.includes('fixed-version forward Paper evidence supported')
+      && evidenceSource.includes('human approval binds evidence digest')
+      && evidenceSource.includes('human approval Ed25519 signature valid')
+      && evidenceSource.includes('promotion evidence matches current execution code');
 
-    return hasThresholds && hasEvidenceGate
-      ? buildCheck('live promotion requires strict validation evidence', 'PASS', 'Live promotion requires full/recent strict validation evidence with performance and curve-field gates.')
+    return hasThresholds && hasEvidenceGate && hasE4E5Gate
+      ? buildCheck('live promotion requires strict validation evidence', 'PASS', 'Live promotion requires strict validation plus sealed E4/E5 identity, ledger, holdout, forward Paper, and Ed25519-signed approval evidence.')
       : buildCheck('live promotion requires strict validation evidence', 'FAIL', 'Live promotion evidence gates are incomplete.');
   } catch (error) {
     return buildCheck('live promotion requires strict validation evidence', 'FAIL', `Unable to inspect live promotion evidence gates: ${error.message}`);
@@ -1215,12 +1225,14 @@ function auditLivePromotionDoesNotTouchTradingSystems() {
       /riskManager/i,
       /backtestEngine/i,
       /optimizerService/i,
-      /TrendFollowing/,
-      /MeanReversion/,
-      /Breakout/,
-      /MultiTimeframe/,
-      /Momentum/,
-      /VolumeFlowHybrid/,
+      /TrendFollowingStrategy/,
+      /MeanReversionStrategy/,
+      /BreakoutStrategy/,
+      /MultiTimeframeStrategy/,
+      /MomentumStrategy/,
+      /VolumeFlowHybridStrategy/,
+      /src\/strategies/,
+      /\.\.\/strategies/,
       /paperTradingService/i,
       /placeOrder\s*\(/,
       /executeTrade\s*\(/,

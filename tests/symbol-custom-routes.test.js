@@ -3,6 +3,7 @@ const request = require('supertest');
 
 jest.mock('../src/middleware/auth', () => ({
   protect: (_req, _res, next) => next(),
+  authorizeTradingOperator: (_req, _res, next) => next(),
 }));
 
 jest.mock('../src/services/symbolCustomService', () => ({
@@ -24,6 +25,7 @@ jest.mock('../src/services/symbolCustomSeedService', () => ({
 jest.mock('../src/services/symbolCustomBacktestService', () => ({
   runSymbolCustomBacktest: jest.fn(),
   listSymbolCustomBacktests: jest.fn(),
+  listSymbolCustomBacktestsPage: jest.fn(),
   getSymbolCustomBacktest: jest.fn(),
   deleteSymbolCustomBacktest: jest.fn(),
 }));
@@ -52,12 +54,32 @@ jest.mock('../src/services/symbolCustomPaperRuntimeService', () => ({
   runPaperScan: jest.fn(),
 }));
 
+jest.mock('../src/services/symbolCustomLiveRuntimeService', () => ({
+  getStatus: jest.fn(),
+  start: jest.fn(),
+  stop: jest.fn(),
+  runLiveScan: jest.fn(),
+}));
+
+jest.mock('../src/services/symbolCustomPaperCandleProviderService', () => ({
+  getSymbolCustomPaperCandles: jest.fn(),
+  getSymbolCustomLiveCandles: jest.fn(),
+}));
+
 jest.mock('../src/services/symbolCustomPresetComparisonService', () => ({
   runSymbolCustomPresetComparison: jest.fn(),
 }));
 
 jest.mock('../src/services/symbolCustomCandidateValidationService', () => ({
   runSymbolCustomCandidateValidation: jest.fn(),
+}));
+
+jest.mock('../src/services/symbolCustomBacktestQueueService', () => ({
+  enqueue: jest.fn(),
+  getQueueSnapshot: jest.fn(),
+  getJob: jest.fn(),
+  cancelJob: jest.fn(),
+  cancelGroup: jest.fn(),
 }));
 
 const symbolCustomService = require('../src/services/symbolCustomService');
@@ -68,8 +90,11 @@ const symbolCustomReportService = require('../src/services/symbolCustomReportSer
 const symbolCustomOptimizerService = require('../src/services/symbolCustomOptimizerService');
 const symbolCustomSafetyAuditService = require('../src/services/symbolCustomSafetyAuditService');
 const symbolCustomPaperRuntimeService = require('../src/services/symbolCustomPaperRuntimeService');
+const symbolCustomLiveRuntimeService = require('../src/services/symbolCustomLiveRuntimeService');
+const symbolCustomPaperCandleProviderService = require('../src/services/symbolCustomPaperCandleProviderService');
 const symbolCustomPresetComparisonService = require('../src/services/symbolCustomPresetComparisonService');
 const symbolCustomCandidateValidationService = require('../src/services/symbolCustomCandidateValidationService');
+const symbolCustomBacktestQueueService = require('../src/services/symbolCustomBacktestQueueService');
 const symbolCustomRoutes = require('../src/routes/symbolCustomRoutes');
 
 function createApp() {
@@ -137,7 +162,7 @@ describe('symbolCustomRoutes', () => {
   test('GET /api/symbol-customs/safety-audit is mounted before generic id route', async () => {
     symbolCustomSafetyAuditService.runSymbolCustomPhase1SafetyAudit.mockResolvedValue({
       success: true,
-      checks: [{ name: 'live execution not connected', status: 'PASS', message: 'ok' }],
+      checks: [{ name: 'symbolCustom live runtime execution path gated', status: 'PASS', message: 'ok' }],
       summary: { pass: 1, warn: 0, fail: 0 },
     });
 
@@ -147,7 +172,7 @@ describe('symbolCustomRoutes', () => {
     expect(symbolCustomSafetyAuditService.runSymbolCustomPhase1SafetyAudit).toHaveBeenCalledTimes(1);
     expect(response.body).toEqual({
       success: true,
-      checks: [{ name: 'live execution not connected', status: 'PASS', message: 'ok' }],
+      checks: [{ name: 'symbolCustom live runtime execution path gated', status: 'PASS', message: 'ok' }],
       summary: { pass: 1, warn: 0, fail: 0 },
     });
   });
@@ -206,10 +231,147 @@ describe('symbolCustomRoutes', () => {
     expect(symbolCustomPaperRuntimeService.runPaperScan).toHaveBeenCalledWith({ force: false });
   });
 
+  test('persistent SymbolCustom backtest job routes are mounted before generic id routes', async () => {
+    symbolCustomBacktestQueueService.enqueue.mockResolvedValue({
+      groupId: 'group-1',
+      scope: 'all',
+      acceptedCount: 2,
+      duplicateCount: 0,
+      jobs: [{ jobId: 'job-1' }, { jobId: 'job-2' }],
+      duplicates: [],
+    });
+    symbolCustomBacktestQueueService.getQueueSnapshot.mockResolvedValue({
+      active: { jobId: 'job-1', status: 'running' },
+      queued: [{ jobId: 'job-2', status: 'queued', queuePosition: 1 }],
+      recent: [],
+      groups: { 'group-1': { groupId: 'group-1', total: 2, finished: 0 } },
+      maxConcurrent: 1,
+    });
+    symbolCustomBacktestQueueService.getJob.mockResolvedValue({ jobId: 'job-2', status: 'queued' });
+    symbolCustomBacktestQueueService.cancelJob.mockResolvedValue({
+      job: { jobId: 'job-1', status: 'cancelling' },
+      alreadyTerminal: false,
+    });
+    symbolCustomBacktestQueueService.cancelGroup.mockResolvedValue({
+      groupId: 'group-1',
+      cancelledCount: 1,
+      cancellingCount: 0,
+      skippedCount: 1,
+    });
+
+    const app = createApp();
+    const createResponse = await request(app)
+      .post('/api/symbol-customs/backtest-jobs')
+      .send({ scope: 'all', startDate: '2026-01-01', endDate: '2026-02-01', initialBalance: 500 });
+    const listResponse = await request(app).get('/api/symbol-customs/backtest-jobs');
+    const detailResponse = await request(app).get('/api/symbol-customs/backtest-jobs/job-2');
+    const cancelResponse = await request(app)
+      .post('/api/symbol-customs/backtest-jobs/job-1/cancel')
+      .send({ reason: 'operator stop' });
+    const cancelGroupResponse = await request(app)
+      .post('/api/symbol-customs/backtest-jobs/groups/group-1/cancel')
+      .send({ includeRunning: false });
+
+    expect(createResponse.status).toBe(202);
+    expect(createResponse.body).toEqual(expect.objectContaining({ success: true, acceptedCount: 2 }));
+    expect(listResponse.status).toBe(200);
+    expect(listResponse.body.queue.maxConcurrent).toBe(1);
+    expect(detailResponse.body).toEqual({ success: true, job: { jobId: 'job-2', status: 'queued' } });
+    expect(cancelResponse.status).toBe(202);
+    expect(cancelResponse.body.job.status).toBe('cancelling');
+    expect(cancelGroupResponse.status).toBe(200);
+    expect(cancelGroupResponse.body.cancelledCount).toBe(1);
+  });
+
+  test('SymbolCustom live runtime routes are mounted before generic id route', async () => {
+    symbolCustomLiveRuntimeService.getStatus.mockReturnValue({
+      enabled: true,
+      executionEnabled: true,
+      running: false,
+      lastScanAt: null,
+      lastError: null,
+      activeLiveCustoms: 0,
+      lastSignalCount: 0,
+      lastSignals: [],
+    });
+    symbolCustomLiveRuntimeService.start.mockReturnValue({
+      success: true,
+      enabled: true,
+      executionEnabled: true,
+      running: true,
+      message: 'SymbolCustom live runtime started',
+    });
+    symbolCustomLiveRuntimeService.stop.mockReturnValue({
+      success: true,
+      enabled: true,
+      executionEnabled: true,
+      running: false,
+      message: 'SymbolCustom live runtime stopped',
+    });
+    symbolCustomLiveRuntimeService.runLiveScan.mockResolvedValue({
+      success: true,
+      enabled: true,
+      executionEnabled: true,
+      scanned: 1,
+      activeLiveCustoms: 1,
+      signalCount: 1,
+      submitted: 0,
+      ignored: 1,
+      signals: [{ source: 'symbolCustom', scope: 'live', signal: 'NONE' }],
+      results: [],
+    });
+
+    const app = createApp();
+    const statusResponse = await request(app).get('/api/symbol-customs/live-runtime/status');
+    const startResponse = await request(app).post('/api/symbol-customs/live-runtime/start').send({});
+    const scanResponse = await request(app).post('/api/symbol-customs/live-runtime/scan-once').send({});
+    const stopResponse = await request(app).post('/api/symbol-customs/live-runtime/stop').send({});
+
+    expect(statusResponse.status).toBe(200);
+    expect(startResponse.status).toBe(200);
+    expect(scanResponse.status).toBe(200);
+    expect(stopResponse.status).toBe(200);
+    expect(statusResponse.body).toEqual({
+      success: true,
+      enabled: true,
+      executionEnabled: true,
+      running: false,
+      lastScanAt: null,
+      lastError: null,
+      activeLiveCustoms: 0,
+      lastSignalCount: 0,
+      lastSignals: [],
+    });
+    expect(startResponse.body).toEqual(expect.objectContaining({
+      success: true,
+      running: true,
+      message: 'SymbolCustom live runtime started',
+    }));
+    expect(scanResponse.body).toEqual(expect.objectContaining({
+      success: true,
+      enabled: true,
+      executionEnabled: true,
+      scanned: 1,
+      signalCount: 1,
+    }));
+    expect(stopResponse.body).toEqual(expect.objectContaining({
+      success: true,
+      running: false,
+      message: 'SymbolCustom live runtime stopped',
+    }));
+    expect(symbolCustomLiveRuntimeService.start).toHaveBeenCalledWith({
+      getCandlesFn: symbolCustomPaperCandleProviderService.getSymbolCustomLiveCandles,
+    });
+    expect(symbolCustomLiveRuntimeService.runLiveScan).toHaveBeenCalledWith({
+      getCandlesFn: symbolCustomPaperCandleProviderService.getSymbolCustomLiveCandles,
+    });
+  });
+
   test('SymbolCustom backtest routes are mounted before generic id route', async () => {
-    symbolCustomBacktestService.listSymbolCustomBacktests.mockResolvedValue([
-      { _id: 'bt-1', status: 'stub' },
-    ]);
+    symbolCustomBacktestService.listSymbolCustomBacktestsPage.mockResolvedValue({
+      backtests: [{ _id: 'bt-1', status: 'stub' }],
+      pagination: { page: 1, pageSize: 50, total: 1, totalPages: 1, hasMore: false },
+    });
     symbolCustomBacktestService.getSymbolCustomBacktest.mockResolvedValue({
       _id: 'bt-1',
       status: 'stub',
@@ -236,6 +398,7 @@ describe('symbolCustomRoutes', () => {
       success: true,
       count: 1,
       backtests: [{ _id: 'bt-1', status: 'stub' }],
+      pagination: { page: 1, pageSize: 50, total: 1, totalPages: 1, hasMore: false },
     });
     expect(getResponse.body).toEqual({ success: true, backtest: { _id: 'bt-1', status: 'stub' } });
     expect(runResponse.body).toEqual(expect.objectContaining({

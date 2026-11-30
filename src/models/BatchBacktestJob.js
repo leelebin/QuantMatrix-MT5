@@ -1,13 +1,15 @@
 const { batchBacktestJobsDb } = require('../config/db');
+const backtestRecordMetadataService = require('../services/backtestRecordMetadataService');
 
 function toSummary(job) {
   if (!job) return null;
 
-  return {
+  const decorated = backtestRecordMetadataService.decorate({
     jobId: job._id,
     status: job.status,
     scope: job.scope,
     runModel: job.runModel || 'independent',
+    symbolCustomEnabled: job.symbolCustomEnabled === true,
     period: job.period,
     initialBalance: job.initialBalance,
     ruinThreshold: job.ruinThreshold != null ? job.ruinThreshold : 0,
@@ -15,13 +17,21 @@ function toSummary(job) {
     timeframeMode: job.timeframeMode,
     forcedTimeframe: job.forcedTimeframe || null,
     costModel: job.costModel || null,
+    brokerValuationContracts: job.brokerValuationContracts || {},
+    requireBrokerValuationContract: job.requireBrokerValuationContract === true,
+    simulationContractVersion: job.simulationContractVersion || null,
+    dataPolicy: job.dataPolicy || null,
+    performance: job.performance || null,
     progress: job.progress || null,
     aggregate: job.aggregate || null,
     portfolioResult: job.portfolioResult || null,
     createdAt: job.createdAt,
     startedAt: job.startedAt || null,
     completedAt: job.completedAt || null,
-  };
+    results: job.results || [],
+  });
+  delete decorated.results;
+  return decorated;
 }
 
 const BatchBacktestJob = {
@@ -33,7 +43,8 @@ const BatchBacktestJob = {
   },
 
   async findById(id) {
-    return batchBacktestJobsDb.findOne({ _id: id });
+    const job = await batchBacktestJobsDb.findOne({ _id: id });
+    return job ? backtestRecordMetadataService.decorate(job) : null;
   },
 
   async update(id, fields) {
@@ -42,7 +53,8 @@ const BatchBacktestJob = {
   },
 
   async findAll(limit = 20) {
-    return batchBacktestJobsDb.find({}).sort({ createdAt: -1 }).limit(limit);
+    const jobs = await batchBacktestJobsDb.find({}).sort({ createdAt: -1 }).limit(limit);
+    return jobs.map(backtestRecordMetadataService.decorate);
   },
 
   toSummary,

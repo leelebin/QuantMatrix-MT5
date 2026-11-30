@@ -2,6 +2,8 @@ jest.mock('../src/services/paperTradingService', () => ({
   getStatus: jest.fn(),
   start: jest.fn(),
   stop: jest.fn(),
+  resetBaseline: jest.fn(),
+  getStats: jest.fn(),
   getPositions: jest.fn(),
   closePosition: jest.fn(),
 }));
@@ -150,5 +152,57 @@ describe('paperTradingController.getStatus runtime identity', () => {
       }),
       message: 'Paper runtime is connected to REAL account. Paper trading is blocked.',
     }));
+  });
+
+  test('resetPaperTrading returns success payload from service', async () => {
+    paperTradingService.resetBaseline.mockResolvedValue({
+      success: true,
+      message: 'Paper trading baseline reset',
+      data: {
+        resetAt: new Date('2026-06-28T10:00:00.000Z'),
+        initialBalance: 50000,
+        initialEquity: 50000,
+        currency: 'USD',
+        account: { login: '222222', server: 'Broker-Demo', mode: 'DEMO' },
+      },
+    });
+
+    const res = createRes();
+    await paperTradingController.resetPaperTrading({
+      user: { email: 'operator@example.com' },
+      headers: {},
+    }, res);
+
+    expect(res.statusCode).toBe(200);
+    expect(paperTradingService.resetBaseline).toHaveBeenCalledWith({ actor: 'operator@example.com' });
+    expect(res.payload).toEqual(expect.objectContaining({
+      success: true,
+      message: 'Paper trading baseline reset',
+      data: expect.objectContaining({
+        initialBalance: 50000,
+        currency: 'USD',
+      }),
+    }));
+  });
+
+  test('resetPaperTrading returns 400 when service rejects reset', async () => {
+    paperTradingService.resetBaseline.mockResolvedValue({
+      success: false,
+      message: 'Close all open paper positions before resetting initial funds',
+      openPositions: 1,
+    });
+
+    const res = createRes();
+    await paperTradingController.resetPaperTrading({
+      headers: { 'x-actor': 'manual-operator' },
+    }, res);
+
+    expect(res.statusCode).toBe(400);
+    expect(paperTradingService.resetBaseline).toHaveBeenCalledWith({ actor: 'manual-operator' });
+    expect(res.payload).toEqual({
+      success: false,
+      message: 'Close all open paper positions before resetting initial funds',
+      openPositions: 1,
+    });
   });
 });

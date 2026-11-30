@@ -1,6 +1,12 @@
-const { tradesDb, tradeLogDb } = require('../config/db');
+const { tradeLogDb } = require('../config/db');
+const Trade = require('../models/Trade');
 const { normalizeStrategyName, getStrategyNameAliases } = require('../utils/tradeComment');
 const { normalizeDateValue, normalizeDateStart, normalizeDateEnd, diffMinutes } = require('../utils/tradeTime');
+const {
+  accountsAreCompatible,
+  normalizeTradeAccountFields,
+  pickTradeAccountFields,
+} = require('../utils/tradeAccountIdentity');
 
 const DEFAULT_FALLBACK_WINDOW_MINUTES = 90;
 const UNKNOWN_STRATEGY = 'Unknown';
@@ -76,21 +82,24 @@ function buildIndex(records = [], refGetter) {
   return map;
 }
 
-function getSingleUnused(indexes, ref, usedPaperIndexes) {
+function getSingleUnused(indexes, ref, usedPaperIndexes, brokerTrade = {}, paperTrades = []) {
   const candidates = indexes.get(normalizeRef(ref)) || [];
-  const unused = candidates.filter((index) => !usedPaperIndexes.has(index));
+  const unused = candidates.filter((index) => (
+    !usedPaperIndexes.has(index)
+    && accountsAreCompatible(brokerTrade, paperTrades[index] || {})
+  ));
   return unused.length === 1 ? unused[0] : null;
 }
 
-function findReferenceMatch(brokerTrade, paperIndexes, usedPaperIndexes) {
+function findReferenceMatch(brokerTrade, paperTrades, paperIndexes, usedPaperIndexes) {
   const refs = getTradeRefs(brokerTrade);
-  const byPosition = getSingleUnused(paperIndexes.byPositionId, refs.positionId, usedPaperIndexes);
+  const byPosition = getSingleUnused(paperIndexes.byPositionId, refs.positionId, usedPaperIndexes, brokerTrade, paperTrades);
   if (byPosition != null) return { index: byPosition, matchMethod: 'mt5PositionId' };
 
-  const byOrder = getSingleUnused(paperIndexes.byOrderId, refs.orderId, usedPaperIndexes);
+  const byOrder = getSingleUnused(paperIndexes.byOrderId, refs.orderId, usedPaperIndexes, brokerTrade, paperTrades);
   if (byOrder != null) return { index: byOrder, matchMethod: 'mt5OrderId' };
 
-  const byEntryDeal = getSingleUnused(paperIndexes.byEntryDealId, refs.entryDealId, usedPaperIndexes);
+  const byEntryDeal = getSingleUnused(paperIndexes.byEntryDealId, refs.entryDealId, usedPaperIndexes, brokerTrade, paperTrades);
   if (byEntryDeal != null) return { index: byEntryDeal, matchMethod: 'mt5EntryDealId' };
 
   return null;
@@ -126,6 +135,7 @@ function findUniqueTimeMatch(brokerTrade, paperTrades, usedPaperIndexes, offsetM
 
   paperTrades.forEach((paperTrade, index) => {
     if (usedPaperIndexes.has(index)) return;
+    if (!accountsAreCompatible(brokerTrade, paperTrade)) return;
     if (normalizeSymbol(paperTrade.symbol) !== brokerSymbol) return;
     if (normalizeSide(paperTrade.type || paperTrade.side) !== brokerSide) return;
 
@@ -188,6 +198,7 @@ function mergeMatchedTrade(brokerTrade = {}, paperTrade = {}, matchMethod = 'mt5
 
   const row = {
     ...brokerTrade,
+    ...pickTradeAccountFields({ ...paperTrade, ...brokerTrade }),
     symbol: firstValue(brokerTrade.symbol, paperTrade.symbol),
     type: firstValue(brokerTrade.type, brokerTrade.side, paperTrade.type, paperTrade.side),
     strategy: pickStrategy(brokerTrade, paperTrade),
@@ -245,9 +256,10 @@ function mergeMatchedTrade(brokerTrade = {}, paperTrade = {}, matchMethod = 'mt5
   };
 
   const canonicalId = firstValue(row.mt5PositionId, row.mt5EntryDealId, brokerTrade._id, paperTrade._id);
+  const accountPrefix = row.accountKey || 'account_unknown';
   return withCanonicalDiagnostics(row, {
     ledgerSource: 'matched',
-    canonicalTradeId: `mt5:${canonicalId}`,
+    canonicalTradeId: `mt5:${accountPrefix}:${canonicalId}`,
     matchedBrokerTradeId: brokerTrade._id,
     matchedPaperTradeId: paperTrade._id,
     matchMethod,
@@ -266,9 +278,10 @@ function buildBrokerOnlyTrade(brokerTrade = {}) {
   };
   const refs = getTradeRefs(row);
   const canonicalId = firstValue(refs.positionId, refs.entryDealId, row._id);
+  const accountPrefix = row.accountKey || 'account_unknown';
   return withCanonicalDiagnostics(row, {
     ledgerSource: 'broker_only',
-    canonicalTradeId: `broker:${canonicalId}`,
+    canonicalTradeId: `broker:${accountPrefix}:${canonicalId}`,
     matchedBrokerTradeId: row._id,
   });
 }
@@ -286,9 +299,10 @@ function buildPaperOnlyTrade(paperTrade = {}) {
   };
   const refs = getTradeRefs(row);
   const canonicalId = firstValue(refs.positionId, refs.entryDealId, row._id);
+  const accountPrefix = row.accountKey || 'account_unknown';
   return withCanonicalDiagnostics(row, {
     ledgerSource: 'paper_only',
-    canonicalTradeId: `paper:${canonicalId}`,
+    canonicalTradeId: `paper:${accountPrefix}:${canonicalId}`,
     matchedPaperTradeId: row._id,
   });
 }
@@ -302,6 +316,7 @@ function sortLedgerRows(rows = []) {
 }
 
 function matchesFilters(row = {}, filters = {}) {
+  if (filters.accountKey && String(row.accountKey || '') !== String(filters.accountKey)) return false;
   if (filters.symbol && normalizeSymbol(row.symbol) !== normalizeSymbol(filters.symbol)) return false;
   if (filters.status && String(row.status || '').toUpperCase() !== String(filters.status).toUpperCase()) return false;
 
@@ -340,7 +355,7 @@ function buildCanonicalLedgerRows({
   const matchedBrokerIndexes = new Set();
 
   brokerTrades.forEach((brokerTrade, brokerIndex) => {
-    const match = findReferenceMatch(brokerTrade, paperIndexes, usedPaperIndexes);
+    const match = findReferenceMatch(brokerTrade, paperTrades, paperIndexes, usedPaperIndexes);
     if (!match) return;
     usedPaperIndexes.add(match.index);
     matchedBrokerIndexes.add(brokerIndex);
@@ -396,6 +411,7 @@ function buildCanonicalLedgerRows({
 function buildDbQuery(filters = {}) {
   const query = {};
   if (filters.symbol) query.symbol = filters.symbol;
+  if (filters.accountKey) query.accountKey = filters.accountKey;
 
   const startDate = normalizeDateStart(filters.startDate);
   const endDate = normalizeDateEnd(filters.endDate);
@@ -409,7 +425,9 @@ function buildDbQuery(filters = {}) {
 }
 
 async function loadBrokerTrades(filters = {}) {
-  return tradesDb.find(buildDbQuery(filters)).sort({ openedAt: -1 });
+  const query = buildDbQuery(filters);
+  const trades = await Trade.findAll(query, 0);
+  return sortLedgerRows(trades);
 }
 
 async function loadPaperTrades(filters = {}) {
@@ -442,16 +460,57 @@ async function getPaperRows(filters = {}, options = {}) {
   return options.limit > 0 ? rows.slice(0, options.limit) : rows;
 }
 
+async function getMatchedRows(filters = {}, options = {}) {
+  const rows = await getLedgerRows(filters, { limit: 0 });
+  const matchedRows = rows.filter((row) => row.ledgerSource === 'matched');
+  return options.limit > 0 ? matchedRows.slice(0, options.limit) : matchedRows;
+}
+
 async function getRows({ source = 'canonical', filters = {}, limit = 0 } = {}) {
   const normalizedSource = normalizeLedgerSource(source);
   if (normalizedSource === 'broker') return getBrokerRows(filters, { limit });
   if (normalizedSource === 'paper') return getPaperRows(filters, { limit });
+  if (normalizedSource === 'matched') return getMatchedRows(filters, { limit });
   return getLedgerRows(filters, { limit });
+}
+
+async function getAccounts() {
+  const [brokerTrades, paperTrades] = await Promise.all([
+    Trade.findAll({}, 0),
+    tradeLogDb.find({}),
+  ]);
+  const accounts = new Map();
+  for (const rawTrade of [...brokerTrades, ...paperTrades]) {
+    const trade = normalizeTradeAccountFields(rawTrade);
+    const key = trade.accountKey || 'account_unknown';
+    const current = accounts.get(key) || {
+      accountKey: trade.accountKey || null,
+      accountBroker: trade.accountBroker || 'Unknown Broker',
+      accountLogin: trade.accountLogin || null,
+      accountServer: trade.accountServer || null,
+      accountMode: trade.accountMode || 'UNKNOWN',
+      accountScope: trade.accountScope || trade.scope || 'live',
+      accountHistoryLabel: trade.accountHistoryLabel || 'Unassigned legacy history',
+      tradeCount: 0,
+      firstTradeAt: null,
+      lastTradeAt: null,
+    };
+    current.tradeCount += 1;
+    const openedAt = getOpenedAt(trade);
+    if (openedAt) {
+      if (!current.firstTradeAt || openedAt < current.firstTradeAt) current.firstTradeAt = openedAt;
+      if (!current.lastTradeAt || openedAt > current.lastTradeAt) current.lastTradeAt = openedAt;
+    }
+    accounts.set(key, current);
+  }
+  return [...accounts.values()].sort((left, right) => (
+    (right.lastTradeAt?.getTime() || 0) - (left.lastTradeAt?.getTime() || 0)
+  ));
 }
 
 function normalizeLedgerSource(source = 'canonical') {
   const normalized = String(source || 'canonical').trim().toLowerCase();
-  if (['canonical', 'broker', 'paper'].includes(normalized)) return normalized;
+  if (['canonical', 'broker', 'paper', 'matched'].includes(normalized)) return normalized;
   return 'canonical';
 }
 
@@ -459,9 +518,11 @@ module.exports = {
   buildCanonicalLedgerRows,
   detectDominantOffsetMinutes,
   getRows,
+  getAccounts,
   getLedgerRows,
   getBrokerRows,
   getPaperRows,
+  getMatchedRows,
   normalizeLedgerSource,
   matchesFilters,
 };

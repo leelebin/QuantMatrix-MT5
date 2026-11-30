@@ -1,4 +1,5 @@
 const SymbolCustom = require('../models/SymbolCustom');
+const parityAuditService = require('./parityAuditService');
 const { getSymbolCustomLogic } = require('../symbolCustom/registry');
 
 const SYMBOL_CUSTOM_LIVE_ANALYSIS_DISABLED = 'SYMBOL_CUSTOM_LIVE_ANALYSIS_DISABLED';
@@ -100,6 +101,11 @@ function buildSymbolCustomSignal(symbolCustom = {}, rawResult = {}, context = {}
   const rawConfidence = rawResult.rawConfidence ?? rawMetadata.rawConfidence ?? confidence;
   const marketQualityScore = rawResult.marketQualityScore ?? rawMetadata.marketQualityScore;
   const marketQualityThreshold = rawResult.marketQualityThreshold ?? rawMetadata.marketQualityThreshold;
+  const effectiveExitPlan = rawResult.effectiveExitPlan ?? rawResult.exitPlan ?? rawMetadata.effectiveExitPlan;
+  const indicatorsSnapshot = rawResult.indicatorsSnapshot ?? rawMetadata.indicatorsSnapshot
+    ?? (rawMetadata.atr != null ? { atr: rawMetadata.atr } : undefined);
+  const setupCandleTime = rawResult.setupCandleTime ?? rawMetadata.setupCandleTime;
+  const entryCandleTime = rawResult.entryCandleTime ?? rawMetadata.entryCandleTime;
 
   return {
     scope: context.scope || 'paper',
@@ -116,6 +122,11 @@ function buildSymbolCustomSignal(symbolCustom = {}, rawResult = {}, context = {}
     ...(rawConfidence !== undefined ? { rawConfidence } : {}),
     ...(marketQualityScore !== undefined ? { marketQualityScore } : {}),
     ...(marketQualityThreshold !== undefined ? { marketQualityThreshold } : {}),
+    ...(effectiveExitPlan !== undefined ? {
+      effectiveExitPlan: cloneValue(effectiveExitPlan),
+      exitPlan: cloneValue(effectiveExitPlan),
+    } : {}),
+    ...(indicatorsSnapshot !== undefined ? { indicatorsSnapshot: cloneValue(indicatorsSnapshot) } : {}),
     sl: rawResult.sl ?? rawResult.stopLoss ?? null,
     tp: rawResult.tp ?? rawResult.takeProfit ?? null,
     stopLoss,
@@ -123,6 +134,8 @@ function buildSymbolCustomSignal(symbolCustom = {}, rawResult = {}, context = {}
     setupTimeframe: timeframes.setupTimeframe || null,
     entryTimeframe: timeframes.entryTimeframe || null,
     higherTimeframe: timeframes.higherTimeframe || null,
+    ...(setupCandleTime != null ? { setupCandleTime } : {}),
+    ...(entryCandleTime != null ? { entryCandleTime } : {}),
     parameters: cloneValue(symbolCustom.parameters || {}),
     riskConfig: getConfigObject(symbolCustom, 'riskConfig'),
     sessionFilter: getConfigObject(symbolCustom, 'sessionFilter'),
@@ -130,6 +143,7 @@ function buildSymbolCustomSignal(symbolCustom = {}, rawResult = {}, context = {}
     beConfig: getConfigObject(symbolCustom, 'beConfig'),
     entryConfig: getConfigObject(symbolCustom, 'entryConfig'),
     exitConfig: getConfigObject(symbolCustom, 'exitConfig'),
+    executionPolicy: getConfigObject(symbolCustom, 'executionPolicy'),
     metadata: cloneValue(rawMetadata),
     timestamp,
   };
@@ -219,6 +233,7 @@ async function analyzeSymbolCustom(symbolCustom, getCandlesFn, options = {}) {
     beConfig: getConfigObject(symbolCustom, 'beConfig'),
     entryConfig: getConfigObject(symbolCustom, 'entryConfig'),
     exitConfig: getConfigObject(symbolCustom, 'exitConfig'),
+    executionPolicy: getConfigObject(symbolCustom, 'executionPolicy'),
     candles,
     activeProfile: options.activeProfile,
     liveAnalysisAllowed: scope === 'live',
@@ -232,7 +247,18 @@ async function analyzeSymbolCustom(symbolCustom, getCandlesFn, options = {}) {
   }
 
   const rawResult = await logic.analyze(context);
-  return buildSymbolCustomSignal(symbolCustom, rawResult || {}, { scope, logicName, timestamp });
+  const signal = buildSymbolCustomSignal(symbolCustom, rawResult || {}, { scope, logicName, timestamp });
+  if (parityAuditService.actionable(signal) && options.parityReplay !== true) {
+    parityAuditService.enqueueRuntimeSignal(signal, {
+      source: 'symbolCustom',
+      replay: async () => {
+        const replayLogic = getSymbolCustomLogic(logicName);
+        const replayResult = await replayLogic.analyze(context);
+        return buildSymbolCustomSignal(symbolCustom, replayResult || {}, { scope, logicName, timestamp });
+      },
+    }).catch(() => {});
+  }
+  return signal;
 }
 
 async function analyzeAllPaperSymbolCustoms(getCandlesFn, options = {}) {

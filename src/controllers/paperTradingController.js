@@ -30,6 +30,18 @@ exports.stopPaperTrading = async (req, res) => {
   }
 };
 
+// @desc    Reset paper trading initial funds baseline
+// @route   POST /api/paper-trading/reset
+exports.resetPaperTrading = async (req, res) => {
+  try {
+    const actor = req.user?.email || req.headers['x-actor'] || 'manual-reset';
+    const result = await paperTradingService.resetBaseline({ actor });
+    res.status(result.success ? 200 : 400).json(result);
+  } catch (err) {
+    res.status(500).json({ success: false, message: err.message });
+  }
+};
+
 // @desc    Get paper trading status
 // @route   GET /api/paper-trading/status
 exports.getStatus = async (req, res) => {
@@ -92,7 +104,7 @@ exports.getStats = async (req, res) => {
     const query = {};
     if (symbol) query.symbol = symbol;
     if (strategy) query.strategy = strategy;
-    const stats = await TradeLog.getStats(query);
+    const stats = await paperTradingService.getStats(query);
     res.json({ success: true, data: stats });
   } catch (err) {
     res.status(500).json({ success: false, message: err.message });

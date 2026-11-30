@@ -182,6 +182,28 @@ describe('symbolCustomCandidateValidationService', () => {
     expect(validation.overallRecommendation).toBe('VALIDATION_PASSED');
   });
 
+  test.each([
+    ['invalid_data', 'The requested range is not covered during verified feed-open periods.', 'range_not_covered'],
+    ['failed', 'The simulation did not finish.', 'failed'],
+  ])('keeps %s separate from strategy performance', async (status, error, code) => {
+    const { service, symbolCustomBacktestService } = loadService({
+      backtestImpl: async (args) => {
+        const backtest = makeBacktestForWindow(args);
+        if (args.options.validationWindow !== '12M') return backtest;
+        return { ...backtest, status, error, summary: {},
+          validity: status === 'invalid_data' ? { errors: [{ code, message: error }] } : null };
+      },
+    });
+
+    const validation = await service.runSymbolCustomCandidateValidation({ symbolCustomId: 'sc-usdjpy' });
+
+    expect(symbolCustomBacktestService.runSymbolCustomBacktest).toHaveBeenCalledTimes(4);
+    expect(validation).toMatchObject({ passCount: 3, failCount: 1, overallRecommendation: 'NEEDS_MORE_DATA' });
+    expect(validation.windows[3]).toMatchObject({
+      label: '12M', status, validationStatus: 'FAIL', reason: error, reasons: [code], mediumCostNetPnl: null,
+    });
+  });
+
   test('candidate parameters override stored baseline without saving them', async () => {
     const { service, symbolCustomBacktestService, SymbolCustom } = loadService({
       symbolCustom: {

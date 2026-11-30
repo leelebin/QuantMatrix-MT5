@@ -1,5 +1,7 @@
 jest.mock('../src/services/mt5Service', () => ({
   isConnected: jest.fn(),
+  isDemoLikeAccount: jest.fn(account => account.tradeModeName === 'DEMO'),
+  getScopedService: jest.fn(),
   connect: jest.fn(),
   disconnect: jest.fn(),
   getAccountInfo: jest.fn(),
@@ -42,9 +44,30 @@ jest.mock('../src/services/tradeNotificationService', () => ({
   notifyTradeOpened: jest.fn(),
 }));
 
+jest.mock('../src/services/notificationHubService', () => ({
+  enqueueTelegram: jest.fn(() => Promise.resolve({ queued: 1, skipped: 0 })),
+  _internals: {
+    escapeHtml: jest.fn((value) => String(value ?? '')
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')),
+  },
+}));
+
 jest.mock('../src/services/liveTradingPermissionService', () => ({
   isAllowLiveTradingEnabled: jest.fn(),
   setAllowLiveTrading: jest.fn(),
+}));
+
+jest.mock('../src/services/symbolCustomLiveRuntimeService', () => ({
+  start: jest.fn(),
+  stop: jest.fn(),
+  getStatus: jest.fn(),
+}));
+
+jest.mock('../src/services/symbolCustomPaperCandleProviderService', () => ({
+  getSymbolCustomPaperCandles: jest.fn(),
+  getSymbolCustomLiveCandles: jest.fn(),
 }));
 
 jest.mock('../src/services/strategyEngine', () => ({
@@ -104,13 +127,21 @@ jest.mock('../src/config/db', () => ({
   },
 }));
 
+jest.mock('../src/services/paperTradingService', () => ({
+  ensureConnected: jest.fn(), submitManualSignal: jest.fn(), closePosition: jest.fn(),
+}));
+const tradeExecutor = require('../src/services/tradeExecutor');
+const paperTradingService = require('../src/services/paperTradingService');
 const tradingController = require('../src/controllers/tradingController');
 const mt5Service = require('../src/services/mt5Service');
 const riskManager = require('../src/services/riskManager');
 const strategyEngine = require('../src/services/strategyEngine');
 const websocketService = require('../src/services/websocketService');
 const tradeNotificationService = require('../src/services/tradeNotificationService');
+const notificationHubService = require('../src/services/notificationHubService');
 const liveTradingPermissionService = require('../src/services/liveTradingPermissionService');
+const symbolCustomLiveRuntimeService = require('../src/services/symbolCustomLiveRuntimeService');
+const symbolCustomPaperCandleProviderService = require('../src/services/symbolCustomPaperCandleProviderService');
 const positionMonitor = require('../src/services/positionMonitor');
 const {
   buildSignalScanBucketStatus,
@@ -152,7 +183,13 @@ describe('tradingController.testOrder', () => {
     });
     mt5Service.getAccountModeName.mockImplementation((account) => account?.tradeModeName || 'UNKNOWN');
     mt5Service.ensureLiveTradingAllowed.mockImplementation(() => {});
-    mt5Service.ensurePaperTradingAccount.mockImplementation(() => {});
+    mt5Service.getScopedService.mockReturnValue(mt5Service);
+    tradeExecutor.executeTrade.mockResolvedValue({ success: true, trade: {
+      _id: 'pos-1', lotSize: 0.12, entryPrice: 1.10072, currentSl: 1.09, currentTp: 1.12,
+    } });
+    paperTradingService.submitManualSignal.mockResolvedValue({ success: true, status: 'FILLED', position: {
+      _id: 'paper-1', lotSize: 0.01, entryPrice: 1.10072, currentSl: 1.12, currentTp: 1.09,
+    } });
     mt5Service.getPrice.mockResolvedValue({ ask: 1.1005, bid: 1.1003 });
     mt5Service.getCandles.mockResolvedValue([]);
     mt5Service.preflightOrder.mockResolvedValue({
@@ -185,7 +222,7 @@ describe('tradingController.testOrder', () => {
     tradeNotificationService.notifyTradeOpened.mockResolvedValue();
   });
 
-  test('opens a manual debug order with custom lot size and stores it locally', async () => {
+  test('submits manual volume through the normal Live executor', async () => {
     const req = {
       body: {
         symbol: 'EURUSD',
@@ -201,40 +238,21 @@ describe('tradingController.testOrder', () => {
     expect(res.statusCode).toBe(200);
     expect(res.payload).toEqual(expect.objectContaining({
       success: true,
-      message: 'Debug order opened: BUY 0.12 EURUSD',
+      data: expect.objectContaining({ executionScope: 'live', volume: 0.12, position: expect.objectContaining({ _id: 'pos-1' }) }),
     }));
-    expect(riskManager.validateTrade).not.toHaveBeenCalled();
-    expect(mt5Service.preflightOrder).toHaveBeenCalledWith(
-      'EURUSD',
-      'BUY',
-      0.12,
-      expect.any(Number),
-      expect.any(Number),
-      expect.any(String)
-    );
-    expect(positionsDb.insert).toHaveBeenCalledWith(expect.objectContaining({
-      symbol: 'EURUSD',
-      type: 'BUY',
-      lotSize: 0.12,
-      originalLotSize: 0.12,
-      mt5PositionId: '7001',
-      strategy: 'ManualDebug',
-      status: 'OPEN',
-    }));
-    expect(tradesDb.insert).toHaveBeenCalledWith(expect.objectContaining({
-      symbol: 'EURUSD',
-      lotSize: 0.12,
-      mt5PositionId: '7001',
-      status: 'OPEN',
-    }));
-    expect(tradeNotificationService.notifyTradeOpened).toHaveBeenCalledWith(expect.objectContaining({
-      scope: 'live',
-      symbol: 'EURUSD',
-      type: 'BUY',
-      strategy: 'ManualDebug',
-    }), { immediate: true });
-    expect(websocketService.broadcast).toHaveBeenCalled();
-    expect(ExecutionAudit.create).toHaveBeenCalled();
+    expect(tradeExecutor.executeTrade).toHaveBeenCalledWith(expect.objectContaining({ symbol: 'EURUSD',
+      signal: 'BUY', strategy: 'ManualDebug' }), { requestedVolume: 0.12 });
+    expect(mt5Service.placeOrder).not.toHaveBeenCalled();
+    expect(positionsDb.insert).not.toHaveBeenCalled();
+  });
+
+  test('does not auto-close or persist an entry until the shared executor confirms a position', async () => {
+    tradeExecutor.executeTrade.mockResolvedValueOnce({ success: false, reconciliationPending: true, code: 'ENTRY_PENDING' });
+    const res = createRes();
+    await tradingController.testOrder({ body: { symbol: 'EURUSD', volume: 0.12, autoClose: true } }, res);
+    expect(res.statusCode).toBe(202);
+    expect(res.payload).toMatchObject({ success: false, code: 'ENTRY_PENDING' });
+    expect(positionsDb.insert).not.toHaveBeenCalled();
   });
 
   test('allows debug orders on demo accounts without the live trading lock', async () => {
@@ -263,13 +281,13 @@ describe('tradingController.testOrder', () => {
     expect(res.statusCode).toBe(200);
     expect(res.payload).toEqual(expect.objectContaining({
       success: true,
-      message: 'Debug order opened: SELL 0.01 XAUUSD',
       data: expect.objectContaining({
         accountMode: 'DEMO',
         executionScope: 'paper',
       }),
     }));
-    expect(mt5Service.ensurePaperTradingAccount).toHaveBeenCalled();
+    expect(paperTradingService.submitManualSignal).toHaveBeenCalledWith(expect.objectContaining({ symbol: 'XAUUSD',
+      signal: 'SELL' }), { requestedVolume: 0.01 });
     expect(mt5Service.ensureLiveTradingAllowed).not.toHaveBeenCalled();
   });
 
@@ -338,6 +356,28 @@ describe('tradingController.startTrading', () => {
       path: '.env',
     });
     liveTradingPermissionService.isAllowLiveTradingEnabled.mockReturnValue(true);
+    symbolCustomLiveRuntimeService.start.mockReturnValue({
+      success: true,
+      enabled: true,
+      executionEnabled: true,
+      running: true,
+      message: 'SymbolCustom live runtime started',
+    });
+    symbolCustomLiveRuntimeService.stop.mockReturnValue({
+      success: true,
+      enabled: true,
+      executionEnabled: true,
+      running: false,
+      message: 'SymbolCustom live runtime stopped',
+    });
+    symbolCustomLiveRuntimeService.getStatus.mockReturnValue({
+      enabled: true,
+      executionEnabled: true,
+      running: true,
+      activeLiveCustoms: 1,
+      lastSignalCount: 0,
+      lastSignals: [],
+    });
     strategyEngine.getStrategiesInfo.mockReturnValue([]);
     Strategy.initDefaults.mockResolvedValue();
     listActiveAssignments.mockResolvedValue([
@@ -382,13 +422,28 @@ describe('tradingController.startTrading', () => {
       tradeModeName: 'REAL',
     }));
     expect(process.env.TRADING_ENABLED).toBe('true');
+    expect(symbolCustomLiveRuntimeService.start).toHaveBeenCalledWith({
+      getCandlesFn: symbolCustomPaperCandleProviderService.getSymbolCustomLiveCandles,
+    });
     expect(res.payload).toEqual(expect.objectContaining({
       success: true,
       data: expect.objectContaining({
         liveTradingAllowed: true,
         allowLiveTradingPersisted: true,
         activeAssignments: 1,
+        symbolCustomLiveRuntime: expect.objectContaining({
+          enabled: true,
+          running: true,
+        }),
       }),
+    }));
+    expect(notificationHubService.enqueueTelegram).toHaveBeenCalledWith(expect.objectContaining({
+      type: 'system',
+      scope: 'live',
+      priority: 9,
+      title: 'Live trading started',
+      message: expect.stringContaining('Live Trading started'),
+      immediate: true,
     }));
   });
 
@@ -419,6 +474,7 @@ describe('tradingController.startTrading', () => {
     }));
     expect(liveTradingPermissionService.setAllowLiveTrading).not.toHaveBeenCalled();
     expect(mt5Service.ensureLiveTradingAllowed).not.toHaveBeenCalled();
+    expect(symbolCustomLiveRuntimeService.start).not.toHaveBeenCalled();
   });
 
   test('returns actionable diagnostics when live MT5 connect times out', async () => {
@@ -498,6 +554,30 @@ describe('tradingController.startTrading', () => {
       }),
     }));
     expect(liveTradingPermissionService.setAllowLiveTrading).not.toHaveBeenCalled();
+    expect(notificationHubService.enqueueTelegram).toHaveBeenCalledWith(expect.objectContaining({
+      type: 'system',
+      scope: 'live',
+      title: 'Live trading start failed',
+      message: expect.stringContaining('Live MT5 connection timed out'),
+      immediate: true,
+    }));
+  });
+
+  test('a failed live start (for example MT5 authorization failure) sends a Telegram notice', async () => {
+    mt5Service.isConnected.mockReturnValue(false);
+    mt5Service.connect.mockRejectedValue(new Error("MT5 initialize failed: (-6, 'Terminal: Authorization failed')"));
+    const res = createRes();
+
+    await tradingController.startTrading({ body: {} }, res);
+
+    expect(res.statusCode).toBe(500);
+    expect(notificationHubService.enqueueTelegram).toHaveBeenCalledWith(expect.objectContaining({
+      title: 'Live trading start failed',
+      message: expect.stringContaining('Authorization failed'),
+    }));
+    expect(notificationHubService.enqueueTelegram).not.toHaveBeenCalledWith(expect.objectContaining({
+      title: 'Live trading started',
+    }));
   });
 
   test('reconnects live MT5 when an existing connection points to a different account', async () => {
@@ -559,6 +639,28 @@ describe('tradingController.startTrading', () => {
     expect(liveTradingPermissionService.setAllowLiveTrading).toHaveBeenCalledWith(true, { persist: true });
     expect(res.payload.data.reconnected).toBe(true);
     expect(res.payload.data.account.mode).toBe('REAL');
+  });
+
+  test('queues a Telegram notification when live trading is stopped', async () => {
+    const res = createRes();
+
+    await tradingController.stopTrading({}, res);
+
+    expect(res.statusCode).toBe(200);
+    expect(process.env.TRADING_ENABLED).toBe('false');
+    expect(positionMonitor.stop).toHaveBeenCalled();
+    expect(symbolCustomLiveRuntimeService.stop).toHaveBeenCalled();
+    expect(res.payload.data.symbolCustomLiveRuntime).toEqual(expect.objectContaining({
+      running: false,
+    }));
+    expect(notificationHubService.enqueueTelegram).toHaveBeenCalledWith(expect.objectContaining({
+      type: 'system',
+      scope: 'live',
+      priority: 9,
+      title: 'Live trading stopped',
+      message: expect.stringContaining('Live Trading stopped'),
+      immediate: true,
+    }));
   });
 });
 
@@ -629,6 +731,14 @@ describe('tradingController.getStatus', () => {
       lightCadenceMs: 15000,
       heavyCadenceMs: 60000,
     });
+    symbolCustomLiveRuntimeService.getStatus.mockReturnValue({
+      enabled: true,
+      executionEnabled: true,
+      running: true,
+      activeLiveCustoms: 1,
+      lastSignalCount: 0,
+      lastSignals: [],
+    });
     strategyEngine.getStrategiesInfo.mockReturnValue([]);
     strategyEngine.getRecentSignals.mockReturnValue([{ symbol: 'XAUUSD', strategy: 'TrendFollowing' }]);
     buildSignalScanBucketStatus.mockReturnValue([{ cadenceMs: 15000, items: [] }]);
@@ -688,6 +798,11 @@ describe('tradingController.getStatus', () => {
         }),
         signalScanBuckets: [{ cadenceMs: 15000, items: [] }],
         scanBuckets: [{ cadenceMs: 15000, items: [] }],
+        symbolCustomLiveRuntime: expect.objectContaining({
+          enabled: true,
+          running: true,
+          activeLiveCustoms: 1,
+        }),
         positionMonitor: expect.objectContaining({ running: true, lightCadenceMs: 15000, heavyCadenceMs: 60000 }),
         monitor: expect.objectContaining({ running: true }),
         recentSignals: [{ symbol: 'XAUUSD', strategy: 'TrendFollowing' }],

@@ -1,5 +1,6 @@
 const { tradeLogDb, tradesDb } = require('../config/db');
 const { normalizeDateStart, normalizeDateValue } = require('../utils/tradeTime');
+const liveTradeArchiveService = require('./liveTradeArchiveService');
 
 const DEFAULT_REPORT_SINCE = '2026-04-27';
 const DEFAULT_SCOPE = 'paper';
@@ -312,13 +313,16 @@ async function getBreakevenAnalysisReport(options = {}) {
   const scope = normalizeScope(options.scope);
   const since = normalizeSince(options.since);
   const db = getDbForScope(scope);
-  const trades = await db.find({
+  const query = {
     status: 'CLOSED',
     $or: [
       { closedAt: { $gte: since } },
       { openedAt: { $gte: since } },
     ],
-  }).sort({ closedAt: -1 });
+  };
+  const trades = scope === 'live'
+    ? await liveTradeArchiveService.findTrades(query, { sort: { closedAt: -1 } })
+    : await db.find(query).sort({ closedAt: -1 });
 
   return buildBreakevenAnalysisReportFromTrades(
     trades.filter((trade) => isClosedTradeSince(trade, since)),

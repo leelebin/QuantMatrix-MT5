@@ -30,6 +30,23 @@ describe('symbolResolver', () => {
     expect(candidates).toContain('BTCUSDT');
   });
 
+  test('resolves canonical energy symbols to the broker spot contracts', async () => {
+    const available = new Set(['SpotCrude', 'SpotBrent']);
+    const mt5Mock = {
+      getSymbolInfo: jest.fn(async (name) => (
+        available.has(name) ? { symbol: name, tradeModeName: 'FULL', digits: 3 } : null
+      )),
+    };
+
+    const crude = await symbolResolver.discover('XTIUSD', mt5Mock);
+    const brent = await symbolResolver.discover('XBRUSD', mt5Mock);
+
+    expect(crude).toEqual(expect.objectContaining({ status: 'ok', broker: 'SpotCrude' }));
+    expect(brent).toEqual(expect.objectContaining({ status: 'ok', broker: 'SpotBrent' }));
+    expect(symbolResolver.resolveForBroker('XTIUSD')).toBe('SpotCrude');
+    expect(symbolResolver.resolveForBroker('XBRUSD')).toBe('SpotBrent');
+  });
+
   test('env override is prepended to built-in alias list', () => {
     process.env.QM_SYMBOL_ALIAS_BTCUSD = 'BTCUSD.foo,BTCUSD.bar';
     const candidates = symbolResolver.getCandidates('BTCUSD');

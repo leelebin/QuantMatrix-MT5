@@ -1,8 +1,23 @@
 const mt5Service = require('./mt5Service');
+const { sourceEpochFields } = require('../utils/candleTimeLineage');
+const { getTimeframeDurationMs } = require('../utils/timeframe');
 
 const DEFAULT_PAPER_CANDLE_LIMIT = 500;
+const LATEST_CLOSED_CANDLE_POSITION = 1;
 
-let connectPromise = null;
+const connectPromises = new Map();
+
+function normalizeScope(scope) {
+  return String(scope || 'paper').trim().toLowerCase() === 'live' ? 'live' : 'paper';
+}
+
+function resolveMt5Service(scope = 'paper') {
+  const normalizedScope = normalizeScope(scope);
+  if (typeof mt5Service.getScopedService === 'function') {
+    return mt5Service.getScopedService(normalizedScope);
+  }
+  return mt5Service[normalizedScope] || mt5Service;
+}
 
 function normalizeLimit(limit) {
   const parsed = Number(limit || process.env.SYMBOL_CUSTOM_PAPER_CANDLE_LIMIT);
@@ -16,14 +31,27 @@ function resolvePaperTimeframes(timeframes = {}) {
   return { setup, entry, higher };
 }
 
+function resolveCandleVolume(candle = {}) {
+  const realVolume = Number(candle.volume ?? candle.real_volume);
+  if (Number.isFinite(realVolume) && realVolume > 0) return realVolume;
+  const tickVolume = Number(candle.tickVolume ?? candle.tick_volume);
+  if (Number.isFinite(tickVolume) && tickVolume > 0) return tickVolume;
+  return Number.isFinite(realVolume) ? realVolume : 0;
+}
+
 function normalizeCandle(candle = {}) {
+  const tickVolume = Number(candle.tickVolume ?? candle.tick_volume);
+  const spread = Number(candle.spread);
   return {
     time: candle.time,
+    ...sourceEpochFields(candle.sourceEpoch, candle.sourceEpochUnit),
     open: Number(candle.open),
     high: Number(candle.high),
     low: Number(candle.low),
     close: Number(candle.close),
-    volume: Number(candle.volume ?? candle.tickVolume ?? candle.tick_volume ?? 0),
+    volume: resolveCandleVolume(candle),
+    ...(Number.isFinite(tickVolume) ? { tickVolume } : {}),
+    ...(Number.isFinite(spread) ? { spread } : {}),
   };
 }
 
@@ -43,35 +71,60 @@ function normalizeCandles(candles = []) {
     .sort((left, right) => new Date(left.time).getTime() - new Date(right.time).getTime());
 }
 
-async function ensureMt5ConnectedForSymbolCustomPaperCandles() {
-  if (typeof mt5Service.isConnected === 'function' && mt5Service.isConnected()) {
+function resolveClosedThrough(candles = [], timeframe) {
+  const durationMs = getTimeframeDurationMs(timeframe);
+  const latest = Array.isArray(candles) ? candles[candles.length - 1] : null;
+  const openEpoch = latest?.time ? new Date(latest.time).getTime() : NaN;
+  if (!durationMs || !Number.isFinite(openEpoch)) return null;
+  return new Date(openEpoch + durationMs).toISOString();
+}
+
+function trimCandlesToClosedThrough(candles = [], timeframe, closedThrough) {
+  const durationMs = getTimeframeDurationMs(timeframe);
+  const cutoffEpoch = closedThrough ? new Date(closedThrough).getTime() : NaN;
+  if (!durationMs || !Number.isFinite(cutoffEpoch)) return candles;
+  return candles.filter((candle) => {
+    const openEpoch = candle?.time ? new Date(candle.time).getTime() : NaN;
+    return Number.isFinite(openEpoch) && openEpoch + durationMs <= cutoffEpoch;
+  });
+}
+
+async function ensureMt5ConnectedForSymbolCustomCandles(scope = 'paper') {
+  const normalizedScope = normalizeScope(scope);
+  const scopedMt5Service = resolveMt5Service(normalizedScope);
+  if (typeof scopedMt5Service.isConnected === 'function' && scopedMt5Service.isConnected()) {
     return;
   }
 
-  if (typeof mt5Service.connect !== 'function') {
-    throw new Error('MT5 candle provider is not available for SymbolCustom paper runtime');
+  if (typeof scopedMt5Service.connect !== 'function') {
+    throw new Error(`MT5 candle provider is not available for SymbolCustom ${normalizedScope} runtime`);
   }
 
-  if (!connectPromise) {
-    connectPromise = mt5Service.connect().finally(() => {
-      connectPromise = null;
+  if (!connectPromises.has(normalizedScope)) {
+    const promise = scopedMt5Service.connect().finally(() => {
+      connectPromises.delete(normalizedScope);
     });
+    connectPromises.set(normalizedScope, promise);
   }
 
-  await connectPromise;
+  await connectPromises.get(normalizedScope);
 }
 
-async function getSymbolCustomPaperCandles({
+async function getSymbolCustomCandlesForScope({
+  scope = 'paper',
   symbol,
   timeframes,
   limit,
+  clock,
 } = {}) {
+  const normalizedScope = normalizeScope(scope);
+  const scopedMt5Service = resolveMt5Service(normalizedScope);
   const normalizedSymbol = String(symbol || '').trim().toUpperCase();
   if (!normalizedSymbol) {
-    throw new Error('Symbol is required for SymbolCustom paper candles');
+    throw new Error(`Symbol is required for SymbolCustom ${normalizedScope} candles`);
   }
 
-  await ensureMt5ConnectedForSymbolCustomPaperCandles();
+  await ensureMt5ConnectedForSymbolCustomCandles(normalizedScope);
 
   const resolvedTimeframes = resolvePaperTimeframes(timeframes || {});
   const candleLimit = normalizeLimit(limit);
@@ -82,25 +135,77 @@ async function getSymbolCustomPaperCandles({
     if (!cache.has(key)) {
       cache.set(
         key,
-        mt5Service.getCandles(normalizedSymbol, timeframe, null, candleLimit)
+        scopedMt5Service.getCandles(
+          normalizedSymbol,
+          timeframe,
+          null,
+          candleLimit,
+          null,
+          { startPosition: LATEST_CLOSED_CANDLE_POSITION, closedOnly: true }
+        )
           .then(normalizeCandles)
       );
     }
     return cache.get(key);
   }
 
-  const [setup, entry, higher] = await Promise.all([
+  // Anchor the snapshot to entry first. Setup/higher requests may finish across
+  // a timeframe boundary, so anything closing after this entry cutoff is
+  // removed from the shared analysis context.
+  const rawEntry = await fetchByTimeframe(resolvedTimeframes.entry);
+  const closedThrough = resolveClosedThrough(rawEntry, resolvedTimeframes.entry);
+  const [rawSetup, rawHigher] = await Promise.all([
     fetchByTimeframe(resolvedTimeframes.setup),
-    fetchByTimeframe(resolvedTimeframes.entry),
     fetchByTimeframe(resolvedTimeframes.higher),
   ]);
+  const entry = trimCandlesToClosedThrough(rawEntry, resolvedTimeframes.entry, closedThrough);
+  const setup = trimCandlesToClosedThrough(rawSetup, resolvedTimeframes.setup, closedThrough);
+  const higher = trimCandlesToClosedThrough(rawHigher, resolvedTimeframes.higher, closedThrough);
+  const clockValue = typeof clock === 'function' ? clock() : new Date();
+  const fetchedAtDate = clockValue instanceof Date ? clockValue : new Date(clockValue);
+  const fetchedAtUtc = Number.isFinite(fetchedAtDate.getTime())
+    ? fetchedAtDate.toISOString()
+    : new Date().toISOString();
 
-  return { setup, entry, higher };
+  return {
+    setup,
+    entry,
+    higher,
+    asOf: closedThrough,
+    closedThrough,
+    fetchedAtUtc,
+  };
+}
+
+function getSymbolCustomPaperCandles(options = {}) {
+  return getSymbolCustomCandlesForScope({ ...options, scope: 'paper' });
+}
+
+function getSymbolCustomLiveCandles(options = {}) {
+  return getSymbolCustomCandlesForScope({ ...options, scope: 'live' });
+}
+
+function ensureMt5ConnectedForSymbolCustomPaperCandles() {
+  return ensureMt5ConnectedForSymbolCustomCandles('paper');
+}
+
+function ensureMt5ConnectedForSymbolCustomLiveCandles() {
+  return ensureMt5ConnectedForSymbolCustomCandles('live');
 }
 
 module.exports = {
   DEFAULT_PAPER_CANDLE_LIMIT,
+  LATEST_CLOSED_CANDLE_POSITION,
+  ensureMt5ConnectedForSymbolCustomCandles,
   ensureMt5ConnectedForSymbolCustomPaperCandles,
+  ensureMt5ConnectedForSymbolCustomLiveCandles,
+  getSymbolCustomCandlesForScope,
   getSymbolCustomPaperCandles,
+  getSymbolCustomLiveCandles,
+  normalizeScope,
+  resolveMt5Service,
   resolvePaperTimeframes,
+  resolveCandleVolume,
+  resolveClosedThrough,
+  trimCandlesToClosedThrough,
 };

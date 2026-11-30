@@ -60,6 +60,49 @@ function makeBreakoutCandles({ positiveSlope = true, breakoutClose = 100.2, brea
   return candles;
 }
 
+function makeFxMomentumCandles() {
+  const closes = [
+    0.7802, 0.7804, 0.78055, 0.7807, 0.7809, 0.7811,
+    0.7813, 0.78155, 0.7822, 0.7831, 0.784, 0.78523,
+  ];
+  return closes.map((close, index) => {
+    const body = index >= 8 && index <= 10 ? 0.00045 : 0.00015;
+    const open = close - body;
+    return {
+      time: `2026-04-13T${String(index).padStart(2, '0')}:00:00.000Z`,
+      open,
+      high: close + 0.0001,
+      low: open - 0.0001,
+      close,
+    };
+  });
+}
+
+function makeFxBreakoutCandles() {
+  const candles = [];
+  for (let i = 0; i < 24; i++) {
+    const close = 0.78 + i * 0.00005;
+    const open = close - 0.00012;
+    candles.push({
+      time: `2026-04-13T${String(i).padStart(2, '0')}:00:00.000Z`,
+      open,
+      high: close + 0.00008,
+      low: open - 0.00008,
+      close,
+    });
+  }
+
+  candles.push({
+    time: '2026-04-14T00:00:00.000Z',
+    open: 0.7819,
+    high: 0.7836,
+    low: 0.7818,
+    close: 0.7835,
+  });
+
+  return candles;
+}
+
 describe('market quality filters', () => {
   beforeEach(() => {
     strategyEngine.signals = [];
@@ -236,6 +279,47 @@ describe('market quality filters', () => {
 
     expect(result.signal).toBe('BUY');
     expect(result.marketQualityScore).toBeGreaterThanOrEqual(2);
+  });
+
+  test('Momentum preserves forex SL/TP precision for USDCHF-style prices', () => {
+    const strategy = new MomentumStrategy();
+    const result = strategy.analyze(makeFxMomentumCandles(), {
+      ema50: [0.781, 0.7812, 0.78145, 0.7817, 0.78195],
+      rsi: [54, 57, 61],
+      macd: [
+        { MACD: 0.0004, signal: 0.0001, histogram: 0.0003 },
+        { MACD: 0.0005, signal: 0.00015, histogram: 0.00035 },
+        { MACD: 0.00062, signal: 0.0002, histogram: 0.00042 },
+      ],
+      atr: Array(20).fill(0.0008),
+    }, {
+      pipSize: 0.0001,
+      riskParams: { slMultiplier: 1.5, tpMultiplier: 4 },
+    });
+
+    expect(result.signal).toBe('BUY');
+    expect(result.sl).toBeCloseTo(0.78403, 5);
+    expect(result.tp).toBeCloseTo(0.78843, 5);
+    expect(result.sl).not.toBe(0.78);
+    expect(result.tp).not.toBe(0.79);
+  });
+
+  test('Breakout preserves forex SL/TP and structure precision for USDCHF-style prices', () => {
+    const strategy = new BreakoutStrategy();
+    const result = strategy.analyze(makeFxBreakoutCandles(), {
+      rsi: [56, 58, 62],
+      atr: Array(20).fill(0.0008),
+    }, {
+      pipSize: 0.0001,
+      riskParams: { slMultiplier: 1.5, tpMultiplier: 5 },
+    });
+
+    expect(result.signal).toBe('BUY');
+    expect(result.sl).toBeCloseTo(0.7823, 5);
+    expect(result.tp).toBeCloseTo(0.7875, 5);
+    expect(result.indicatorsSnapshot.structureLevel).toBeGreaterThan(0.781);
+    expect(result.indicatorsSnapshot.structureLevel).toBeLessThan(0.782);
+    expect(result.marketQualityDetails.breakDistance).toBeGreaterThan(0);
   });
 
   test('strategyEngine keeps filtered market-quality signals in recentSignals', async () => {

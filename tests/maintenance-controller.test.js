@@ -7,6 +7,8 @@ jest.mock('../src/services/databaseMaintenanceService', () => ({
   getDatabaseStatus: jest.fn(),
   compactDatabases: jest.fn(),
   cleanupOldRecords: jest.fn(),
+  getLiveTradeArchiveStatus: jest.fn(),
+  archiveClosedLiveTrades: jest.fn(),
 }));
 
 jest.mock('../src/services/resourceMonitorService', () => ({
@@ -275,6 +277,76 @@ describe('maintenance controller', () => {
         dryRun: false,
         totalMatched: 3,
         totalRemoved: 3,
+      },
+    });
+  });
+
+  test('getLiveTradeArchiveStatus forwards archive preview options', async () => {
+    databaseMaintenanceService.getLiveTradeArchiveStatus.mockResolvedValue({
+      archive: { totalRecords: 4 },
+      preview: { eligible: 2 },
+    });
+
+    const req = { query: { retentionDays: '45', limit: '100', requireBrokerSync: 'false' } };
+    const res = createRes();
+
+    await maintenanceController.getLiveTradeArchiveStatus(req, res);
+
+    expect(databaseMaintenanceService.getLiveTradeArchiveStatus).toHaveBeenCalledWith({
+      preview: undefined,
+      retentionDays: '45',
+      limit: '100',
+      archiveDir: undefined,
+      requireBrokerSync: false,
+    });
+    expect(res.statusCode).toBe(200);
+    expect(res.payload).toEqual({
+      success: true,
+      message: 'Loaded live trade archive status',
+      data: {
+        archive: { totalRecords: 4 },
+        preview: { eligible: 2 },
+      },
+    });
+  });
+
+  test('archiveClosedLiveTrades previews by default and returns archive message', async () => {
+    databaseMaintenanceService.archiveClosedLiveTrades.mockResolvedValue({
+      dryRun: false,
+      archived: 2,
+      removedFromHot: 2,
+    });
+
+    const req = {
+      body: {
+        dryRun: false,
+        confirm: 'ARCHIVE_CLOSED_LIVE_TRADES',
+        retentionDays: 60,
+        limit: 500,
+        compact: true,
+      },
+    };
+    const res = createRes();
+
+    await maintenanceController.archiveClosedLiveTrades(req, res);
+
+    expect(databaseMaintenanceService.archiveClosedLiveTrades).toHaveBeenCalledWith({
+      dryRun: false,
+      confirm: 'ARCHIVE_CLOSED_LIVE_TRADES',
+      retentionDays: 60,
+      limit: 500,
+      archiveDir: undefined,
+      compact: true,
+      requireBrokerSync: undefined,
+    });
+    expect(res.statusCode).toBe(200);
+    expect(res.payload).toEqual({
+      success: true,
+      message: 'Archived closed live trades',
+      data: {
+        dryRun: false,
+        archived: 2,
+        removedFromHot: 2,
       },
     });
   });

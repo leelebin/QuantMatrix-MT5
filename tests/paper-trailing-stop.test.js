@@ -1,3 +1,9 @@
+jest.mock('../src/services/riskAccountingService', () => require('./helpers/riskAccountingRuntimeMock').createRuntimeMock());
+const mockPartialCoordinator = { requestPartial: jest.fn(), reconcilePosition: jest.fn() };
+jest.mock('../src/services/positionCloseCoordinator', () => ({
+  ...jest.requireActual('../src/services/positionCloseCoordinator'),
+  getPositionCloseCoordinator: jest.fn(() => mockPartialCoordinator),
+}));
 jest.mock('../src/config/db', () => ({
   paperPositionsDb: {
     insert: jest.fn(),
@@ -41,6 +47,7 @@ jest.mock('../src/services/mt5Service', () => ({
   closePosition: jest.fn(),
   getPositions: jest.fn(),
   getPositionDealSummary: jest.fn(),
+  getDealsByOrder: jest.fn(),
   getAccountInfo: jest.fn(),
   getAccountModeName: jest.fn(),
   ensurePaperTradingAccount: jest.fn(),
@@ -92,13 +99,17 @@ jest.mock('../src/models/TradeLog', () => ({
   formatHoldingTime: jest.fn(() => '1h'),
 }));
 
-const { paperPositionsDb } = require('../src/config/db');
+const { paperPositionsDb, tradeLogDb } = require('../src/config/db');
 const mt5Service = require('../src/services/mt5Service');
 const websocketService = require('../src/services/websocketService');
 const economicCalendarService = require('../src/services/economicCalendarService');
 const strategyEngine = require('../src/services/strategyEngine');
 const { getStrategyInstance } = require('../src/services/strategyInstanceService');
 const paperTradingService = require('../src/services/paperTradingService');
+const { getPositionCloseCoordinator } = require('../src/services/positionCloseCoordinator');
+const TradeLog = require('../src/models/TradeLog');
+const PAPER_ACCOUNT = Object.freeze({ login: 10001, server: 'Fixture-Demo', tradeMode: 0, currency: 'USD', marginMode: 2, isHedging: true });
+const PAPER_ACCOUNT_FIELDS = require('../src/utils/tradeAccountIdentity').buildTradeAccountFields(PAPER_ACCOUNT, { scope: 'paper' });
 
 function buildCandles(count = 80, start = 1.1, step = 0.0002) {
   return Array.from({ length: count }, (_, index) => {
@@ -144,6 +155,12 @@ describe('paperTradingService trailing-stop runtime', () => {
 
   beforeEach(() => {
     jest.clearAllMocks();
+    paperTradingService.identityReviewPositionIds = new Set();
+    mt5Service.getAccountInfo.mockResolvedValue(PAPER_ACCOUNT);
+    TradeLog.logOpen.mockImplementation(async row => ({ ...row, _id: 'ledger', status: 'OPEN' }));
+    tradeLogDb.find.mockResolvedValue([]);
+    tradeLogDb.update.mockResolvedValue(1);
+    mt5Service.getDealsByOrder.mockResolvedValue([]);
     mt5Service.isConnected.mockReturnValue(true);
     mt5Service.getPrice.mockResolvedValue({ bid: 1.1025, ask: 1.1027 });
     mt5Service.getCandles.mockResolvedValue(buildCandles());
@@ -159,9 +176,11 @@ describe('paperTradingService trailing-stop runtime', () => {
     });
   });
 
-  test('_runTrailingStops applies adaptive exits, partial closes, and state writeback', async () => {
+  test('_runTrailingStops routes partials to the paper coordinator and stops same-cycle management', async () => {
     const position = {
+      ...PAPER_ACCOUNT_FIELDS,
       _id: 'paper-1',
+      accountKey: 'fixture-account',
       symbol: 'EURUSD',
       type: 'BUY',
       entryPrice: 1.1,
@@ -194,29 +213,26 @@ describe('paperTradingService trailing-stop runtime', () => {
       .mockResolvedValueOnce([position])
       .mockResolvedValueOnce([{ ...position, lotSize: 0.3, partialsExecutedIndices: [0] }]);
     paperPositionsDb.update.mockResolvedValue(1);
+    mockPartialCoordinator.requestPartial.mockResolvedValueOnce({
+      coordinatorVersion: 'durable_partial_close_intent_v1', requestId: 'fixture-request', actionKey: 'trailing:0',
+      success: true, applied: true, status: 'CONFIRMED_REMAINDER',
+      receipt: { contract: 'broker_partial_close_receipt_v1', passed: true, requestedSatisfied: true,
+        status: 'CONFIRMED_REMAINDER', accountKey: position.accountKey, positionId: '7001',
+        requestedVolume: 0.2, actualClosedVolume: 0.2, beforeRemainingVolume: 0.5, remainingVolume: 0.3 },
+    });
 
     await paperTradingService._runTrailingStops();
 
     expect(strategyEngine.strategies.Breakout.evaluateExit).toHaveBeenCalled();
-    expect(mt5Service.partialClosePosition).toHaveBeenCalledWith('7001', 0.2);
-    expect(mt5Service.modifyPosition).toHaveBeenCalledWith('7001', expect.any(Number), 1.11);
-    expect(paperPositionsDb.update).toHaveBeenCalledWith(
-      { _id: 'paper-1' },
-      {
-        $set: expect.objectContaining({
-          partialsExecutedIndices: [0],
-          lotSize: 0.3,
-        }),
-      }
-    );
-    expect(paperPositionsDb.update).toHaveBeenCalledWith(
-      { _id: 'paper-1' },
-      {
-        $set: expect.objectContaining({
-          currentSl: expect.any(Number),
-        }),
-      }
-    );
+    expect(getPositionCloseCoordinator).toHaveBeenCalledWith('paper', mt5Service);
+    expect(mockPartialCoordinator.requestPartial).toHaveBeenCalledWith('paper-1', 0.2, { source: 'trailing', index: 0 });
+    expect(mt5Service.partialClosePosition).not.toHaveBeenCalled();
+    expect(mt5Service.modifyPosition).not.toHaveBeenCalled();
+    for (const [, modifier] of paperPositionsDb.update.mock.calls) {
+      expect(modifier.$set).not.toHaveProperty('lotSize');
+      expect(modifier.$set).not.toHaveProperty('partialsExecutedIndices');
+      expect(modifier.$set).not.toHaveProperty('currentSl');
+    }
     expect(websocketService.broadcast).toHaveBeenCalledWith(
       'positions',
       'paper_positions_sync',
@@ -226,6 +242,7 @@ describe('paperTradingService trailing-stop runtime', () => {
 
   test('_runTrailingStops closes expired paper positions through the local close flow', async () => {
     const position = {
+      ...PAPER_ACCOUNT_FIELDS,
       _id: 'paper-2',
       symbol: 'EURUSD',
       type: 'BUY',
@@ -360,6 +377,7 @@ describe('paperTradingService trailing-stop runtime', () => {
     const now = new Date('2026-04-27T10:00:00.000Z');
     const staleTickTime = new Date(now.getTime() - (31 * 60 * 1000)).toISOString();
     const position = {
+      ...PAPER_ACCOUNT_FIELDS,
       _id: 'paper-stale',
       symbol: 'EURUSD',
       type: 'BUY',
@@ -372,6 +390,8 @@ describe('paperTradingService trailing-stop runtime', () => {
 
     mt5Service.getPositions.mockResolvedValue([{
       id: '7003',
+      symbol: 'EURUSD',
+      type: 'BUY',
       stopLoss: 1.099,
       takeProfit: 1.11,
       currentPrice: 1.1025,
@@ -405,6 +425,7 @@ describe('paperTradingService trailing-stop runtime', () => {
   test('_syncPaperPositions keeps just-opened paper positions when MT5 positions have not caught up yet', async () => {
     const now = new Date('2026-05-11T03:00:00.000Z');
     const position = {
+      ...PAPER_ACCOUNT_FIELDS,
       _id: 'paper-new',
       symbol: 'EURUSD',
       type: 'BUY',
@@ -428,67 +449,51 @@ describe('paperTradingService trailing-stop runtime', () => {
     expect(paperPositionsDb.update).not.toHaveBeenCalled();
   });
 
-  test('_syncPaperPositions can match a just-opened paper position by broker comment and correct mt5PositionId', async () => {
+  test('_syncPaperPositions binds a delayed position from its exact original order and updates the ledger first', async () => {
     const now = new Date('2026-05-11T03:00:30.000Z');
     const position = {
-      _id: 'paper-comment-match',
-      symbol: 'EURUSD',
-      type: 'BUY',
-      lotSize: 0.2,
-      mt5PositionId: 'order-5001',
-      mt5Comment: 'PT|Breakout|BUY|0.91',
-      openedAt: new Date(now.getTime() - 45 * 1000),
-      currentSl: 1.099,
-      currentTp: 1.11,
-      currentPrice: 1.1025,
-      unrealizedPl: 0,
+      ...PAPER_ACCOUNT_FIELDS, _id: 'paper-delayed', symbol: 'EURUSD', type: 'BUY', status: 'OPEN',
+      lotSize: 0.2, mt5PositionId: '5001', mt5OrderId: '5001', mt5EntryDealId: '9001',
+      mt5Comment: 'PT|Breakout|BUY|0.91', openedAt: new Date(now.getTime() - 45000),
+      currentSl: 1.099, currentTp: 1.11, currentPrice: 1.1025, unrealizedPl: 0,
     };
-
     mt5Service.getPositions.mockResolvedValue([{
-      id: 'position-7001',
-      symbol: 'EURUSD',
-      type: 'BUY',
-      volume: 0.2,
-      comment: 'PT|Breakout|BUY|0.91',
-      stopLoss: 1.099,
-      takeProfit: 1.11,
-      currentPrice: 1.103,
-      profit: 15,
+      id: '7001', symbol: 'EURUSD', type: 'BUY', volume: 0.2,
+      comment: position.mt5Comment, stopLoss: 1.099, takeProfit: 1.11, currentPrice: 1.103, profit: 15,
+    }]);
+    mt5Service.getDealsByOrder.mockResolvedValue([{
+      id: '9001', orderId: '5001', positionId: '7001', symbol: 'EURUSD', entryName: 'IN', typeName: 'BUY',
+      volume: 0.2, price: 1.101, time: position.openedAt.toISOString(), profit: 0, swap: 0, commission: 0, fee: 0,
     }]);
     mt5Service.getPrice.mockResolvedValue({ bid: 1.103, ask: 1.1032, time: now.toISOString() });
-    paperPositionsDb.find
-      .mockResolvedValueOnce([position])
-      .mockResolvedValueOnce([{ ...position, mt5PositionId: 'position-7001', currentPrice: 1.103 }]);
+    tradeLogDb.find.mockResolvedValue([{ ...position, _id: 'delayed-ledger', positionDbId: position._id, mt5DealId: '9001' }]);
+    paperPositionsDb.find.mockResolvedValue([position]);
     paperPositionsDb.update.mockResolvedValue(1);
 
     await paperTradingService._syncPaperPositions({ broadcast: false, now });
 
-    expect(paperPositionsDb.remove).not.toHaveBeenCalled();
-    expect(paperPositionsDb.update).toHaveBeenCalledWith(
-      { _id: 'paper-comment-match' },
-      {
-        $set: expect.objectContaining({
-          mt5PositionId: 'position-7001',
-          mt5PositionIdCorrectionSource: 'mt5_position_match',
-          currentPrice: 1.103,
-          unrealizedPl: 15,
-        }),
-      }
-    );
+    expect(mt5Service.getDealsByOrder).toHaveBeenCalledWith('5001');
+    expect(paperPositionsDb.insert).not.toHaveBeenCalled();
+    expect(tradeLogDb.update).toHaveBeenCalledWith(expect.objectContaining({ _id: 'delayed-ledger', mt5PositionId: '5001' }),
+      { $set: expect.objectContaining({ mt5PositionId: '7001', mt5DealId: '9001' }) });
+    expect(paperPositionsDb.update).toHaveBeenCalledWith(expect.objectContaining({ _id: 'paper-delayed', status: 'RECONCILIATION_PENDING' }),
+      { $set: expect.objectContaining({ mt5PositionId: '7001', status: 'OPEN', mt5PositionIdCorrectionSource: 'exact_order_deals' }) });
+    expect(tradeLogDb.update.mock.invocationCallOrder[0]).toBeLessThan(paperPositionsDb.update.mock.invocationCallOrder[1]);
   });
 
   test('_syncPaperPositions adopts orphan MT5 paper positions with PT broker comments', async () => {
     const now = new Date('2026-05-11T03:01:00.000Z');
     const adopted = {
+      ...PAPER_ACCOUNT_FIELDS,
       _id: 'adopted-paper-pos',
       symbol: 'EURUSD',
       type: 'BUY',
-      mt5PositionId: 'position-8001',
+      mt5PositionId: '8001',
       status: 'OPEN',
     };
 
     mt5Service.getPositions.mockResolvedValue([{
-      id: 'position-8001',
+      id: '8001',
       symbol: 'EURUSD',
       type: 'BUY',
       volume: 0.2,
@@ -512,10 +517,11 @@ describe('paperTradingService trailing-stop runtime', () => {
     expect(paperPositionsDb.insert).toHaveBeenCalledWith(expect.objectContaining({
       symbol: 'EURUSD',
       type: 'BUY',
-      mt5PositionId: 'position-8001',
+      mt5PositionId: '8001',
       mt5Comment: 'PT|Breakout|BUY|0.91',
       strategy: 'Breakout',
-      status: 'OPEN',
+      status: 'RECONCILIATION_PENDING',
+      adoptionLedgerState: 'PENDING',
       syncSource: 'mt5_orphan_adoption',
     }));
   });
@@ -524,6 +530,7 @@ describe('paperTradingService trailing-stop runtime', () => {
     const now = new Date('2026-04-27T10:15:00.000Z');
     const startedAt = new Date('2026-04-27T10:00:00.000Z');
     const position = {
+      ...PAPER_ACCOUNT_FIELDS,
       _id: 'paper-stale-active',
       symbol: 'EURUSD',
       type: 'BUY',
@@ -542,6 +549,8 @@ describe('paperTradingService trailing-stop runtime', () => {
 
     mt5Service.getPositions.mockResolvedValue([{
       id: '7004',
+      symbol: 'EURUSD',
+      type: 'BUY',
       stopLoss: 1.099,
       takeProfit: 1.11,
       currentPrice: 1.1025,
@@ -565,6 +574,7 @@ describe('paperTradingService trailing-stop runtime', () => {
   test('_syncPaperPositions closes marketStop on fresh quotes and resumes position snapshot updates', async () => {
     const now = new Date('2026-04-29T07:00:00.000Z');
     const position = {
+      ...PAPER_ACCOUNT_FIELDS,
       _id: 'paper-reopen',
       symbol: 'EURUSD',
       type: 'BUY',
@@ -583,6 +593,8 @@ describe('paperTradingService trailing-stop runtime', () => {
 
     mt5Service.getPositions.mockResolvedValue([{
       id: '7005',
+      symbol: 'EURUSD',
+      type: 'BUY',
       stopLoss: 1.099,
       takeProfit: 1.11,
       currentPrice: 1.104,
@@ -626,6 +638,7 @@ describe('paperTradingService trailing-stop runtime', () => {
   test('_syncPaperPositions does not apply generic stale-tick marketStop to crypto positions', async () => {
     const now = new Date('2026-04-27T10:00:00.000Z');
     const position = {
+      ...PAPER_ACCOUNT_FIELDS,
       _id: 'paper-crypto',
       symbol: 'BTCUSD',
       type: 'BUY',
@@ -638,6 +651,8 @@ describe('paperTradingService trailing-stop runtime', () => {
 
     mt5Service.getPositions.mockResolvedValue([{
       id: '7006',
+      symbol: 'BTCUSD',
+      type: 'BUY',
       stopLoss: 68000,
       takeProfit: 72000,
       currentPrice: 70000,
@@ -670,6 +685,7 @@ describe('paperTradingService trailing-stop runtime', () => {
 
   test('_runTrailingStops skips positions while marketStop is active', async () => {
     const position = {
+      ...PAPER_ACCOUNT_FIELDS,
       _id: 'paper-stop',
       symbol: 'EURUSD',
       type: 'BUY',

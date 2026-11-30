@@ -15,7 +15,7 @@ function bar(index, overrides = {}) {
 function buildSymbolCustom(overrides = {}) {
   return {
     _id: 'sc-runner',
-    symbol: 'EURUSD',
+    symbol: 'MOCK',
     symbolCustomName: 'MOCK_SYMBOL_CUSTOM',
     logicName: 'MOCK_SYMBOL_CUSTOM',
     timeframes: { setupTimeframe: '15m', entryTimeframe: '5m', higherTimeframe: '1h' },
@@ -87,6 +87,69 @@ function usdjpyReversalCandles({ direction = 'down', count = 48, startHourUtc = 
 }
 
 describe('symbolCustomBacktestRunnerService', () => {
+  test('stops at a cooperative cancellation checkpoint', async () => {
+    const controller = new AbortController();
+    const candles = Array.from({ length: 100 }, (_, index) => ({
+      time: new Date(Date.UTC(2026, 0, 1, 0, index * 5)).toISOString(),
+      open: 100,
+      high: 101,
+      low: 99,
+      close: 100,
+    }));
+    const logic = {
+      analyze: jest.fn(async (context) => {
+        if (context.currentIndex === 10) controller.abort('operator stop');
+        return { signal: 'NONE' };
+      }),
+    };
+
+    await expect(runWithLogic(logic, candles, {
+      options: { abortSignal: controller.signal },
+    })).rejects.toEqual(expect.objectContaining({
+      code: 'SYMBOL_CUSTOM_BACKTEST_CANCELLED',
+      cancelled: true,
+    }));
+    expect(logic.analyze).toHaveBeenCalledTimes(11);
+  });
+
+  test('historical runner enables a selected draft without changing its runtime record', async () => {
+    const persistedParameters = { enabled: false, threshold: 7 };
+    const logic = {
+      analyze: jest.fn(async (context) => (context.currentIndex === 0 && context.parameters.enabled
+        ? { signal: 'BUY', confidence: 0.8, sl: 95, tp: 110, reason: 'backtest draft' }
+        : { signal: 'NONE', reasonCode: 'STRATEGY_DISABLED' })),
+    };
+
+    const result = await runWithLogic(logic, [
+      bar(0, { close: 100 }),
+      bar(1, { high: 110, low: 99, close: 109 }),
+    ], { parameters: persistedParameters });
+
+    expect(result.trades).toHaveLength(1);
+    expect(result.parametersUsed).toEqual({ enabled: true, threshold: 7 });
+    expect(persistedParameters.enabled).toBe(false);
+  });
+
+  test('zero-trade summary explains why NONE signals were produced', async () => {
+    const logic = {
+      analyze: jest.fn(async (context) => (context.currentIndex === 0
+        ? { signal: 'NONE', status: 'NO_SETUP', reason: 'Waiting for 20 completed candles' }
+        : { signal: 'NONE', reasonCode: 'OUTSIDE_SESSION', reason: 'Outside London session' })),
+    };
+
+    const result = await runWithLogic(logic, [bar(0), bar(1), bar(2)]);
+
+    expect(result.trades).toHaveLength(0);
+    expect(result.summary.noSignalReasonCounts).toEqual({
+      NO_SETUP: 1,
+      OUTSIDE_SESSION: 2,
+    });
+    expect(result.summary.noSignalReasonSamples).toEqual({
+      NO_SETUP: ['Waiting for 20 completed candles'],
+      OUTSIDE_SESSION: ['Outside London session'],
+    });
+  });
+
   test('BUY signal without confidence is rejected by execution score gate', async () => {
     const logic = {
       analyze: jest.fn(async (context) => (context.currentIndex === 0
@@ -117,6 +180,48 @@ describe('symbolCustomBacktestRunnerService', () => {
     }));
   });
 
+  test('read-only parity mode exports raw actionable receipts even when a child execution gate rejects', async () => {
+    const logic = {
+      analyze: jest.fn(async (context) => (context.currentIndex === 0
+        ? {
+          signal: 'BUY',
+          sl: 95,
+          tp: 110,
+          reason: 'raw parity signal',
+          reasonCode: 'RAW_RULE_MATCH',
+          entryCandleTime: bar(0).time,
+          metadata: { entryCandleTime: bar(0).time, targetBucketRule: 'rule-a' },
+        }
+        : { signal: 'NONE' })),
+    };
+
+    const result = await runWithLogic(logic, [bar(0), bar(1)], {
+      parameters: { threshold: 7 },
+      options: {
+        executionMode: runner.EXECUTION_MODE_LIVE_PARITY,
+        collectSignalReceipts: true,
+        signalReceiptScope: 'live',
+      },
+    });
+
+    expect(result.trades).toHaveLength(0);
+    expect(result.signalReceipts).toEqual([
+      expect.objectContaining({
+        source: 'symbolCustom',
+        scope: 'live',
+        symbol: 'MOCK',
+        strategy: 'MOCK_SYMBOL_CUSTOM',
+        signal: 'BUY',
+        reason: 'raw parity signal',
+        reasonCode: 'RAW_RULE_MATCH',
+        entryCandleTime: bar(0).time,
+        parameters: { threshold: 7, enabled: true },
+        executionDisposition: 'rejected',
+        executionReasonCode: runner.EXECUTION_SCORE_TOO_LOW,
+      }),
+    ]);
+  });
+
   test('BUY signal with sufficient confidence passes execution score gate', async () => {
     const logic = {
       analyze: jest.fn(async (context) => (context.currentIndex === 0
@@ -140,6 +245,94 @@ describe('symbolCustomBacktestRunnerService', () => {
       executionScore: 0.75,
       executionPolicy: expect.objectContaining({ minExecutionScore: 0.6 }),
     }));
+  });
+
+  test('parity receipts retain raw signals rejected because a position is already open', async () => {
+    const logic = {
+      analyze: jest.fn(async (context) => ([0, 1].includes(context.currentIndex)
+        ? { signal: 'BUY', confidence: 0.8, sl: 95, tp: 110, reason: 'repeat while open' }
+        : { signal: 'NONE' })),
+    };
+    const candles = [
+      bar(0, { open: 100, high: 101, low: 99, close: 100 }),
+      bar(1, { open: 100, high: 101, low: 99, close: 100 }),
+      bar(2, { open: 100, high: 101, low: 99, close: 100 }),
+    ];
+
+    const result = await runWithLogic(logic, candles, {
+      options: {
+        executionMode: runner.EXECUTION_MODE_LIVE_PARITY,
+        collectSignalReceipts: true,
+        signalReceiptScope: 'live',
+      },
+    });
+
+    expect(result.signalReceipts).toEqual([
+      expect.objectContaining({
+        entryCandleTime: candles[0].time,
+        executionDisposition: 'accepted',
+      }),
+      expect.objectContaining({
+        entryCandleTime: candles[1].time,
+        executionDisposition: 'rejected',
+        executionReasonCode: runner.SYMBOL_CUSTOM_LIVE_OPEN_POSITION_EXISTS,
+      }),
+    ]);
+  });
+
+  test('US30 records its spread-point contract and uses historical spread points', async () => {
+    const logic = {
+      analyze: jest.fn(async (context) => (context.currentIndex === 0
+        ? { signal: 'BUY', confidence: 0.8, sl: 95, tp: 110, reason: 'US30 spread contract' }
+        : { signal: 'NONE' })),
+    };
+
+    const result = await runWithLogic(logic, [
+      bar(0, { close: 100, spread: 20 }),
+      bar(1, { open: 100, high: 110, low: 99, close: 109, spread: 20 }),
+    ], {
+      symbolCustom: {
+        symbol: 'US30',
+        symbolCustomName: 'US30_PROBABILITY_RANGE_SCALPER_V1',
+      },
+      options: { strategyDailyStop: { enabled: false } },
+    });
+
+    expect(result.trades).toHaveLength(1);
+    expect(result.trades[0].executionCost).toEqual(expect.objectContaining({
+      spreadPrice: 0.2,
+      spreadSource: 'historical_spread_points',
+    }));
+    expect(result.trades[0].exitExecution).toEqual(expect.objectContaining({
+      spreadPrice: 0.2,
+      spreadSource: 'historical_spread_points',
+      historicalPriceBasis: 'bid',
+      quoteSide: 'BID',
+      barrier: 'tp',
+    }));
+    expect(result.executionContract.historicalPriceBasis).toBe('bid');
+    expect(result.executionContract.instrument).toEqual(expect.objectContaining({
+      symbol: 'US30',
+      point: 0.01,
+      pipSize: 0.01,
+    }));
+    expect(result.summary.warnings).toEqual(expect.arrayContaining([
+      expect.objectContaining({ reasonCode: runner.HISTORICAL_SPREAD_ONLY_COST_WARNING }),
+    ]));
+  });
+
+  test('marks a US30 SELL position to the ask on bid-based historical candles', () => {
+    const unrealized = runner.calculateUnrealizedPnl({
+      symbol: 'US30',
+      side: 'SELL',
+      entryPrice: 100,
+      quantity: 1,
+    }, {
+      close: 99,
+      spread: 20,
+    }, {});
+
+    expect(unrealized).toBeCloseTo(0.8, 8);
   });
 
   test('duplicate entry window applies a backtest-safe execution score penalty', async () => {
@@ -180,7 +373,7 @@ describe('symbolCustomBacktestRunnerService', () => {
       }),
       duplicateReference: expect.objectContaining({
         side: 'BUY',
-        entryIndex: 0,
+        entryIndex: 1,
         exitIndex: 1,
       }),
     }));
@@ -202,13 +395,58 @@ describe('symbolCustomBacktestRunnerService', () => {
     expect(result.trades).toHaveLength(1);
     expect(result.trades[0]).toEqual(expect.objectContaining({
       side: 'BUY',
-      exitReason: 'TP',
+      exitReason: 'TP_HIT',
       pnl: expect.any(Number),
       positionSizingMode: 'RISK_BASED',
     }));
     expect(result.trades[0].pnl).toBeGreaterThan(0);
     expect(result.summary.trades).toBe(1);
     expect(result.summary.netPnl).toBeGreaterThan(0);
+  });
+
+  test('XAUUSD SymbolCustom backtest applies broker min lot when theoretical size is below 0.01', async () => {
+    const logic = {
+      analyze: jest.fn(async (context) => (context.currentIndex === 0
+        ? {
+          signal: 'BUY',
+          confidence: 0.8,
+          sl: 1990,
+          tp: 2015,
+          reason: 'xau min lot probe',
+        }
+        : { signal: 'NONE' })),
+    };
+
+    const result = await runWithLogic(logic, [
+      bar(0, { open: 2000, high: 2001, low: 1999, close: 2000 }),
+      bar(1, { open: 2000, high: 2015, low: 1999, close: 2015 }),
+    ], {
+      symbolCustom: {
+        symbol: 'XAUUSD',
+        symbolCustomName: 'XAUUSD_VOLUME_PROFILE_STRATEGY_V1',
+        logicName: 'XAUUSD_VOLUME_PROFILE_STRATEGY_V1',
+        riskConfig: { maxRiskPerTradePct: 1 },
+      },
+      initialBalance: 500,
+    });
+
+    expect(result.trades).toHaveLength(1);
+    expect(result.trades[0]).toEqual(expect.objectContaining({
+      symbol: 'XAUUSD',
+      side: 'BUY',
+      exitReason: 'TP_HIT',
+      positionSizingMode: 'BROKER_LOT_RISK_BASED',
+      lotSize: 0.01,
+      quantity: 0.01,
+      minLot: 0.01,
+      lotStep: 0.01,
+      aggressiveMinLotApplied: true,
+      requestedRiskAmount: 5,
+      plannedRiskAmount: 10,
+      pnl: 15,
+    }));
+    expect(result.trades[0].theoreticalLotSize).toBeCloseTo(0.005, 8);
+    expect(result.trades[0].rMultiple).toBeCloseTo(1.5, 8);
   });
 
   test('mock BUY hits SL and records loss', async () => {
@@ -224,7 +462,7 @@ describe('symbolCustomBacktestRunnerService', () => {
     ]);
 
     expect(result.trades).toHaveLength(1);
-    expect(result.trades[0].exitReason).toBe('SL');
+    expect(result.trades[0].exitReason).toBe('INITIAL_SL_HIT');
     expect(result.trades[0].pnl).toBeLessThan(0);
     expect(result.summary.netPnl).toBeLessThan(0);
   });
@@ -244,7 +482,7 @@ describe('symbolCustomBacktestRunnerService', () => {
     expect(result.trades).toHaveLength(1);
     expect(result.trades[0]).toEqual(expect.objectContaining({
       side: 'SELL',
-      exitReason: 'TP',
+      exitReason: 'TP_HIT',
     }));
     expect(result.trades[0].pnl).toBeGreaterThan(0);
   });
@@ -262,11 +500,14 @@ describe('symbolCustomBacktestRunnerService', () => {
     ]);
 
     expect(result.trades).toHaveLength(1);
-    expect(result.trades[0].exitReason).toBe('AMBIGUOUS_SL_TP_SAME_BAR_SL_FIRST');
+    expect(result.trades[0]).toEqual(expect.objectContaining({
+      exitReason: 'INITIAL_SL_HIT',
+      barrierAmbiguous: true,
+    }));
     expect(result.trades[0].pnl).toBeLessThan(0);
   });
 
-  test('CLOSE signal exits at current close', async () => {
+  test('CLOSE signal exits at the next candle open', async () => {
     const logic = {
       analyze: jest.fn(async (context) => {
         if (context.currentIndex === 0) return { signal: 'BUY', confidence: 0.8, sl: 95, tp: 110, reason: 'open' };
@@ -278,11 +519,13 @@ describe('symbolCustomBacktestRunnerService', () => {
     const result = await runWithLogic(logic, [
       bar(0, { close: 100 }),
       bar(1, { high: 104, low: 99, close: 104 }),
+      bar(2, { open: 103, high: 104, low: 102, close: 103 }),
     ]);
 
     expect(result.trades).toHaveLength(1);
-    expect(result.trades[0].exitReason).toBe('CUSTOM_CLOSE');
-    expect(result.trades[0].exitPrice).toBe(104);
+    expect(result.trades[0].exitReason).toBe('MANUAL_CLOSE');
+    expect(result.trades[0].exitReasonDetail).toBe('CUSTOM_CLOSE');
+    expect(result.trades[0].exitPrice).toBe(103);
   });
 
   test('open position is closed at end of backtest', async () => {
@@ -298,7 +541,7 @@ describe('symbolCustomBacktestRunnerService', () => {
     ]);
 
     expect(result.trades).toHaveLength(1);
-    expect(result.trades[0].exitReason).toBe('END_OF_BACKTEST');
+    expect(result.trades[0].exitReason).toBe('END_OF_DATA');
     expect(result.trades[0].exitPrice).toBe(104);
   });
 
@@ -401,12 +644,12 @@ describe('symbolCustomBacktestRunnerService', () => {
     expect(afterExitContext.todayClosedTrades).toHaveLength(1);
     expect(afterExitContext.todayTrades).toHaveLength(1);
     expect(afterExitContext.lastClosedTrade).toEqual(expect.objectContaining({
-      exitReason: 'TP',
+      exitReason: 'TP_HIT',
       exitIndex: 1,
     }));
   });
 
-  test('optimized candle context exposes the same current history prefixes', async () => {
+  test('optimized candle context excludes higher-role bars that are still forming', async () => {
     const observedLengths = [];
     const logic = {
       analyze: jest.fn(async (context) => {
@@ -427,9 +670,9 @@ describe('symbolCustomBacktestRunnerService', () => {
     ]);
 
     expect(observedLengths).toEqual([
-      { index: 0, setup: 1, entry: 1, higher: 1 },
-      { index: 1, setup: 2, entry: 2, higher: 2 },
-      { index: 2, setup: 3, entry: 3, higher: 3 },
+      { index: 0, setup: 0, entry: 1, higher: 0 },
+      { index: 1, setup: 0, entry: 2, higher: 0 },
+      { index: 2, setup: 0, entry: 3, higher: 0 },
     ]);
   });
 
@@ -446,7 +689,7 @@ describe('symbolCustomBacktestRunnerService', () => {
     ]);
 
     expect(result.trades[0]).toEqual(expect.objectContaining({
-      entryIndex: 0,
+      entryIndex: 1,
       exitIndex: 1,
       entryHourUtc: 0,
       entryDateUtc: '2026-01-01',
@@ -456,6 +699,15 @@ describe('symbolCustomBacktestRunnerService', () => {
   test('USDJPY combined conservative raw signal passes execution gate with calculated confidence', async () => {
     const logic = new UsdjpyJpyMacroReversalV1();
     const candles = usdjpyReversalCandles({ direction: 'down', startHourUtc: 22 });
+    const signalBar = candles[candles.length - 1];
+    candles.push({
+      ...signalBar,
+      time: new Date(new Date(signalBar.time).getTime() + 5 * 60 * 1000).toISOString(),
+      open: signalBar.close,
+      high: signalBar.close + 0.08,
+      low: signalBar.close - 0.08,
+      close: signalBar.close,
+    });
 
     const result = await runWithLogic(logic, candles, {
       symbolCustom: {
@@ -487,5 +739,98 @@ describe('symbolCustomBacktestRunnerService', () => {
     }));
     expect(result.trades[0].confidence).toBeGreaterThanOrEqual(0.6);
     expect(result.trades[0].executionScore).toBeGreaterThanOrEqual(0.6);
+  });
+
+  test('live-parity mode evaluates and blocks a signal on the barrier-exit candle', async () => {
+    const candles = Array.from({ length: 3 }, (_, index) => ({
+      time: new Date(Date.UTC(2026, 6, 29, 23, 55 + (index * 5))).toISOString(),
+      open: 100,
+      high: index === 1 ? 106 : 101,
+      low: 99,
+      close: 100,
+    }));
+    const logic = {
+      analyze: jest.fn(async (context) => (
+        context.currentIndex === 0 || context.currentIndex === 1
+          ? { signal: 'BUY', confidence: 0.8, sl: 95, tp: 105, reason: 'exit-candle probe' }
+          : { signal: 'NONE' }
+      )),
+    };
+
+    const result = await runWithLogic(logic, candles, {
+      parameters: { cooldownBarsAfterAnyExit: 1 },
+      options: {
+        executionMode: runner.EXECUTION_MODE_LIVE_PARITY,
+        executionPolicy: { cooldownBarsAfterLoss: 0, duplicateEntryWindowBars: 0 },
+        collectSignalReceipts: true,
+        signalReceiptScope: 'live',
+        signalReceiptStartTime: candles[1].time,
+        signalReceiptEndTime: new Date(new Date(candles[1].time).getTime() + 5 * 60 * 1000).toISOString(),
+      },
+    });
+
+    expect(result.trades).toHaveLength(1);
+    expect(result.summary).toEqual(expect.objectContaining({
+      rawSignals: 2,
+      openedSignals: 1,
+      rejectedSignals: 1,
+    }));
+    expect(result.summary.rejectedSignalDetails[0]).toEqual(expect.objectContaining({
+      reasonCode: 'COOLDOWN_AFTER_ANY_EXIT',
+      index: 1,
+    }));
+    expect(result.signalReceipts).toEqual([
+      expect.objectContaining({
+        entryCandleTime: candles[1].time,
+        executionDisposition: 'rejected',
+        executionReasonCode: 'COOLDOWN_AFTER_ANY_EXIT',
+      }),
+    ]);
+    expect(result.executionContract.mode).toBe(runner.EXECUTION_MODE_LIVE_PARITY);
+  });
+
+  test('live-parity mode blocks new entries after two same-day losses', async () => {
+    const candles = Array.from({ length: 6 }, (_, index) => ({
+      time: new Date(Date.UTC(2026, 6, 30, 10, index * 5)).toISOString(),
+      open: 100,
+      high: 101,
+      low: index === 1 || index === 3 ? 94 : 99,
+      close: 100,
+    }));
+    const logic = {
+      analyze: jest.fn(async (context) => (
+        [0, 2, 4].includes(context.currentIndex)
+          ? { signal: 'BUY', confidence: 0.8, sl: 95, tp: 105, reason: 'daily-stop probe' }
+          : { signal: 'NONE' }
+      )),
+    };
+
+    const result = await runWithLogic(logic, candles, {
+      parameters: { cooldownBarsAfterAnyExit: 0 },
+      options: {
+        executionMode: runner.EXECUTION_MODE_LIVE_PARITY,
+        executionPolicy: { cooldownBarsAfterLoss: 0, duplicateEntryWindowBars: 0 },
+        strategyDailyStop: {
+          enabled: true,
+          consecutiveLossesToStop: 2,
+          countBreakEvenAsLoss: false,
+          countSmallLossAsLoss: false,
+          smallLossThresholdR: -0.3,
+          breakevenEpsilonR: 0.05,
+          resetTimezone: 'UTC',
+          resetHour: 0,
+          resetMinute: 0,
+        },
+      },
+    });
+
+    expect(result.trades).toHaveLength(2);
+    expect(result.summary.rejectedSignalDetails).toEqual(expect.arrayContaining([
+      expect.objectContaining({ reasonCode: 'STRATEGY_DAILY_STOP_ACTIVE', index: 4 }),
+    ]));
+    expect(result.executionContract.dailyStopSummary).toEqual(expect.objectContaining({
+      triggeredStops: 1,
+      stoppedTradingDays: 1,
+    }));
   });
 });

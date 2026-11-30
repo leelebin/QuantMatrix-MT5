@@ -1,12 +1,25 @@
 const { tradeLogDb, tradesDb } = require('../config/db');
 const { STRATEGY_TYPES } = require('../config/instruments');
 const { normalizeDateStart, normalizeDateValue } = require('../utils/tradeTime');
+const liveTradeArchiveService = require('./liveTradeArchiveService');
 
 const DEFAULT_REPORT_SINCE = '2026-04-27';
 const DEFAULT_SCOPE = 'paper';
 const SETUP_TYPE_LEGACY_FALLBACK = 'unknown_legacy';
 const SETUP_TYPE_SOURCES = ['recorded', 'legacy_inferred', 'unknown_legacy'];
 const VALID_SCOPES = new Set(['paper', 'live']);
+const PROFIT_LOSS_FIELD_ALIASES = [
+  'profitLoss',
+  'profit_loss',
+  'profit_loss_usd',
+  'profit',
+  'pnl',
+  'pl',
+  'netPnl',
+  'netProfit',
+  'realizedProfit',
+  'grossProfitLoss',
+];
 
 function createBadRequest(message) {
   const error = new Error(message);
@@ -44,8 +57,20 @@ function roundNumber(value, digits = 4) {
   return number == null ? null : parseFloat(number.toFixed(digits));
 }
 
+function getTradeProfitLossValue(trade = {}) {
+  for (const field of PROFIT_LOSS_FIELD_ALIASES) {
+    if (!Object.prototype.hasOwnProperty.call(trade, field)) continue;
+    const rawValue = trade[field];
+    if (rawValue === null || rawValue === undefined || rawValue === '') continue;
+    const profitLoss = toFiniteNumber(rawValue);
+    if (profitLoss != null) return profitLoss;
+  }
+
+  return null;
+}
+
 function getProfitLoss(trade = {}) {
-  return toFiniteNumber(trade.profitLoss) ?? 0;
+  return getTradeProfitLossValue(trade) ?? 0;
 }
 
 function getRMultiple(trade = {}) {
@@ -55,7 +80,7 @@ function getRMultiple(trade = {}) {
   const tradeR = toFiniteNumber(trade.tradeR);
   if (tradeR != null) return tradeR;
 
-  const profitLoss = toFiniteNumber(trade.profitLoss);
+  const profitLoss = getTradeProfitLossValue(trade);
   const plannedRiskAmount = toFiniteNumber(trade.plannedRiskAmount);
   if (profitLoss != null && plannedRiskAmount != null && plannedRiskAmount > 0) {
     return profitLoss / plannedRiskAmount;
@@ -320,13 +345,16 @@ async function getSymbolPlaybookReport(options = {}) {
   const scope = normalizeScope(options.scope);
   const since = normalizeSince(options.since);
   const db = getDbForScope(scope);
-  const trades = await db.find({
+  const query = {
     status: 'CLOSED',
     $or: [
       { closedAt: { $gte: since } },
       { openedAt: { $gte: since } },
     ],
-  }).sort({ closedAt: -1 });
+  };
+  const trades = scope === 'live'
+    ? await liveTradeArchiveService.findTrades(query, { sort: { closedAt: -1 } })
+    : await db.find(query).sort({ closedAt: -1 });
 
   return buildReportFromTrades(
     trades.filter((trade) => isClosedTradeSince(trade, since)),

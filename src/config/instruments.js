@@ -75,7 +75,9 @@ const CRYPTO_DEFAULT_SYMBOLS = [
  *
  * The resolver prepends env-override candidates to the built-in list.
  */
-const CRYPTO_SYMBOL_ALIASES = {
+const BROKER_SYMBOL_ALIASES = {
+  XTIUSD: ['SpotCrude', 'WTOIL-PERP', 'Crude-F', 'XTIUSD', 'USOIL', 'WTI'],
+  XBRUSD: ['SpotBrent', 'BRENTOIL-PERP', 'Brent-F', 'XBRUSD', 'UKOIL', 'BRENT'],
   BTCUSD: ['BTCUSD', 'BTCUSDm', 'BTCUSD.a', 'BTCUSD.r', 'BTCUSDT', 'BTCUSD.', 'BTC/USD'],
   ETHUSD: ['ETHUSD', 'ETHUSDm', 'ETHUSD.a', 'ETHUSD.r', 'ETHUSDT', 'ETHUSD.', 'ETH/USD'],
   LTCUSD: ['LTCUSD', 'LTCUSDm', 'LTCUSD.a', 'LTCUSD.r', 'LTCUSDT', 'LTCUSD.', 'LTC/USD'],
@@ -85,6 +87,9 @@ const CRYPTO_SYMBOL_ALIASES = {
   ADAUSD: ['ADAUSD', 'ADAUSDm', 'ADAUSD.a', 'ADAUSD.r', 'ADAUSDT', 'ADAUSD.', 'ADA/USD'],
   DOGEUSD: ['DOGEUSD', 'DOGEUSDm', 'DOGEUSD.a', 'DOGEUSD.r', 'DOGEUSDT', 'DOGEUSD.', 'DOGE/USD'],
 };
+
+// Backward-compatible export for callers that only consume crypto aliases.
+const CRYPTO_SYMBOL_ALIASES = BROKER_SYMBOL_ALIASES;
 
 const instruments = {
   // ─── Forex Majors (Trend Following) ───
@@ -278,6 +283,10 @@ const instruments = {
     symbol: 'US30',
     category: INSTRUMENT_CATEGORIES.INDICES,
     strategyType: STRATEGY_TYPES.MOMENTUM,
+    // MT5 rates expose spread as broker points; US30 uses 0.01 price units per point.
+    point: 0.01,
+    // copy_rates OHLC is Bid-side for this CFD feed; BUY entry and SELL exits require Ask conversion.
+    historicalPriceBasis: 'bid',
     pipSize: 0.01,
     pipValue: 0.1,
     contractSize: 10,
@@ -495,6 +504,7 @@ module.exports = {
   VOLUME_FLOW_HYBRID_DEFAULT_SYMBOLS,
   VOLUME_FLOW_HYBRID_OPTIONAL_SYMBOLS,
   CRYPTO_DEFAULT_SYMBOLS,
+  BROKER_SYMBOL_ALIASES,
   CRYPTO_SYMBOL_ALIASES,
   getInstrumentsByCategory,
   getInstrumentsByStrategy,

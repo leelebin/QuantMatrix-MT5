@@ -191,6 +191,41 @@ describe('symbolCustomReportService', () => {
     expect(report.symbolCustoms[0].warnings).toContain('SYMBOL_CUSTOM_LIVE_RUNTIME_SAFETY_GATED');
   });
 
+  test('live-ready SymbolCustom report rows are not warned as unsupported', async () => {
+    const { service } = loadReportService({
+      registeredLogics: ['PLACEHOLDER_SYMBOL_CUSTOM', 'XAUUSD_EMA50_PULLBACK_TREND_V1'],
+      symbolCustoms: [
+        {
+          _id: 'sc-live-ready',
+          symbol: 'XAUUSD',
+          symbolCustomName: 'XAUUSD_LIVE_READY',
+          status: 'live_ready',
+          liveEnabled: true,
+          allowLive: true,
+          isPrimaryLive: true,
+          logicName: 'XAUUSD_EMA50_PULLBACK_TREND_V1',
+          parameters: { enabled: true },
+        },
+      ],
+      backtests: [
+        {
+          _id: 'bt-live-ready',
+          symbolCustomId: 'sc-live-ready',
+          status: 'completed',
+          summary: { trades: 42, netPnl: 180, profitFactor: 1.9 },
+          createdAt: new Date('2026-06-01T00:00:00.000Z'),
+        },
+      ],
+    });
+
+    const report = await service.buildSymbolCustomReport();
+
+    expect(report.symbolCustoms[0]).toEqual(expect.objectContaining({
+      recommendation: service.RECOMMENDATIONS.LIVE_READY,
+      warnings: [],
+    }));
+  });
+
   test('missing or unregistered logic returns PLACEHOLDER_ONLY warning', async () => {
     const { service } = loadReportService({
       symbolCustoms: [

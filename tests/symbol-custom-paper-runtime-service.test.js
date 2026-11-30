@@ -3,6 +3,7 @@ const USDJPY_LOGIC = 'USDJPY_JPY_MACRO_REVERSAL_V1';
 const XAU_MICRO_LOGIC = 'XAUUSD_MICROSTRUCTURE_SCALP_V1';
 const XAU_EMA50_LOGIC = 'XAUUSD_EMA50_PULLBACK_TREND_V1';
 const XAU_VOLUME_PROFILE_LOGIC = 'XAUUSD_VOLUME_PROFILE_STRATEGY_V1';
+const XAU_ASIA_RANGE_LOGIC = 'XAUUSD_ASIA_RANGE_BREAKOUT_LN_NY_V1';
 
 function loadRuntime({
   symbolCustoms = [],
@@ -16,7 +17,7 @@ function loadRuntime({
 
   const paperTradingService = {
     ensureConnected: jest.fn(async () => ({ success: true })),
-    submitSymbolCustomSignal: jest.fn(async () => ({ success: true })),
+    submitSymbolCustomSignal: jest.fn(async () => ({ success: true, status: 'FILLED', brokerAccepted: true })),
     submitExternalPaperSignal: jest.fn(async () => ({ success: true })),
     _executePaperTrade: jest.fn(async () => ({ success: true })),
   };
@@ -487,6 +488,71 @@ describe('symbolCustomPaperRuntimeService', () => {
         strategyType: 'SymbolCustom',
         strategyName: 'XAUUSD Volume Profile',
         moduleName: 'BREAKOUT_CONTINUATION',
+      }),
+    }));
+    expect(paperTradingService._executePaperTrade).not.toHaveBeenCalled();
+    expect(tradeExecutor.executeTrade).not.toHaveBeenCalled();
+    expect(riskManager.calculateLotSize).not.toHaveBeenCalled();
+  });
+
+  test('XAUUSD Asia range breakout paper logic is allowed through SymbolCustom paper wrapper', async () => {
+    const { runtime, paperTradingService, tradeExecutor, riskManager } = loadRuntime({
+      symbolCustoms: [
+        {
+          _id: 'sc-xau-asia-range',
+          symbol: 'XAUUSD',
+          symbolCustomName: XAU_ASIA_RANGE_LOGIC,
+          logicName: XAU_ASIA_RANGE_LOGIC,
+          paperEnabled: true,
+          liveEnabled: false,
+          parameters: { enabled: true, minSignalScore: 72 },
+        },
+      ],
+      logicResults: {
+        [XAU_ASIA_RANGE_LOGIC]: {
+          signal: 'BUY',
+          confidence: 0.82,
+          marketQualityScore: 82,
+          marketQualityThreshold: 72,
+          reason: 'mock Asia range breakout buy signal',
+          sl: 2347.00,
+          tp: 2356.00,
+          metadata: {
+            source: 'symbolCustom',
+            setupType: 'xauusd_asia_range_breakout_ln_ny',
+            module: 'ASIA_RANGE_BREAKOUT_CONTINUATION',
+            candidatePreset: 'xauusd_m5_asia_range_breakout_ln_ny_v1',
+            scope: 'paper',
+          },
+        },
+      },
+    });
+
+    const result = await runtime.runPaperScan({
+      force: true,
+      getCandlesFn: jest.fn(async () => ({ entry: [{ close: 2350.25 }] })),
+    });
+
+    expect(result.submitted).toBe(1);
+    expect(paperTradingService.submitSymbolCustomSignal).toHaveBeenCalledWith(expect.objectContaining({
+      scope: 'paper',
+      source: 'symbolCustom',
+      symbol: 'XAUUSD',
+      symbolCustomId: 'sc-xau-asia-range',
+      symbolCustomName: XAU_ASIA_RANGE_LOGIC,
+      logicName: XAU_ASIA_RANGE_LOGIC,
+      setupType: 'xauusd_asia_range_breakout_ln_ny',
+      strategyType: 'SymbolCustom',
+      signal: 'BUY',
+      confidence: 0.82,
+      candidatePreset: 'xauusd_m5_asia_range_breakout_ln_ny_v1',
+      metadata: expect.objectContaining({
+        source: 'symbolCustom',
+        symbolCustomName: XAU_ASIA_RANGE_LOGIC,
+        logicName: XAU_ASIA_RANGE_LOGIC,
+        setupType: 'xauusd_asia_range_breakout_ln_ny',
+        strategyType: 'SymbolCustom',
+        module: 'ASIA_RANGE_BREAKOUT_CONTINUATION',
       }),
     }));
     expect(paperTradingService._executePaperTrade).not.toHaveBeenCalled();

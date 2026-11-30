@@ -21,10 +21,8 @@ const auditService = require('./auditService');
 
 const DEFAULT_TZ = 'Asia/Kuala_Lumpur';
 
-// Fixed-offset timezones we support with deterministic math. Timezones with
-// DST (e.g. America/New_York) fall back to `Asia/Kuala_Lumpur` (+08:00) in
-// v1 to avoid day-boundary ambiguity; the full Intl path can be wired in
-// later if users request it.
+// Only these fixed-offset calendars have a defined v1 contract. Never silently
+// reinterpret an unsupported/DST timezone as a different trading day.
 const FIXED_OFFSET_MINUTES = Object.freeze({
   'UTC': 0,
   'Asia/Kuala_Lumpur': 480,
@@ -40,7 +38,7 @@ function tzOffsetMinutes(tz) {
   if (tz && Object.prototype.hasOwnProperty.call(FIXED_OFFSET_MINUTES, tz)) {
     return FIXED_OFFSET_MINUTES[tz];
   }
-  return FIXED_OFFSET_MINUTES[DEFAULT_TZ];
+  throw Object.assign(new Error('Strategy daily-stop timezone is unsupported'), { code: 'STRATEGY_DAILY_STOP_TIMEZONE_UNSUPPORTED' });
 }
 
 function pad2(n) {
@@ -92,10 +90,14 @@ function buildKey(scopeOrArgs, maybeStrategy, maybeSymbol, maybeTimeframe) {
  * of the START of the window. `resetAt` is the UTC ISO string of the END.
  */
 function resolveTradingDay(nowDate, config) {
-  const date = nowDate instanceof Date ? nowDate : new Date(nowDate || Date.now());
+  const date = nowDate instanceof Date ? nowDate : new Date(nowDate ?? Date.now());
   const tz = (config && config.resetTimezone) || DEFAULT_TZ;
-  const resetHour = config && Number.isFinite(config.resetHour) ? config.resetHour : 0;
-  const resetMinute = config && Number.isFinite(config.resetMinute) ? config.resetMinute : 0;
+  const resetHour = config?.resetHour ?? 0;
+  const resetMinute = config?.resetMinute ?? 0;
+  if (!Number.isFinite(date.getTime()) || !Number.isInteger(resetHour) || resetHour < 0 || resetHour > 23
+    || !Number.isInteger(resetMinute) || resetMinute < 0 || resetMinute > 59) {
+    throw Object.assign(new Error('Strategy daily-stop time contract is invalid'), { code: 'STRATEGY_DAILY_STOP_TIME_INVALID' });
+  }
   const offsetMinutes = tzOffsetMinutes(tz);
 
   const tzLocalMs = date.getTime() + offsetMinutes * 60_000;
@@ -134,18 +136,23 @@ function resolveTradingDay(nowDate, config) {
   };
 }
 
+function finiteInput(value) {
+  return typeof value === 'number' && Number.isFinite(value)
+    || typeof value === 'string' && value.trim() !== '' && Number.isFinite(Number(value));
+}
+
 function computeTradeR({ tradeR, realizedRMultiple, profitLoss, plannedRiskAmount }) {
-  if (Number.isFinite(Number(tradeR))) return Number(tradeR);
-  if (Number.isFinite(Number(realizedRMultiple))) return Number(realizedRMultiple);
+  if (finiteInput(tradeR)) return Number(tradeR);
+  if (finiteInput(realizedRMultiple)) return Number(realizedRMultiple);
 
   const pl = Number(profitLoss);
   const risk = Number(plannedRiskAmount);
-  if (Number.isFinite(pl) && Number.isFinite(risk) && risk > 0) {
+  if (finiteInput(profitLoss) && finiteInput(plannedRiskAmount) && risk > 0) {
     return pl / risk;
   }
 
   // Fall back to sign-only classification from raw P&L.
-  if (Number.isFinite(pl)) {
+  if (finiteInput(profitLoss)) {
     if (pl > 0) return Number.POSITIVE_INFINITY;
     if (pl < 0) return Number.NEGATIVE_INFINITY;
     return 0;
@@ -186,12 +193,12 @@ function ensureBlockedCounterFresh(tradingDay) {
 }
 
 async function getActiveConfig() {
-  try {
-    const profile = await RiskProfile.getActive();
-    return RiskProfile.getStrategyDailyStop(profile);
-  } catch (_) {
-    return RiskProfile.getDefaultStrategyDailyStop();
+  const profile = await RiskProfile.getActive();
+  const config = RiskProfile.getStrategyDailyStop(profile);
+  if (!config || typeof config.enabled !== 'boolean') {
+    throw Object.assign(new Error('Strategy daily-stop configuration unavailable'), { code: 'STRATEGY_DAILY_STOP_CONFIG_UNAVAILABLE' });
   }
+  return config;
 }
 
 function buildDocId(key, tradingDay) {
@@ -199,20 +206,14 @@ function buildDocId(key, tradingDay) {
 }
 
 async function findRecord(key, tradingDay) {
-  try {
-    return await strategyDailyStopsDb.findOne({ _id: buildDocId(key, tradingDay) });
-  } catch (_) {
-    return null;
-  }
+  return strategyDailyStopsDb.findOne({ _id: buildDocId(key, tradingDay) });
 }
 
 async function upsertRecord(doc) {
   const _id = buildDocId(doc.key, doc.tradingDay);
   const payload = { ...doc, _id, updatedAt: new Date().toISOString() };
-  try {
-    await strategyDailyStopsDb.update({ _id }, payload, { upsert: true });
-  } catch (_) {
-    // Never throw from this path — accounting failures must not block trading.
+  if (await strategyDailyStopsDb.update({ _id }, payload, { upsert: true }) !== 1) {
+    throw Object.assign(new Error('Strategy daily-stop write is unconfirmed'), { code: 'STRATEGY_DAILY_STOP_WRITE_UNCONFIRMED' });
   }
   return payload;
 }
@@ -227,15 +228,27 @@ async function upsertRecord(doc) {
 async function isEntryBlocked({ scope = 'live', strategy, symbol, timeframe, now = new Date() }, configOverride = null) {
   const normalizedScope = normalizeScope(scope);
   const config = configOverride || await getActiveConfig();
-  if (!config || config.enabled === false) {
+  if (!config || typeof config.enabled !== 'boolean') {
+    throw Object.assign(new Error('Strategy daily-stop configuration unavailable'), { code: 'STRATEGY_DAILY_STOP_CONFIG_UNAVAILABLE' });
+  }
+  if (config.enabled === false) {
     return { blocked: false, config, record: null, scope: normalizedScope };
   }
 
   const key = buildKey({ scope: normalizedScope, strategy, symbol, timeframe });
   const { tradingDay, resetAt } = resolveTradingDay(now, config);
   const record = await findRecord(key, tradingDay);
+  if (!Number.isSafeInteger(config.consecutiveLossesToStop) || config.consecutiveLossesToStop < 1) {
+    throw Object.assign(new Error('Strategy daily-stop threshold is invalid'), { code: 'STRATEGY_DAILY_STOP_CONFIG_INVALID' });
+  }
+  if (record !== null && (!record || record.key !== key || record.scope !== normalizedScope
+    || record.tradingDay !== tradingDay || record.resetAt !== resetAt
+    || typeof record.stopped !== 'boolean' || !Number.isSafeInteger(record.consecutiveLossCount)
+    || record.consecutiveLossCount < 0)) {
+    throw Object.assign(new Error('Strategy daily-stop record is unverified'), { code: 'STRATEGY_DAILY_STOP_RECORD_INVALID' });
+  }
 
-  if (!record || !record.stopped) {
+  if (!record || (!record.stopped && record.consecutiveLossCount < config.consecutiveLossesToStop)) {
     return { blocked: false, config, record: record || null, key, scope: normalizedScope, tradingDay, resetAt };
   }
 
@@ -435,12 +448,7 @@ async function getTodayStoppedStrategies({ scope = 'live', now = new Date() } = 
   const { tradingDay } = resolveTradingDay(now, config);
   const nowMs = new Date(now).getTime();
 
-  let records = [];
-  try {
-    records = await strategyDailyStopsDb.find({ tradingDay, stopped: true, scope: normalizedScope });
-  } catch (_) {
-    records = [];
-  }
+  const records = await strategyDailyStopsDb.find({ tradingDay, stopped: true, scope: normalizedScope });
 
   // Legacy records created before runtime scope isolation have no `scope`
   // and use unscoped keys. New runtime checks query scoped keys only, so old
@@ -472,9 +480,9 @@ async function manualReset({ scope = 'live', strategy, symbol, timeframe, now = 
   const record = await findRecord(key, tradingDay);
   if (!record) return { cleared: false, key, scope: normalizedScope, tradingDay };
 
-  try {
-    await strategyDailyStopsDb.remove({ _id: buildDocId(key, tradingDay) });
-  } catch (_) {}
+  if (await strategyDailyStopsDb.remove({ _id: buildDocId(key, tradingDay) }) !== 1) {
+    throw Object.assign(new Error('Strategy daily-stop reset is unconfirmed'), { code: 'STRATEGY_DAILY_STOP_RESET_UNCONFIRMED' });
+  }
 
   try {
     auditService.signalFiltered({
@@ -512,7 +520,24 @@ function _resetInMemoryCountersForTests() {
   blockedEntryCounterState.totalByScope = Object.create(null);
 }
 
+function buildProjectedStatus(scope, projection, config, now = new Date()) {
+  const { tradingDay, resetAt } = resolveTradingDay(now, config);
+  const todayStoppedStrategies = (projection?.strategyStops || [])
+    .filter(row => row.tradingDay === tradingDay && row.stopped === true)
+    .map(row => {
+      const [strategy, symbol, timeframe] = row.route;
+      return { ...row, scope, strategy, symbol, timeframe, key: buildKey(scope, strategy, symbol, timeframe) };
+    });
+  return {
+    scope, enabled: config.enabled !== false, tradingDay, resetAt,
+    evidenceAvailable: !!projection, sourceCoverageVerified: projection?.sourceCoverageVerified === true,
+    todayStoppedStrategies, todayStoppedStrategiesCount: todayStoppedStrategies.length,
+    blockedEntriesTodayByStrategyDailyStop: getBlockedEntriesToday(tradingDay, scope),
+  };
+}
+
 module.exports = {
+  buildProjectedStatus,
   buildKey,
   normalizeScope,
   computeTradeR,

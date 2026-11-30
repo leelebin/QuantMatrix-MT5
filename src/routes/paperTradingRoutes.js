@@ -1,9 +1,10 @@
 const express = require('express');
 const router = express.Router();
-const { protect } = require('../middleware/auth');
+const { protect, authorizeTradingOperator } = require('../middleware/auth');
 const {
   startPaperTrading,
   stopPaperTrading,
+  resetPaperTrading,
   getStatus,
   getPositions,
   closePosition,
@@ -14,11 +15,12 @@ const {
 
 router.use(protect);
 
-router.post('/start', startPaperTrading);
-router.post('/stop', stopPaperTrading);
+router.post('/start', authorizeTradingOperator, startPaperTrading);
+router.post('/stop', authorizeTradingOperator, stopPaperTrading);
+router.post('/reset', authorizeTradingOperator, resetPaperTrading);
 router.get('/status', getStatus);
 router.get('/positions', getPositions);
-router.post('/positions/:id/close', closePosition);
+router.post('/positions/:id/close', authorizeTradingOperator, closePosition);
 router.get('/trade-log', getTradeLog);
 router.get('/stats', getStats);
 router.post('/report', generateReport);

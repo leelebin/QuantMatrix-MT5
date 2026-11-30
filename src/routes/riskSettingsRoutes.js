@@ -1,5 +1,5 @@
 const express = require('express');
-const { protect } = require('../middleware/auth');
+const { protect, authorizeTradingOperator } = require('../middleware/auth');
 const {
   getRiskSettings,
   createRiskProfile,
@@ -15,11 +15,11 @@ const router = express.Router();
 router.use(protect);
 
 router.get('/', getRiskSettings);
-router.post('/profiles', createRiskProfile);
-router.put('/profiles/:id', updateRiskProfile);
-router.delete('/profiles/:id', deleteRiskProfile);
-router.post('/profiles/:id/activate', activateRiskProfile);
+router.post('/profiles', authorizeTradingOperator, createRiskProfile);
+router.put('/profiles/:id', authorizeTradingOperator, updateRiskProfile);
+router.delete('/profiles/:id', authorizeTradingOperator, deleteRiskProfile);
+router.post('/profiles/:id/activate', authorizeTradingOperator, activateRiskProfile);
 router.get('/strategy-daily-stops', getStrategyDailyStops);
-router.post('/strategy-daily-stops/reset', resetStrategyDailyStop);
+router.post('/strategy-daily-stops/reset', authorizeTradingOperator, resetStrategyDailyStop);
 
 module.exports = router;

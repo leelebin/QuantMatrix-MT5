@@ -105,16 +105,22 @@ function classifyWindow(summary = {}, evaluation = {}) {
   };
 }
 
+function hasUnavailableResult(status) {
+  return status === 'invalid_data' || status === 'failed';
+}
+
 function buildOverallRecommendation(windows = []) {
   if (!windows.length) return 'NEEDS_MORE_DATA';
+  const evaluated = windows.filter((window) => !hasUnavailableResult(window.status));
 
-  if (windows.some((window) => toNumber(window.maxDrawdownPercent, 0) > 35)) {
+  if (evaluated.some((window) => toNumber(window.maxDrawdownPercent, 0) > 35)) {
     return 'REJECT_DRAWDOWN_TOO_HIGH';
   }
 
-  if (windows.some((window) => window.mediumCostNetPnl == null || toNumber(window.mediumCostNetPnl, 0) <= 0)) {
+  if (evaluated.some((window) => window.mediumCostNetPnl == null || toNumber(window.mediumCostNetPnl, 0) <= 0)) {
     return 'REJECT_COST_FRAGILE';
   }
+  if (evaluated.length !== windows.length) return 'NEEDS_MORE_DATA';
 
   const passCount = windows.filter((window) => window.validationStatus === 'PASS').length;
   const failCount = windows.length - passCount;
@@ -184,7 +190,14 @@ async function runSymbolCustomCandidateValidation({
 
     const evaluation = symbolCustomEvaluationService.evaluateSymbolCustomBacktest(backtest);
     const summary = normalizeSummary(backtest.summary || {}, toNumber(backtest.initialBalance ?? initialBalance, 0));
-    const classification = classifyWindow(summary, evaluation);
+    const classification = hasUnavailableResult(backtest.status)
+      ? {
+          status: 'FAIL',
+          reason: backtest.error || backtest.message || 'Backtest could not run for this window.',
+          reasons: [backtest.validity?.errors?.[0]?.code || backtest.status],
+          mediumCostNetPnl: null,
+        }
+      : classifyWindow(summary, evaluation);
 
     results.push({
       label: window.label,

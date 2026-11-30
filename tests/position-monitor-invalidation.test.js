@@ -1,5 +1,14 @@
+jest.mock('../src/services/riskAccountingService', () => require('./helpers/riskAccountingRuntimeMock').createRuntimeMock());
+const mockPartialCoordinator = { requestPartial: jest.fn(), reconcilePosition: jest.fn() };
+jest.mock('../src/services/positionCloseCoordinator', () => ({
+  getPositionCloseCoordinator: jest.fn(() => mockPartialCoordinator),
+}));
+jest.mock('../src/services/directionControlRuntimeService', () => ({
+  evaluateRuntimeDirectionControl: jest.fn(async () => []),
+}));
 jest.mock('../src/services/mt5Service', () => ({
   isConnected: jest.fn(),
+  getAccountInfo: jest.fn(),
   getPositions: jest.fn(),
   getPrice: jest.fn(),
   getCandles: jest.fn(),
@@ -112,6 +121,7 @@ const strategyEngine = require('../src/services/strategyEngine');
 const tradeManagementService = require('../src/services/tradeManagementService');
 const { getStrategyExecutionConfig } = require('../src/config/strategyExecution');
 const positionMonitor = require('../src/services/positionMonitor');
+const { getPositionCloseCoordinator } = require('../src/services/positionCloseCoordinator');
 
 function createCandles(count = 251) {
   const start = new Date('2026-04-27T00:00:00.000Z').getTime();
@@ -127,6 +137,11 @@ function createCandles(count = 251) {
 describe('positionMonitor heavy invalidation probe', () => {
   beforeEach(() => {
     jest.clearAllMocks();
+    mt5Service.getAccountInfo.mockResolvedValue({
+      login: '87654321',
+      server: 'Pepperstone-Live01',
+      tradeModeName: 'REAL',
+    });
     mt5Service.getPrice.mockResolvedValue({ bid: 1.095, ask: 1.096, last: 1.0955 });
     mt5Service.getCandles.mockResolvedValue(createCandles());
     getStrategyInstance.mockResolvedValue({
@@ -208,6 +223,76 @@ describe('positionMonitor heavy invalidation probe', () => {
         }),
       }),
     }));
+  });
+
+  test('_capturePostBreakevenCandles stores fetched candles by timeframe', async () => {
+    const position = {
+      _id: 'post-be-1',
+      symbol: 'EURUSD',
+      type: 'BUY',
+      entryPrice: 1.1,
+      initialSl: 1.099,
+      currentTp: 1.103,
+      postBreakevenCandleCapture: {
+        active: true,
+        startedAt: '2026-01-01T00:00:00.000Z',
+        completedAt: null,
+        triggerEventId: 'event-1',
+        triggerType: 'TRAILING_TO_BE',
+        triggerPrice: 1.1005,
+        entryPrice: 1.1,
+        side: 'BUY',
+        timeframes: ['M1'],
+        maxBarsByTimeframe: { M1: 2 },
+        candlesByTimeframe: { M1: [] },
+        lastCapturedAtByTimeframe: { M1: null },
+        summary: {
+          maxFavourableAfterBePrice: null,
+          maxAdverseAfterBePrice: null,
+          maxFavourableAfterBeR: null,
+          maxAdverseAfterBeR: null,
+          sweptBeThenContinued: null,
+          movedToTpAfterBe: null,
+          classification: null,
+        },
+      },
+    };
+    mt5Service.getCandles.mockResolvedValueOnce([
+      {
+        time: '2026-01-01T00:01:00.000Z',
+        open: 1.1004,
+        high: 1.1012,
+        low: 1.1001,
+        close: 1.101,
+      },
+      {
+        time: '2026-01-01T00:02:00.000Z',
+        open: 1.101,
+        high: 1.1022,
+        low: 1.1008,
+        close: 1.102,
+      },
+    ]);
+
+    const updatedCount = await positionMonitor._capturePostBreakevenCandles(
+      [position],
+      new Date('2030-01-01T00:00:00.000Z')
+    );
+
+    expect(updatedCount).toBe(1);
+    expect(mt5Service.getCandles).toHaveBeenCalledWith('EURUSD', 'M1', null, 30);
+    expect(positionsDb.update).toHaveBeenCalledTimes(1);
+    const savedCapture = positionsDb.update.mock.calls[0][1].$set.postBreakevenCandleCapture;
+    expect(savedCapture.candlesByTimeframe.M1).toHaveLength(2);
+    expect(savedCapture.candlesByTimeframe.M1[0]).toEqual(expect.objectContaining({
+      time: '2026-01-01T00:01:00.000Z',
+      close: 1.101,
+    }));
+    expect(savedCapture.summary).toEqual(expect.objectContaining({
+      sweptBeThenContinued: true,
+      classification: 'BE_TOO_EARLY_CONTINUED',
+    }));
+    expect(savedCapture.summary.maxFavourableAfterBeR).toBeCloseTo(2.2, 4);
   });
 
   test('syncPositions records a non-crypto market stop once and skips stale snapshot writes', async () => {
@@ -444,5 +529,106 @@ describe('positionMonitor heavy invalidation probe', () => {
     expect(trailingStopService.processPositions).not.toHaveBeenCalled();
     expect(tradeManagementService.evaluatePosition).not.toHaveBeenCalled();
     expect(positionsDb.update).not.toHaveBeenCalled();
+  });
+
+  test.each([
+    'EXECUTION_RECONCILIATION_PENDING',
+    'RECONCILIATION_PENDING',
+  ])('_runPositionManagement never manages %s positions', async (status) => {
+    const position = {
+      _id: `pending-${status}`,
+      symbol: 'US30',
+      type: 'SELL',
+      entryPrice: null,
+      currentSl: 53120,
+      currentTp: 52989,
+      lotSize: 0.1,
+      mt5PositionId: '9008',
+      status,
+    };
+
+    const updates = await positionMonitor._runPositionManagement(
+      [position],
+      [{
+        key: positionMonitor._getPositionKey(position),
+        position,
+        dueLight: true,
+        dueHeavy: true,
+        scanReason: 'forced_sync',
+      }],
+      'heavy',
+      new Date('2026-08-18T10:00:00.000Z'),
+      { id: 'pending-isolation', fingerprints: new Set() }
+    );
+
+    expect(updates).toEqual([]);
+    expect(trailingStopService.createPositionManagementHooks).not.toHaveBeenCalled();
+    expect(trailingStopService.processPositions).not.toHaveBeenCalled();
+    expect(tradeManagementService.evaluatePosition).not.toHaveBeenCalled();
+    expect(mt5Service.getPrice).not.toHaveBeenCalled();
+    expect(mt5Service.modifyPosition).not.toHaveBeenCalled();
+    expect(mt5Service.closePosition).not.toHaveBeenCalled();
+  });
+
+  test('both live partial callbacks use the shared coordinator instead of raw broker sends', async () => {
+    const position = { _id: 'fixture-local', mt5PositionId: '7001', symbol: 'EURUSD', type: 'BUY',
+      status: 'OPEN', executionOwnershipVerified: true, strategy: 'TrendFollowing', lotSize: 0.5 };
+    const contexts = [{ key: positionMonitor._getPositionKey(position), position, state: 'normal', lightCadenceMs: 15000 }];
+    await positionMonitor._runPositionManagement([position], contexts, 'light', new Date(), { fingerprints: new Set() });
+    const hooks = trailingStopService.createPositionManagementHooks.mock.calls[0][0];
+    await hooks.partialCloseFn(position, 0.2, { index: 0 });
+    const args = tradeManagementService.evaluatePosition.mock.calls[0][0];
+    await args.actions.partialCloseFn(position, 0.1);
+    expect(getPositionCloseCoordinator).toHaveBeenCalledWith('live', mt5Service);
+    expect(mockPartialCoordinator.requestPartial).toHaveBeenNthCalledWith(1, 'fixture-local', 0.2, { source: 'trailing', index: 0 });
+    expect(mockPartialCoordinator.requestPartial).toHaveBeenNthCalledWith(2, 'fixture-local', 0.1, { source: 'trade_management' });
+    expect(mt5Service.partialClosePosition).not.toHaveBeenCalled();
+  });
+
+  test('a trailing partial attempt excludes this position from the next manager in the same scan', async () => {
+    const position = { _id: 'fixture-local', mt5PositionId: '7001', symbol: 'EURUSD', type: 'BUY',
+      status: 'OPEN', executionOwnershipVerified: true, lotSize: 0.5 };
+    trailingStopService.processPositions.mockResolvedValueOnce([{ positionId: '7001', kind: 'PARTIAL_TP_PENDING', stopManagementCycle: true }]);
+    await positionMonitor._runPositionManagement([position], [{ key: positionMonitor._getPositionKey(position), position, lightCadenceMs: 15000 }],
+      'light', new Date(), { fingerprints: new Set() });
+    expect(tradeManagementService.evaluatePosition).not.toHaveBeenCalled();
+    expect(mt5Service.modifyPosition).not.toHaveBeenCalled(); expect(mt5Service.closePosition).not.toHaveBeenCalled();
+  });
+
+  test('trade-manager partial attempt also excludes stale direction-audit writeback', async () => {
+    const direction = require('../src/services/directionControlRuntimeService');
+    const position = { _id: 'fixture-local', mt5PositionId: '7001', symbol: 'EURUSD', type: 'BUY',
+      status: 'OPEN', executionOwnershipVerified: true, lotSize: 0.5 };
+    tradeManagementService.evaluatePosition.mockResolvedValueOnce([{ type: 'PARTIAL_TP_PENDING' }]);
+    await positionMonitor._runTradeManagementEvaluation([position],
+      [{ key: positionMonitor._getPositionKey(position), position }], 'light', new Date());
+    expect(direction.evaluateRuntimeDirectionControl).toHaveBeenCalledWith(expect.objectContaining({ positions: [] }));
+  });
+
+  test('pending reconciliation positions are not scheduled for any management context', async () => {
+    const position = {
+      _id: 'pending-context',
+      symbol: 'US30',
+      strategy: 'US30_PROBABILITY_RANGE_SCALPER_V1',
+      status: 'EXECUTION_RECONCILIATION_PENDING',
+    };
+
+    const contexts = await positionMonitor._buildPositionContexts(
+      [position],
+      new Date('2026-08-18T10:00:00.000Z'),
+      'forced_sync'
+    );
+
+    expect(contexts).toEqual([expect.objectContaining({
+      position,
+      state: 'reconciliation_pending',
+      dueLight: false,
+      dueHeavy: false,
+      scanReason: 'reconciliation_pending',
+    })]);
+    expect(getStrategyInstance).not.toHaveBeenCalled();
+    expect(getInstrument).not.toHaveBeenCalled();
+    expect(mt5Service.getPrice).not.toHaveBeenCalled();
+    expect(mt5Service.getCandles).not.toHaveBeenCalled();
   });
 });

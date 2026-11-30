@@ -16,6 +16,12 @@ const {
   XAUUSD_VOLUME_PROFILE_STRATEGY_V1,
 } = require('../symbolCustom/logics/XauusdVolumeProfileStrategyV1');
 const {
+  XAUUSD_ASIA_RANGE_BREAKOUT_LN_NY_V1,
+} = require('../symbolCustom/logics/XauusdAsiaRangeBreakoutLnNyV1');
+const {
+  XAUUSD_LIQUIDITY_PROBABILITY_SCALP_V1,
+} = require('../symbolCustom/logics/XauusdLiquidityProbabilityScalpV1');
+const {
   XTIUSD_OIL_BREAKOUT_RETEST_V1,
 } = require('../symbolCustom/logics/XtiusdOilBreakoutRetestV1');
 const {
@@ -25,11 +31,19 @@ const {
   XAGUSD_VOL_TARGET_TREND_V1,
 } = require('../symbolCustom/logics/XagusdVolTargetTrendV1');
 const {
+  XAGUSD_TREND_PULLBACK_CONTINUATION_V1,
+} = require('../symbolCustom/logics/XagusdTrendPullbackContinuationV1');
+const {
   US30_INDEX_OPENING_RANGE_MOMENTUM_V1,
 } = require('../symbolCustom/logics/Us30IndexOpeningRangeMomentumV1');
 const {
+  US30_M15_TREND_PULLBACK_V1,
+} = require('../symbolCustom/logics/Us30M15TrendPullbackV1');
+const {
   NAS100_INDEX_OPENING_RANGE_MOMENTUM_V1,
 } = require('../symbolCustom/logics/Nas100IndexOpeningRangeMomentumV1');
+const { NAS100_INDEX_OPENING_RANGE_MOMENTUM_V2 } = require('../symbolCustom/logics/Nas100IndexOpeningRangeMomentumV2');
+const { NAS100_TREND_PULLBACK_CONTINUATION_V1 } = require('../symbolCustom/logics/Nas100TrendPullbackContinuationV1');
 
 const SYMBOL_CUSTOM_PAPER_ENABLED_ENV = 'SYMBOL_CUSTOM_PAPER_ENABLED';
 const SYMBOL_CUSTOM_PAPER_RUNTIME_DISABLED = 'SYMBOL_CUSTOM_PAPER_RUNTIME_DISABLED';
@@ -39,15 +53,21 @@ const SYMBOL_CUSTOM_PAPER_LOGIC_NOT_ALLOWED = 'SYMBOL_CUSTOM_PAPER_LOGIC_NOT_ALL
 const DEFAULT_SCAN_INTERVAL_MS = 60 * 1000;
 const MAX_LAST_SIGNALS = 20;
 const PAPER_ALLOWED_LOGICS = Object.freeze([
+  NAS100_INDEX_OPENING_RANGE_MOMENTUM_V2,
+  NAS100_TREND_PULLBACK_CONTINUATION_V1,
   USDJPY_JPY_MACRO_REVERSAL_V1,
   XAUUSD_VOLUME_FLOW_BREAKOUT_NY_V1,
   XAUUSD_MICROSTRUCTURE_SCALP_V1,
   XAUUSD_EMA50_PULLBACK_TREND_V1,
   XAUUSD_VOLUME_PROFILE_STRATEGY_V1,
+  XAUUSD_ASIA_RANGE_BREAKOUT_LN_NY_V1,
+  XAUUSD_LIQUIDITY_PROBABILITY_SCALP_V1,
   XTIUSD_OIL_BREAKOUT_RETEST_V1,
   XBRUSD_OIL_LONG_RETEST_SESSION_V2,
   XAGUSD_VOL_TARGET_TREND_V1,
+  XAGUSD_TREND_PULLBACK_CONTINUATION_V1,
   US30_INDEX_OPENING_RANGE_MOMENTUM_V1,
+  US30_M15_TREND_PULLBACK_V1,
   NAS100_INDEX_OPENING_RANGE_MOMENTUM_V1,
 ]);
 
@@ -254,23 +274,12 @@ async function handleSymbolCustomPaperSignal(signal, options = {}) {
 
   await ensurePaperTradingConnected(paperTradingService);
 
-  if (methodName === 'submitExternalPaperSignal') {
-    await handler.call(context, payload, { source: 'symbolCustom' });
-  } else {
-    await handler.call(context, payload);
-  }
-
-  console.log(
-    `[SymbolCustom] Paper signal submitted source=symbolCustom scope=paper `
-    + `symbolCustomName=${payload.symbolCustomName || 'UNKNOWN'} `
-    + `logicName=${payload.logicName || 'UNKNOWN'} signal=${payload.signal}`
-  );
-
-  return {
-    success: true,
-    action: 'paper_submitted',
-    signal: payload,
-  };
+  const result = methodName === 'submitExternalPaperSignal'
+    ? await handler.call(context, payload, { source: 'symbolCustom' })
+    : await handler.call(context, payload);
+  const action = result?.status === 'FILLED' ? 'paper_filled'
+    : result?.status === 'PENDING' ? 'paper_pending' : 'paper_rejected';
+  return { ...result, success: result?.status === 'FILLED' && result.success === true, action, signal: payload };
 }
 
 function resetScanCounters() {
@@ -353,7 +362,10 @@ async function runPaperScan({ getCandlesFn, activeProfile, force = false } = {})
       scanned: activePaperCustoms,
       activePaperCustoms,
       signalCount: signals.length,
-      submitted: results.filter((result) => result.action === 'paper_submitted').length,
+      submitted: results.filter(result => result.brokerAccepted === true).length,
+      filled: results.filter(result => result.action === 'paper_filled').length,
+      pending: results.filter(result => result.action === 'paper_pending').length,
+      rejected: results.filter(result => result.action === 'paper_rejected').length,
       ignored: results.filter((result) => result.action === 'ignored').length,
       signals,
       results,

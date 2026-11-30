@@ -1,4 +1,5 @@
 jest.mock('../src/models/Strategy', () => ({
+  findAll: jest.fn(),
   findByName: jest.fn(),
 }));
 
@@ -19,7 +20,12 @@ jest.mock('../src/services/strategyParametersLibraryService', () => ({
 
 jest.mock('../src/services/strategyRuntimeMatrixService', () => ({
   getRuntimeMatrix: jest.fn(),
+  syncConfiguredSymbolsToRuntimeUnion: jest.fn(),
   updateRuntimeMatrix: jest.fn(),
+}));
+
+jest.mock('../src/config/instruments', () => ({
+  getAllSymbols: jest.fn(() => ['EURUSD', 'XAUUSD']),
 }));
 
 jest.mock('../src/models/RiskProfile', () => ({
@@ -33,6 +39,7 @@ const RiskProfile = require('../src/models/RiskProfile');
 const { getStrategyInstance } = require('../src/services/strategyInstanceService');
 const {
   getRuntimeMatrix,
+  syncConfiguredSymbolsToRuntimeUnion,
   updateRuntimeMatrix,
 } = require('../src/services/strategyRuntimeMatrixService');
 
@@ -55,6 +62,9 @@ describe('strategy instance controller', () => {
   beforeEach(() => {
     jest.clearAllMocks();
     RiskProfile.getActive.mockResolvedValue(null);
+    Strategy.findAll.mockResolvedValue([]);
+    StrategyInstance.findAll.mockResolvedValue([]);
+    syncConfiguredSymbolsToRuntimeUnion.mockResolvedValue([]);
   });
 
   test('getStrategyInstanceByKey returns the effective runtime payload from the resolver', async () => {
@@ -109,6 +119,11 @@ describe('strategy instance controller', () => {
     expect(res.statusCode).toBe(200);
     expect(StrategyInstance.upsert).toHaveBeenCalledWith('Breakout', 'XAUUSD', {
       liveEnabled: true,
+    });
+    expect(syncConfiguredSymbolsToRuntimeUnion).toHaveBeenCalledWith({
+      strategies: [],
+      instances: [],
+      symbols: ['EURUSD', 'XAUUSD'],
     });
     expect(getStrategyInstance).toHaveBeenCalledWith('XAUUSD', 'Breakout', {
       activeProfile: null,

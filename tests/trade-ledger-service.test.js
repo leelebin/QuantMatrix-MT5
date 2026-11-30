@@ -1,5 +1,6 @@
 const {
   buildCanonicalLedgerRows,
+  normalizeLedgerSource,
 } = require('../src/services/tradeLedgerService');
 const {
   LIVE_TRADE_COLUMNS,
@@ -141,5 +142,18 @@ describe('tradeLedgerService canonical ledger', () => {
 
     expect(rows).toHaveLength(1);
     expect(rows[0].strategy).toBe('Momentum');
+  });
+
+  test('does not match identical tickets across different account keys', () => {
+    const brokerTrade = { ...buildBrokerTrade(9), accountKey: 'acct_elev8' };
+    const paperTrade = { ...buildPaperTrade(9), accountKey: 'acct_pepperstone' };
+    const rows = buildCanonicalLedgerRows({ brokerTrades: [brokerTrade], paperTrades: [paperTrade] });
+
+    expect(rows.map((row) => row.ledgerSource).sort()).toEqual(['broker_only', 'paper_only']);
+  });
+
+  test('accepts matched as a ledger source filter', () => {
+    expect(normalizeLedgerSource('matched')).toBe('matched');
+    expect(normalizeLedgerSource('MATCHED')).toBe('matched');
   });
 });

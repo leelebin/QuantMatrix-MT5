@@ -17,6 +17,7 @@ jest.mock('../src/services/symbolCustomSeedService', () => ({
 jest.mock('../src/services/symbolCustomBacktestService', () => ({
   runSymbolCustomBacktest: jest.fn(),
   listSymbolCustomBacktests: jest.fn(),
+  listSymbolCustomBacktestsPage: jest.fn(),
   getSymbolCustomBacktest: jest.fn(),
   deleteSymbolCustomBacktest: jest.fn(),
 }));
@@ -53,6 +54,14 @@ jest.mock('../src/services/symbolCustomCandidateValidationService', () => ({
   runSymbolCustomCandidateValidation: jest.fn(),
 }));
 
+jest.mock('../src/services/symbolCustomBacktestQueueService', () => ({
+  enqueue: jest.fn(),
+  getQueueSnapshot: jest.fn(),
+  getJob: jest.fn(),
+  cancelJob: jest.fn(),
+  cancelGroup: jest.fn(),
+}));
+
 const controller = require('../src/controllers/symbolCustomController');
 const symbolCustomService = require('../src/services/symbolCustomService');
 const symbolCustomSeedService = require('../src/services/symbolCustomSeedService');
@@ -64,6 +73,7 @@ const symbolCustomSafetyAuditService = require('../src/services/symbolCustomSafe
 const symbolCustomPaperRuntimeService = require('../src/services/symbolCustomPaperRuntimeService');
 const symbolCustomPresetComparisonService = require('../src/services/symbolCustomPresetComparisonService');
 const symbolCustomCandidateValidationService = require('../src/services/symbolCustomCandidateValidationService');
+const symbolCustomBacktestQueueService = require('../src/services/symbolCustomBacktestQueueService');
 
 function createRes() {
   return {
@@ -106,6 +116,77 @@ describe('symbolCustomController', () => {
     });
   });
 
+  test('backtest job handlers expose 202 queue, snapshot, and detail responses', async () => {
+    symbolCustomBacktestQueueService.enqueue.mockResolvedValue({
+      groupId: 'group-1',
+      acceptedCount: 1,
+      duplicateCount: 0,
+      jobs: [{ jobId: 'job-1', status: 'queued' }],
+      duplicates: [],
+    });
+    symbolCustomBacktestQueueService.getQueueSnapshot.mockResolvedValue({
+      active: null,
+      queued: [{ jobId: 'job-1', status: 'queued' }],
+      recent: [],
+      groups: {},
+      maxConcurrent: 1,
+    });
+    symbolCustomBacktestQueueService.getJob.mockResolvedValue({ jobId: 'job-1', status: 'queued' });
+
+    const queueRes = createRes();
+    await controller.createBacktestJobs({ body: { scope: 'selected', symbolCustomId: 'sc-1' } }, queueRes);
+    const listRes = createRes();
+    await controller.listBacktestJobs({ query: { queueLimit: '20', recentLimit: '10' } }, listRes);
+    const detailRes = createRes();
+    await controller.getBacktestJob({ params: { jobId: 'job-1' } }, detailRes);
+
+    expect(queueRes.statusCode).toBe(202);
+    expect(queueRes.payload).toEqual(expect.objectContaining({ success: true, acceptedCount: 1 }));
+    expect(symbolCustomBacktestQueueService.getQueueSnapshot).toHaveBeenCalledWith({
+      queueLimit: '20',
+      recentLimit: '10',
+    });
+    expect(listRes.payload.queue.maxConcurrent).toBe(1);
+    expect(detailRes.payload).toEqual({ success: true, job: { jobId: 'job-1', status: 'queued' } });
+  });
+
+  test('backtest cancellation handlers expose running and group cancellation states', async () => {
+    symbolCustomBacktestQueueService.cancelJob.mockResolvedValue({
+      job: { jobId: 'job-1', status: 'cancelling' },
+      alreadyTerminal: false,
+    });
+    symbolCustomBacktestQueueService.cancelGroup.mockResolvedValue({
+      groupId: 'group-1',
+      cancelledCount: 2,
+      cancellingCount: 0,
+      skippedCount: 1,
+    });
+    const jobRes = createRes();
+    await controller.cancelBacktestJob({
+      params: { jobId: 'job-1' },
+      body: { reason: 'wrong range' },
+      user: { _id: 'user-1' },
+    }, jobRes);
+    const groupRes = createRes();
+    await controller.cancelBacktestJobGroup({
+      params: { groupId: 'group-1' },
+      body: { includeRunning: false, reason: 'cancel waiting' },
+      user: { _id: 'user-1' },
+    }, groupRes);
+
+    expect(jobRes.statusCode).toBe(202);
+    expect(symbolCustomBacktestQueueService.cancelJob).toHaveBeenCalledWith('job-1', {
+      reason: 'wrong range',
+      requestedBy: 'user-1',
+    });
+    expect(groupRes.statusCode).toBe(200);
+    expect(symbolCustomBacktestQueueService.cancelGroup).toHaveBeenCalledWith('group-1', {
+      reason: 'cancel waiting',
+      includeRunning: false,
+      requestedBy: 'user-1',
+    });
+  });
+
   test('getById returns data and 404 for missing records', async () => {
     symbolCustomService.getSymbolCustom.mockResolvedValueOnce({ _id: 'sc-1' });
     const foundRes = createRes();
@@ -139,7 +220,7 @@ describe('symbolCustomController', () => {
   test('create, update, duplicate, and remove use service response shape', async () => {
     symbolCustomService.createSymbolCustom.mockResolvedValue({
       symbolCustom: { _id: 'sc-1', liveEnabled: true },
-      warnings: ['SYMBOL_CUSTOM_LIVE_NOT_SUPPORTED_IN_PHASE_1'],
+      warnings: ['SYMBOL_CUSTOM_LIVE_RUNTIME_SAFETY_GATED'],
     });
     symbolCustomService.updateSymbolCustom.mockResolvedValue({
       symbolCustom: { _id: 'sc-1', status: 'validated' },
@@ -166,8 +247,8 @@ describe('symbolCustomController', () => {
     expect(createResponse.payload).toEqual({
       success: true,
       data: { _id: 'sc-1', liveEnabled: true },
-      warning: 'SYMBOL_CUSTOM_LIVE_NOT_SUPPORTED_IN_PHASE_1',
-      warnings: ['SYMBOL_CUSTOM_LIVE_NOT_SUPPORTED_IN_PHASE_1'],
+      warning: 'SYMBOL_CUSTOM_LIVE_RUNTIME_SAFETY_GATED',
+      warnings: ['SYMBOL_CUSTOM_LIVE_RUNTIME_SAFETY_GATED'],
     });
     expect(updateRes.payload).toEqual({
       success: true,
@@ -430,10 +511,10 @@ describe('symbolCustomController', () => {
       _id: 'bt-1',
       status: 'stub',
     });
-    symbolCustomBacktestService.listSymbolCustomBacktests.mockResolvedValue([
-      { _id: 'bt-1' },
-      { _id: 'bt-2' },
-    ]);
+    symbolCustomBacktestService.listSymbolCustomBacktestsPage.mockResolvedValue({
+      backtests: [{ _id: 'bt-1' }, { _id: 'bt-2' }],
+      pagination: { page: 1, pageSize: 50, total: 2, totalPages: 1, hasMore: false },
+    });
     symbolCustomBacktestService.getSymbolCustomBacktest.mockResolvedValueOnce({ _id: 'bt-1' });
     symbolCustomBacktestService.getSymbolCustomBacktest.mockResolvedValueOnce({
       _id: 'bt-1',
@@ -489,6 +570,7 @@ describe('symbolCustomController', () => {
       success: true,
       count: 2,
       backtests: [{ _id: 'bt-1' }, { _id: 'bt-2' }],
+      pagination: { page: 1, pageSize: 50, total: 2, totalPages: 1, hasMore: false },
     });
     expect(getRes.payload).toEqual({ success: true, backtest: { _id: 'bt-1' } });
     expect(evaluationRes.payload).toEqual(expect.objectContaining({

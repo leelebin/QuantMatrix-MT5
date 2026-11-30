@@ -25,6 +25,7 @@ const { isInstanceEnabledForScope } = require('./assignmentRuntimeService');
 const economicCalendarService = require('./economicCalendarService');
 const { calculateExecutionScore } = require('./executionPolicyService');
 const { analyzeEntryRefinement } = require('./entryRefinementAnalyzer');
+const parityAuditService = require('./parityAuditService');
 
 function strategyNeedsEntryIndicators(strategyType) {
   return strategyType === STRATEGY_TYPES.TREND_FOLLOWING
@@ -411,6 +412,20 @@ class StrategyEngine {
       if (this.signals.length > this.maxSignalHistory) {
         this.signals = this.signals.slice(0, this.maxSignalHistory);
       }
+    }
+
+    if (parityAuditService.actionable(signalRecord) && strategyContext?.parityReplay !== true) {
+      parityAuditService.enqueueRuntimeSignal(signalRecord, {
+        source: 'core',
+        replay: async () => this.analyzeSymbol(
+          symbol,
+          strategyType,
+          candles,
+          higherTfCandles,
+          entryCandles,
+          { ...(strategyContext || {}), parityReplay: true }
+        ),
+      }).catch(() => {});
     }
 
     return signalRecord;

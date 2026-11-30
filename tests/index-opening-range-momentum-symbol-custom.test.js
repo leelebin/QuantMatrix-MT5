@@ -1,5 +1,6 @@
 const Us30IndexOpeningRangeMomentumV1 = require('../src/symbolCustom/logics/Us30IndexOpeningRangeMomentumV1');
 const Nas100IndexOpeningRangeMomentumV1 = require('../src/symbolCustom/logics/Nas100IndexOpeningRangeMomentumV1');
+const Nas100IndexOpeningRangeMomentumV2 = require('../src/symbolCustom/logics/Nas100IndexOpeningRangeMomentumV2');
 const { runSymbolCustomBacktestSimulation } = require('../src/services/symbolCustomBacktestRunnerService');
 
 function buildSetupCandles({ direction = 'BUY', symbol = 'US30', extraBars = 0, lowVolumeBreakout = false } = {}) {
@@ -244,6 +245,62 @@ describe('index opening-range momentum SymbolCustom logics', () => {
       signal: 'NONE',
       status: 'BLOCKED',
       reasonCode: 'SYMBOLCUSTOM_LIVE_BLOCKED_PENDING_VALIDATION',
+    }));
+  });
+
+  test('NAS100 V2 defaults encode archive rework filters and allow explicit live analysis', () => {
+    const logic = new Nas100IndexOpeningRangeMomentumV2();
+    const defaults = logic.getDefaultParameters();
+
+    expect(defaults).toEqual(expect.objectContaining({
+      enabled: true,
+      allowedUtcHours: [1, 3, 4, 5, 6, 7, 9, 18, 19, 20, 21, 23],
+      breakoutLookbackBars: 14,
+      useVolumeFilter: false,
+      minRelativeVolume: 0,
+      cooldownBarsAfterAnyExit: 16,
+      cooldownBarsAfterSL: 96,
+      maxDailyTrades: 0,
+      maxDailyLosses: 0,
+      maxConsecutiveLosses: 0,
+      blockNewsWindow: false,
+    }));
+
+    expect(logic.getDefaultParameterSchema()).toEqual(expect.arrayContaining([
+      expect.objectContaining({ key: 'cooldownBarsAfterSL', defaultValue: 96 }),
+      expect.objectContaining({ key: 'allowedUtcHours', defaultValue: [1, 3, 4, 5, 6, 7, 9, 18, 19, 20, 21, 23] }),
+    ]));
+    expect(logic.allowLiveAnalysis).toBe(true);
+
+    const candles = buildSetupCandles({ direction: 'BUY', symbol: 'NAS100' });
+    const result = logic.analyze({
+      ...buildContext({
+        logic,
+        direction: 'BUY',
+        symbol: 'NAS100',
+        candles,
+        parameters: {
+          enabled: true,
+          allowedUtcHours: [],
+          minSignalScore: 55,
+          breakoutLookbackBars: 14,
+          minRelativeVolume: 0,
+          useVolumeFilter: false,
+          maxAtrRatio: 10,
+          maxAtrSpikeRatio: 10,
+          maxExtensionAtr: 30,
+          maxPreBreakoutRangeAtr: 30,
+          spreadAtrMaxRatio: 2,
+        },
+      }),
+      scope: 'live',
+    });
+
+    expect(result.signal).toBe('BUY');
+    expect(result.metadata).toEqual(expect.objectContaining({
+      source: 'symbolCustom',
+      symbolCustomName: 'NAS100_INDEX_OPENING_RANGE_MOMENTUM_V2',
+      logicName: 'NAS100_INDEX_OPENING_RANGE_MOMENTUM_V2',
     }));
   });
 

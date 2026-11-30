@@ -155,6 +155,29 @@ function firstParsedObject(...values) {
   return {};
 }
 
+function getPostBeCapture(row = {}) {
+  const linkedPosition = getLinkedPosition(row);
+  return firstParsedObject(
+    row.postBreakevenCandleCapture,
+    row.post_breakeven_candle_capture,
+    linkedPosition.postBreakevenCandleCapture,
+    linkedPosition.post_breakeven_candle_capture
+  );
+}
+
+function getPostBeCandleCount(capture = {}, timeframe) {
+  const candles = capture?.candlesByTimeframe?.[timeframe];
+  return Array.isArray(candles) ? candles.length : 0;
+}
+
+function getPostBeTimeframes(capture = {}) {
+  if (Array.isArray(capture.timeframes) && capture.timeframes.length > 0) {
+    return capture.timeframes.join('|');
+  }
+  const keys = Object.keys(capture.candlesByTimeframe || {});
+  return keys.length > 0 ? keys.join('|') : '';
+}
+
 function buildIndicatorsSnapshotForExport(row = {}) {
   const linkedPosition = getLinkedPosition(row);
   const rawSnapshot = firstParsedObject(
@@ -355,6 +378,8 @@ function prepareTradeExportRow(row = {}) {
   const linkedPosition = getLinkedPosition(row);
   const parsedComment = parseCommentFields(row);
   const management = summarizeManagementEvents(row);
+  const postBeCapture = getPostBeCapture(row);
+  const postBeSummary = isPlainObject(postBeCapture.summary) ? postBeCapture.summary : {};
   const confidence = firstValue(
     row.confidence,
     linkedPosition.confidence,
@@ -430,6 +455,16 @@ function prepareTradeExportRow(row = {}) {
     partialCloseCount: management.partialCloseCount,
     maxFavourableR: deriveRMultipleFromPrice(row, 'maxFavourableR'),
     maxAdverseR: deriveRMultipleFromPrice(row, 'maxAdverseR'),
+    postBreakevenCandleCapture: Object.keys(postBeCapture).length > 0 ? postBeCapture : null,
+    postBeCaptureStartedAt: firstValue(row.postBeCaptureStartedAt, postBeCapture.startedAt),
+    postBeCaptureCompletedAt: firstValue(row.postBeCaptureCompletedAt, postBeCapture.completedAt),
+    postBeTimeframes: firstValue(row.postBeTimeframes, getPostBeTimeframes(postBeCapture)),
+    postBeM1Count: firstValue(row.postBeM1Count, getPostBeCandleCount(postBeCapture, 'M1')),
+    postBeM5Count: firstValue(row.postBeM5Count, getPostBeCandleCount(postBeCapture, 'M5')),
+    postBeM15Count: firstValue(row.postBeM15Count, getPostBeCandleCount(postBeCapture, 'M15')),
+    postBeMaxFavourableR: firstValue(row.postBeMaxFavourableR, postBeSummary.maxFavourableAfterBeR),
+    postBeMaxAdverseR: firstValue(row.postBeMaxAdverseR, postBeSummary.maxAdverseAfterBeR),
+    postBeClassification: firstValue(row.postBeClassification, postBeSummary.classification),
     grossProfitLoss: deriveGrossProfitLoss(row),
     spreadAtEntry: firstValue(readExportValue(row, ['spreadAtEntry', 'spread_at_entry'], { linkedPosition })),
     slippageEstimate: firstValue(readExportValue(row, ['slippageEstimate', 'slippage_estimate'], { linkedPosition })),
@@ -472,11 +507,19 @@ function buildExportFilename(filters = {}) {
   if (filters.symbol) parts.push(filters.symbol);
   if (filters.strategy) parts.push(filters.strategy);
   if (filters.status) parts.push(filters.status);
+  if (filters.accountKey) parts.push(filters.accountKey);
   parts.push(today);
   return `${parts.join('-').replace(/[^a-zA-Z0-9-_]+/g, '_')}.csv`;
 }
 
 const LIVE_TRADE_COLUMNS = [
+  { key: 'accountKey', header: 'account_key' },
+  { key: 'accountBroker', header: 'account_broker' },
+  { key: 'accountLogin', header: 'account_login' },
+  { key: 'accountServer', header: 'account_server' },
+  { key: 'accountMode', header: 'account_mode' },
+  { key: 'accountScope', header: 'account_scope' },
+  { key: 'accountHistoryLabel', header: 'account_history_label' },
   { key: 'openedAt', header: 'mt5_open_time' },
   { key: 'closedAt', header: 'mt5_close_time' },
   { key: 'symbol', header: 'symbol' },
@@ -525,6 +568,15 @@ const LIVE_TRADE_COLUMNS = [
   { key: 'partialCloseCount', header: 'partial_close_count' },
   { key: 'maxFavourableR', header: 'max_favourable_r' },
   { key: 'maxAdverseR', header: 'max_adverse_r' },
+  { key: 'postBeCaptureStartedAt', header: 'post_be_capture_started_at' },
+  { key: 'postBeCaptureCompletedAt', header: 'post_be_capture_completed_at' },
+  { key: 'postBeTimeframes', header: 'post_be_timeframes' },
+  { key: 'postBeM1Count', header: 'post_be_m1_count' },
+  { key: 'postBeM5Count', header: 'post_be_m5_count' },
+  { key: 'postBeM15Count', header: 'post_be_m15_count' },
+  { key: 'postBeMaxFavourableR', header: 'post_be_max_favourable_r' },
+  { key: 'postBeMaxAdverseR', header: 'post_be_max_adverse_r' },
+  { key: 'postBeClassification', header: 'post_be_classification' },
   { key: 'grossProfitLoss', header: 'gross_profit_loss' },
   { key: 'spreadAtEntry', header: 'spread_at_entry' },
   { key: 'slippageEstimate', header: 'slippage_estimate' },

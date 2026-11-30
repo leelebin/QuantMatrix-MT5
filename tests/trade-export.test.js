@@ -9,6 +9,10 @@ describe('trade export utilities', () => {
   test('builds a UTF-8 CSV with strategy/comment fields', () => {
     const csv = buildCsv(LIVE_TRADE_COLUMNS, [{
       openedAt: new Date('2026-04-10T11:03:38.000Z'),
+      accountKey: 'acct_pepperstone',
+      accountBroker: 'Pepperstone',
+      accountLogin: '12345678',
+      accountServer: 'Pepperstone-Live01',
       closedAt: new Date('2026-04-10T12:00:08.000Z'),
       symbol: 'GBPJPY',
       type: 'SELL',
@@ -40,6 +44,8 @@ describe('trade export utilities', () => {
 
     expect(csv.startsWith('\uFEFF')).toBe(true);
     expect(csv).toContain('strategy');
+    expect(csv).toContain('account_broker');
+    expect(csv).toContain('Pepperstone-Live01');
     expect(csv).toContain('mt5_comment');
     expect(csv).toContain('exit_reason_detail');
     expect(csv).toContain('planned_risk_amount');

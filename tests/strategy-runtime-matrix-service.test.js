@@ -76,6 +76,16 @@ describe('strategy runtime matrix service', () => {
       EURUSD: [],
       XAUUSD: ['Breakout'],
     });
+    expect(live.scopeEnabledBySymbol).toEqual({
+      paper: {
+        EURUSD: ['TrendFollowing'],
+        XAUUSD: [],
+      },
+      live: {
+        EURUSD: [],
+        XAUUSD: ['Breakout'],
+      },
+    });
   });
 
   test('live scope enables a new combo without writing paper fields', async () => {
@@ -203,6 +213,99 @@ describe('strategy runtime matrix service', () => {
       expect.any(String),
       expect.objectContaining({ liveEnabled: expect.any(Boolean) })
     );
+  });
+
+  test('disabling the last scoped runtime switch removes stale legacy assignment', async () => {
+    StrategyInstance.findAll
+      .mockResolvedValueOnce([
+        {
+          strategyName: 'TrendFollowing',
+          symbol: 'EURUSD',
+          paperEnabled: true,
+          liveEnabled: false,
+        },
+      ])
+      .mockResolvedValueOnce([
+        {
+          strategyName: 'TrendFollowing',
+          symbol: 'EURUSD',
+          paperEnabled: false,
+          liveEnabled: false,
+        },
+      ]);
+    Strategy.findAll
+      .mockResolvedValueOnce(mockStrategies())
+      .mockResolvedValueOnce([
+        {
+          ...mockStrategies()[0],
+          symbols: [],
+        },
+        mockStrategies()[1],
+      ]);
+
+    const result = await updateRuntimeMatrix({
+      scope: 'paper',
+      enabledBySymbol: {
+        EURUSD: [],
+        XAUUSD: [],
+      },
+    });
+
+    expect(StrategyInstance.upsert).toHaveBeenCalledWith('TrendFollowing', 'EURUSD', {
+      paperEnabled: false,
+    });
+    expect(Strategy.update).toHaveBeenCalledWith('trend-1', { symbols: [] });
+    expect(result.summary.assignmentSyncCount).toBe(1);
+  });
+
+  test('no-op save still syncs stale legacy assignments to runtime union', async () => {
+    Strategy.findAll
+      .mockResolvedValueOnce([
+        {
+          ...mockStrategies()[0],
+          symbols: ['EURUSD', 'XAUUSD'],
+        },
+        mockStrategies()[1],
+      ])
+      .mockResolvedValueOnce([
+        {
+          ...mockStrategies()[0],
+          symbols: ['EURUSD'],
+        },
+        mockStrategies()[1],
+      ]);
+    StrategyInstance.findAll
+      .mockResolvedValueOnce([
+        {
+          strategyName: 'TrendFollowing',
+          symbol: 'EURUSD',
+          paperEnabled: true,
+          liveEnabled: false,
+        },
+      ])
+      .mockResolvedValueOnce([
+        {
+          strategyName: 'TrendFollowing',
+          symbol: 'EURUSD',
+          paperEnabled: true,
+          liveEnabled: false,
+        },
+      ]);
+
+    const result = await updateRuntimeMatrix({
+      scope: 'paper',
+      enabledBySymbol: {
+        EURUSD: ['TrendFollowing'],
+        XAUUSD: [],
+      },
+    });
+
+    expect(StrategyInstance.upsert).not.toHaveBeenCalled();
+    expect(Strategy.update).toHaveBeenCalledWith('trend-1', { symbols: ['EURUSD'] });
+    expect(result.summary).toEqual(expect.objectContaining({
+      changedCount: 0,
+      assignmentSyncCount: 1,
+    }));
   });
 
   test('rejects invalid runtime matrix payloads', async () => {

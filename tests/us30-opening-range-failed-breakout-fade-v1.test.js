@@ -1,4 +1,6 @@
 const Us30OpeningRangeFailedBreakoutFadeV1 = require('../src/symbolCustom/logics/Us30OpeningRangeFailedBreakoutFadeV1');
+const Us30OpeningRangeFailedBreakoutFadeV2 = require('../src/symbolCustom/logics/Us30OpeningRangeFailedBreakoutFadeV2');
+const Us30OpeningRangeFailedBreakoutFadeV3 = require('../src/symbolCustom/logics/Us30OpeningRangeFailedBreakoutFadeV3');
 
 function candle(time, open, high, low, close, extra = {}) {
   return {
@@ -75,6 +77,7 @@ function buildFailedUpsideContext({ parameters = {} } = {}) {
   return {
     scope: 'paper',
     symbol: 'US30',
+    balance: 500,
     timeframes: { setupTimeframe: '15m', entryTimeframe: '5m', higherTimeframe: '1h' },
     candles: { setup, entry, higher: buildHigherCandles() },
     currentBar: entry[entry.length - 1],
@@ -179,5 +182,82 @@ describe('US30 opening-range failed-breakout fade SymbolCustom', () => {
       status: 'BLOCKED',
       reasonCode: 'SYMBOLCUSTOM_LIVE_BLOCKED_PENDING_VALIDATION',
     }));
+  });
+});
+
+describe('US30 opening-range failed-breakout fade V2 risk filters', () => {
+  test('V2 keeps the V1 failed-upside SELL when target R and risk distance pass', () => {
+    const logic = new Us30OpeningRangeFailedBreakoutFadeV2();
+    const result = logic.analyze(buildFailedUpsideContext({
+      parameters: {
+        minTargetR: 0.75,
+        maxRiskAtr: 3,
+        maxRiskRangeMultiple: 1.1,
+      },
+    }));
+
+    expect(result.signal).toBe('SELL');
+    expect(result.metadata.logicName).toBe('US30_OPENING_RANGE_FAILED_BREAKOUT_FADE_V2');
+    expect(result.metadata.rewardR).toBeGreaterThanOrEqual(0.75);
+    expect(result.metadata.riskAtr).toBeLessThanOrEqual(3);
+    expect(result.metadata.riskRangeMultiple).toBeLessThanOrEqual(1.1);
+  });
+
+  test('V2 rejects low target-R failed-breakout fades', () => {
+    const logic = new Us30OpeningRangeFailedBreakoutFadeV2();
+    const result = logic.analyze(buildFailedUpsideContext({
+      parameters: {
+        minTargetR: 3,
+        maxRiskAtr: 10,
+        maxRiskRangeMultiple: 10,
+      },
+    }));
+
+    expect(result.signal).toBe('NONE');
+    expect(result.reasonCode).toBe('TARGET_R_TOO_LOW');
+  });
+
+  test('V2 rejects stale spike anchors that make stop distance too wide', () => {
+    const logic = new Us30OpeningRangeFailedBreakoutFadeV2();
+    const context = buildFailedUpsideContext({
+      parameters: { minTargetR: 0.1, maxRiskAtr: 3, maxRiskRangeMultiple: 1.1 },
+    });
+    context.candles.entry[1].high = 41000;
+
+    const result = logic.analyze(context);
+
+    expect(result.signal).toBe('NONE');
+    expect(result.reasonCode).toBe('RISK_DISTANCE_TOO_WIDE');
+  });
+});
+
+describe('US30 opening-range failed-breakout fade V3 catastrophic-risk guard', () => {
+  test('V3 defaults keep V1-style low-R fades while widening only the risk guard', () => {
+    const logic = new Us30OpeningRangeFailedBreakoutFadeV3();
+    const defaults = logic.getDefaultParameters();
+    const result = logic.analyze(buildFailedUpsideContext());
+
+    expect(defaults.minTargetR).toBe(0.3);
+    expect(defaults.maxRiskAtr).toBe(3.6);
+    expect(defaults.maxRiskRangeMultiple).toBe(2.2);
+    expect(result.signal).toBe('SELL');
+    expect(result.metadata.logicName).toBe('US30_OPENING_RANGE_FAILED_BREAKOUT_FADE_V3');
+    expect(result.metadata.candidatePreset).toBe('us30_opening_range_failed_breakout_fade_v3');
+    expect(result.metadata.rewardR).toBeGreaterThanOrEqual(0.35);
+  });
+
+  test('V3 rejects stale spike anchors without raising the baseline target-R filter', () => {
+    const logic = new Us30OpeningRangeFailedBreakoutFadeV3();
+    const context = buildFailedUpsideContext({
+      parameters: { minTargetR: 0.1 },
+    });
+    context.candles.entry[1].high = 41000;
+
+    const result = logic.analyze(context);
+
+    expect(result.signal).toBe('NONE');
+    expect(result.reasonCode).toBe('RISK_DISTANCE_TOO_WIDE');
+    expect(result.metadata.logicName).toBe('US30_OPENING_RANGE_FAILED_BREAKOUT_FADE_V3');
+    expect(result.parameters.logicId).toBe('US30_OPENING_RANGE_FAILED_BREAKOUT_FADE_V3');
   });
 });

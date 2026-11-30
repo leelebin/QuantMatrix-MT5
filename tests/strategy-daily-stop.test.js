@@ -63,6 +63,7 @@ async function cleanDb() {
 }
 
 describe('strategyDailyStopService', () => {
+  afterEach(() => jest.restoreAllMocks());
   beforeEach(async () => {
     jest.clearAllMocks();
     RiskProfileMock._activeConfigRef.current = defaultConfig();
@@ -90,6 +91,16 @@ describe('strategyDailyStopService', () => {
   });
 
   describe('computeTradeR fallback chain', () => {
+    test.each([null, '', ' ', false, [], {}])('missing or malformed R %p cannot become artificial breakeven', (missing) => {
+      expect(service.computeTradeR({ tradeR: missing, realizedRMultiple: missing,
+        profitLoss: -50, plannedRiskAmount: 50 })).toBe(-1);
+    });
+
+    test('missing cash is unknown, while explicit zero remains breakeven', () => {
+      expect(service.computeTradeR({ profitLoss: null })).toBeNull();
+      expect(service.computeTradeR({ profitLoss: '' })).toBeNull();
+      expect(service.computeTradeR({ profitLoss: 0 })).toBe(0);
+    });
     test('prefers explicit tradeR', () => {
       expect(service.computeTradeR({ tradeR: -0.75, profitLoss: 999, plannedRiskAmount: 10 })).toBe(-0.75);
     });
@@ -413,6 +424,17 @@ describe('strategyDailyStopService', () => {
   });
 
   describe('resolveTradingDay (Asia/Kuala_Lumpur)', () => {
+    test('unsupported timezone is rejected instead of silently using Kuala Lumpur', () => {
+      expect(() => service.resolveTradingDay(new Date('2026-09-19T00:00:00Z'),
+        defaultConfig({ resetTimezone: 'America/New_York' }))).toThrow('timezone is unsupported');
+    });
+
+    test.each([{ resetHour: 'bad' }, { resetMinute: '0' }, { resetHour: 24 }, { resetMinute: -1 }])(
+      'invalid boundary %j is not replaced with a default', (change) => {
+        expect(() => service.resolveTradingDay(new Date('2026-09-19T00:00:00Z'), defaultConfig(change)))
+          .toThrow('time contract is invalid');
+      }
+    );
     test('a UTC timestamp just after midnight KL stays in the same tradingDay as evening KL', () => {
       const cfg = defaultConfig();
       // 2026-04-25 16:00 UTC == 2026-04-26 00:00 KL (+08:00)
@@ -424,6 +446,56 @@ describe('strategyDailyStopService', () => {
       const d2 = service.resolveTradingDay(atMidnight, cfg);
       expect(d1.tradingDay).toBe('2026-04-25');
       expect(d2.tradingDay).toBe('2026-04-26');
+    });
+  });
+
+  describe('storage and configuration failures cannot look successful', () => {
+    const trade = { strategy: 'TrendFollowing', symbol: 'EURUSD', timeframe: '1h',
+      tradeR: -1, closedAt: new Date('2026-09-19T01:00:00Z') };
+    const gate = { ...trade, now: trade.closedAt };
+
+    test('query failure is not an absent stop record', async () => {
+      jest.spyOn(strategyDailyStopsDb, 'findOne').mockRejectedValueOnce(new Error('fixture read failure'));
+      await expect(service.isEntryBlocked(gate, defaultConfig())).rejects.toThrow('fixture read failure');
+    });
+
+    test('active-profile failure cannot fall back to a different policy', async () => {
+      RiskProfileMock.getActive.mockRejectedValueOnce(new Error('fixture profile failure'));
+      await expect(service.getActiveConfig()).rejects.toThrow('fixture profile failure');
+    });
+
+    test.each([0, 2, undefined])('unconfirmed write count %p is rejected', async (count) => {
+      jest.spyOn(strategyDailyStopsDb, 'update').mockResolvedValueOnce(count);
+      await expect(service.recordTradeOutcome(trade, defaultConfig())).rejects.toMatchObject({ code: 'STRATEGY_DAILY_STOP_WRITE_UNCONFIRMED' });
+    });
+
+    test('write failure is reported, without a saved classification audit', async () => {
+      jest.spyOn(strategyDailyStopsDb, 'update').mockRejectedValueOnce(new Error('fixture write failure'));
+      await expect(service.recordTradeOutcome(trade, defaultConfig())).rejects.toThrow('fixture write failure');
+      expect(auditService.signalFiltered).not.toHaveBeenCalled();
+    });
+
+    test('manual reset cannot claim cleared when storage deletion failed', async () => {
+      await service.recordTradeOutcome(trade, defaultConfig());
+      jest.spyOn(strategyDailyStopsDb, 'remove').mockResolvedValueOnce(0);
+      await expect(service.manualReset(gate)).rejects.toMatchObject({ code: 'STRATEGY_DAILY_STOP_RESET_UNCONFIRMED' });
+    });
+
+    test('current stricter threshold blocks an existing streak without pretending it was reset', async () => {
+      await service.recordTradeOutcome(trade, defaultConfig({ consecutiveLossesToStop: 3 }));
+      await service.recordTradeOutcome(trade, defaultConfig({ consecutiveLossesToStop: 3 }));
+      expect((await service.isEntryBlocked(gate, defaultConfig())).blocked).toBe(true);
+    });
+
+    test('changed day-boundary configuration cannot silently reuse the old record', async () => {
+      await service.recordTradeOutcome(trade, defaultConfig());
+      await expect(service.isEntryBlocked(gate, defaultConfig({ resetMinute: 1 })))
+        .rejects.toMatchObject({ code: 'STRATEGY_DAILY_STOP_RECORD_INVALID' });
+    });
+
+    test.each([undefined, {}, { stopped: false }])('malformed record %p is not permission to enter', async (record) => {
+      jest.spyOn(strategyDailyStopsDb, 'findOne').mockResolvedValueOnce(record);
+      await expect(service.isEntryBlocked(gate, defaultConfig())).rejects.toMatchObject({ code: 'STRATEGY_DAILY_STOP_RECORD_INVALID' });
     });
   });
 });

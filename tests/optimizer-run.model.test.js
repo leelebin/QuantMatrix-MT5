@@ -97,10 +97,10 @@ describe('optimizer run model', () => {
     const detail = await OptimizerRun.findById('legacy-run');
 
     expect(history[0]).toEqual(expect.objectContaining({
-      initialBalance: 10000,
+      initialBalance: 500,
     }));
     expect(detail).toEqual(expect.objectContaining({
-      initialBalance: 10000,
+      initialBalance: 500,
     }));
   });
 

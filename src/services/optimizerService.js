@@ -4,9 +4,10 @@
  */
 
 const os = require('os');
-const path = require('path');
 
 const backtestEngine = require('./backtestEngine');
+const researchWorkerPoolService = require('./researchWorkerPoolService');
+const backtestSnapshotService = require('./backtestSnapshotService');
 const {
   getOptimizerParameterRanges,
 } = require('../config/strategyParameters');
@@ -29,26 +30,20 @@ const {
   buildRecommendationSummary,
 } = require('../utils/optimizerRecommendations');
 
-let WorkerThread = null;
-try {
-  ({ Worker: WorkerThread } = require('worker_threads'));
-} catch (err) {
-  WorkerThread = null;
-}
-
-const OPTIMIZER_WORKER_SCRIPT = path.resolve(__dirname, '../workers/optimizerWorker.js');
-const DEFAULT_MAX_PARALLEL_WORKERS = 4;
+const DEFAULT_MAX_PARALLEL_WORKERS = 8;
 const MIN_COMBINATIONS_PER_WORKER = 25;
 const MEDIUM_DATASET_CANDLE_THRESHOLD = 120000;
 const LARGE_DATASET_CANDLE_THRESHOLD = 300000;
 const VERY_LARGE_DATASET_CANDLE_THRESHOLD = 900000;
 const VERY_SMALL_SAMPLE_FLAG = 'VERY_SMALL_SAMPLE';
+const DEFAULT_OPTIMIZER_INITIAL_BALANCE = 500;
 const DEFAULT_SECONDARY_OBJECTIVES = ['robustScore', 'profitFactor', 'returnToDrawdown', 'totalTrades'];
 const ROBUST_SCORE_SECONDARY_OBJECTIVES = ['profitFactor', 'returnToDrawdown', 'expectancyPerTrade', 'totalTrades'];
 
 class OptimizerService {
   constructor() {
     this.running = false;
+    this.starting = false;
     this.progress = null;
     this.lastResult = null;
     this.stopRequested = false;
@@ -76,6 +71,7 @@ class OptimizerService {
     candles,
     higherTfCandles = null,
     lowerTfCandles = null,
+    dataSnapshot = null,
   }) {
     const logicalCpuCount = Math.max(1, Array.isArray(os.cpus()) ? os.cpus().length : 1);
     const envRequested = this._parsePositiveInt(process.env.OPTIMIZER_MAX_WORKERS);
@@ -89,7 +85,11 @@ class OptimizerService {
     }
 
     const candleLoad = this._estimateCandleLoad(candles, higherTfCandles, lowerTfCandles);
-    if (candleLoad >= VERY_LARGE_DATASET_CANDLE_THRESHOLD) {
+    if (dataSnapshot?.snapshotId) {
+      const estimatedPerWorker = Math.max(128 * 1024 * 1024, candleLoad * 240);
+      const memoryWorkerLimit = Math.max(1, Math.floor((os.freemem() * 0.5) / estimatedPerWorker));
+      workerCount = Math.min(workerCount, memoryWorkerLimit);
+    } else if (candleLoad >= VERY_LARGE_DATASET_CANDLE_THRESHOLD) {
       workerCount = 1;
     } else if (candleLoad >= LARGE_DATASET_CANDLE_THRESHOLD) {
       workerCount = Math.min(workerCount, 2);
@@ -97,7 +97,7 @@ class OptimizerService {
       workerCount = Math.min(workerCount, 3);
     }
 
-    if (!WorkerThread) {
+    if (!researchWorkerPoolService.isAvailable()) {
       workerCount = 1;
     }
 
@@ -126,6 +126,29 @@ class OptimizerService {
     }
     const value = Number(rawValue);
     return Number.isFinite(value) ? value : Number.NEGATIVE_INFINITY;
+  }
+
+  async _hydrateExecutableSnapshotParams(params = {}) {
+    const snapshotId = params.dataSnapshot?.snapshotId || null;
+    if (!snapshotId) return params;
+
+    const requestedStoreDir = params.snapshotStoreDir || params.dataSnapshot?.storeDir || null;
+    const snapshotOptions = requestedStoreDir ? { storeDir: requestedStoreDir } : {};
+    const { datasets: { primary, higher, entry } } = await backtestSnapshotService.readExecutableSnapshot(snapshotId, snapshotOptions);
+    if (!primary?.length) {
+      const error = new Error(`Snapshot ${snapshotId} does not contain a primary candle dataset`);
+      error.code = 'BACKTEST_SNAPSHOT_PRIMARY_DATASET_MISSING';
+      error.statusCode = 409;
+      throw error;
+    }
+
+    return {
+      ...params,
+      candles: primary,
+      higherTfCandles: higher || null,
+      lowerTfCandles: entry || null,
+      snapshotStoreDir: backtestSnapshotService.getStoreDir(snapshotOptions),
+    };
   }
 
   _hasVerySmallSampleWarning(result) {
@@ -211,7 +234,7 @@ class OptimizerService {
       candles,
       higherTfCandles = null,
       lowerTfCandles = null,
-      initialBalance = 10000,
+      initialBalance = DEFAULT_OPTIMIZER_INITIAL_BALANCE,
       costModel = null,
       tradeStartTime = null,
       tradeEndTime = null,
@@ -219,6 +242,10 @@ class OptimizerService {
       breakevenConfig = null,
       executionPolicy = null,
       executionConfigOverride = null,
+      validity = null,
+      dataSnapshot = null,
+      simulationContractVersion = 'v2_next_bar_open',
+      timeContract = null,
       onProgress = null,
       minimumTrades = DEFAULT_OPTIMIZER_MINIMUM_TRADES,
       paramSpecs,
@@ -227,6 +254,7 @@ class OptimizerService {
     } = params;
 
     const results = [];
+    const trials = [];
     let processedCombinations = 0;
 
     for (const combo of iterateCombinations(paramSpecs)) {
@@ -260,20 +288,41 @@ class OptimizerService {
           breakevenConfig,
           executionPolicy,
           executionConfigOverride,
+          validity,
+          dataSnapshot,
+          simulationContractVersion,
+          timeContract,
+          includeCostScenarios: false,
         });
 
         if (simulation.summary.totalTrades >= minimumTrades) {
-          results.push({
+          const row = {
             combinationIndex: processedCombinations - 1,
             parameters: simulation.parameters,
             parameterSource: simulation.parameterSource,
             breakevenConfigUsed: simulation.breakevenConfigUsed || breakevenConfig || null,
             volumeFlowHybridBreakdown: simulation.volumeFlowHybridBreakdown || null,
             summary: simulation.summary,
+            researchIdentity: simulation.researchIdentity || null,
+          };
+          results.push(row);
+          trials.push({ ...row, status: 'completed' });
+        } else {
+          trials.push({
+            combinationIndex: processedCombinations - 1,
+            parameters: simulation.parameters || combo,
+            status: 'insufficient_trades',
+            summary: simulation.summary,
+            researchIdentity: simulation.researchIdentity || null,
           });
         }
       } catch (err) {
-        // Skip failed combinations but continue the search.
+        trials.push({
+          combinationIndex: processedCombinations - 1,
+          parameters: combo,
+          status: 'failed',
+          error: err.message,
+        });
       }
 
       if (this.stopRequested) {
@@ -285,7 +334,7 @@ class OptimizerService {
       }
     }
 
-    return { processedCombinations, results };
+    return { processedCombinations, results, trials };
   }
 
   _buildWorkerSpecs(totalCombinations, workerCount) {
@@ -320,7 +369,7 @@ class OptimizerService {
       candles,
       higherTfCandles = null,
       lowerTfCandles = null,
-      initialBalance = 10000,
+      initialBalance = DEFAULT_OPTIMIZER_INITIAL_BALANCE,
       costModel = null,
       tradeStartTime = null,
       tradeEndTime = null,
@@ -328,6 +377,11 @@ class OptimizerService {
       breakevenConfig = null,
       executionPolicy = null,
       executionConfigOverride = null,
+      validity = null,
+      dataSnapshot = null,
+      snapshotStoreDir = null,
+      simulationContractVersion = 'v2_next_bar_open',
+      timeContract = null,
       onProgress = null,
       minimumTrades = DEFAULT_OPTIMIZER_MINIMUM_TRADES,
       paramSpecs,
@@ -337,15 +391,16 @@ class OptimizerService {
 
     const workerSpecs = this._buildWorkerSpecs(totalCombinations, workerCount);
     const progressByWorker = new Map(workerSpecs.map((spec) => [spec.workerIndex, 0]));
-    const workers = [];
+    const taskHandles = [];
+    const useSnapshot = Boolean(dataSnapshot?.snapshotId);
 
     const sharedRunParams = {
       symbol,
       strategyType,
       timeframe,
-      candles,
-      higherTfCandles,
-      lowerTfCandles,
+      candles: useSnapshot ? null : candles,
+      higherTfCandles: useSnapshot ? null : higherTfCandles,
+      lowerTfCandles: useSnapshot ? null : lowerTfCandles,
       initialBalance,
       costModel,
       tradeStartTime,
@@ -354,126 +409,91 @@ class OptimizerService {
       breakevenConfig,
       executionPolicy,
       executionConfigOverride,
+      validity,
+      dataSnapshot,
+      snapshotStoreDir: useSnapshot
+        ? (snapshotStoreDir || backtestSnapshotService.getStoreDir())
+        : null,
+      simulationContractVersion,
+      timeContract,
+      includeCostScenarios: false,
     };
 
-    this.activeWorkers = workers;
+    this.activeWorkers = taskHandles;
     this.activeWorkerCount = workerSpecs.length;
 
     try {
-      const workerResults = await Promise.all(workerSpecs.map((spec) => new Promise((resolve, reject) => {
-        let settled = false;
+      const workerResults = await Promise.all(workerSpecs.map((spec) => {
         const progressEvery = Math.max(1, Math.min(25, Math.floor((spec.endIndex - spec.startIndex) / 50) || 1));
-        const worker = new WorkerThread(OPTIMIZER_WORKER_SCRIPT, {
-          workerData: {
-            ...spec,
-            paramSpecs,
-            sharedRunParams,
-            minimumTrades,
-            progressEvery,
+        const handle = researchWorkerPoolService.runTask('optimizer_chunk', {
+          ...spec,
+          paramSpecs,
+          sharedRunParams,
+          minimumTrades,
+          progressEvery,
+        }, {
+          onProgress: (progress) => {
+            progressByWorker.set(spec.workerIndex, progress.processed || 0);
+            this._updateProgress({
+              current: this._sumProcessedCombinations(progressByWorker),
+              total: totalCombinations,
+              currentParams: progress.currentParams || null,
+              onProgress,
+              workerCount,
+            });
           },
         });
-
-        workers.push(worker);
-
-        const cleanup = () => {
-          worker.removeAllListeners('message');
-          worker.removeAllListeners('error');
-          worker.removeAllListeners('exit');
-        };
-
-        const fail = (err) => {
-          if (settled) return;
-          settled = true;
-          cleanup();
-          reject(err);
-        };
-
-        const finish = (payload) => {
-          if (settled) return;
-          settled = true;
-          cleanup();
-          resolve(payload);
-        };
-
-        worker.on('message', (message) => {
-          if (!message || typeof message !== 'object') {
-            return;
-          }
-
-          if (message.type === 'progress') {
-            progressByWorker.set(spec.workerIndex, message.processed || 0);
-            this._updateProgress({
-              current: this._sumProcessedCombinations(progressByWorker),
-              total: totalCombinations,
-              currentParams: message.currentParams || null,
-              onProgress,
-              workerCount,
-            });
-            return;
-          }
-
-          if (message.type === 'done') {
-            progressByWorker.set(spec.workerIndex, message.processed || 0);
-            this._updateProgress({
-              current: this._sumProcessedCombinations(progressByWorker),
-              total: totalCombinations,
-              currentParams: null,
-              onProgress,
-              workerCount,
-            });
-            finish({
-              processedCombinations: message.processed || 0,
-              results: Array.isArray(message.results) ? message.results : [],
-            });
-            return;
-          }
-
-          if (message.type === 'error') {
-            const err = new Error(message.error?.message || 'Optimizer worker failed');
-            if (message.error?.stack) {
-              err.stack = message.error.stack;
-            }
-            fail(err);
-          }
+        taskHandles.push(handle);
+        if (this.stopRequested) handle.cancel();
+        return handle.promise.then((payload) => {
+          progressByWorker.set(spec.workerIndex, payload.processedCombinations || 0);
+          this._updateProgress({
+            current: this._sumProcessedCombinations(progressByWorker),
+            total: totalCombinations,
+            currentParams: null,
+            onProgress,
+            workerCount,
+          });
+          return payload;
         });
-
-        worker.on('error', fail);
-        worker.on('exit', (code) => {
-          if (!settled && code !== 0) {
-            fail(new Error(`Optimizer worker exited with code ${code}`));
-          }
-        });
-
-        if (this.stopRequested) {
-          try {
-            worker.postMessage({ type: 'stop' });
-          } catch (err) {
-            // Ignore stop races against worker teardown.
-          }
-        }
-      })));
+      }));
 
       const results = [];
+      const trials = [];
       let processedCombinations = 0;
       for (const workerResult of workerResults) {
         processedCombinations += workerResult.processedCombinations || 0;
         if (Array.isArray(workerResult.results) && workerResult.results.length > 0) {
           results.push(...workerResult.results);
         }
+        if (Array.isArray(workerResult.trials) && workerResult.trials.length > 0) {
+          trials.push(...workerResult.trials);
+        }
       }
 
-      return { processedCombinations, results };
+      return { processedCombinations, results, trials };
     } catch (err) {
-      await Promise.allSettled(workers.map((worker) => worker.terminate()));
+      taskHandles.forEach((handle) => handle.cancel());
       throw err;
     } finally {
-      await Promise.allSettled(workers.map((worker) => worker.terminate()));
       this.activeWorkers = [];
       this.activeWorkerCount = 1;
     }
   }
 
   async run(params) {
+    const runStartedAt = Date.now();
+    if (this.running || this.starting) {
+      throw new Error('Optimizer is already running');
+    }
+    this.starting = true;
+    let executableParams;
+    try {
+      executableParams = await this._hydrateExecutableSnapshotParams(params);
+      params.signal?.throwIfAborted();
+    } finally {
+      this.starting = false;
+    }
     const {
       symbol,
       strategyType,
@@ -481,7 +501,7 @@ class OptimizerService {
       candles,
       higherTfCandles = null,
       lowerTfCandles = null,
-      initialBalance = 10000,
+      initialBalance = DEFAULT_OPTIMIZER_INITIAL_BALANCE,
       costModel = null,
       paramRanges = null,
       optimizeFor = DEFAULT_OPTIMIZER_OBJECTIVE,
@@ -494,11 +514,12 @@ class OptimizerService {
       onProgress = null,
       minimumTrades = DEFAULT_OPTIMIZER_MINIMUM_TRADES,
       parallelWorkers = null,
-    } = params;
-
-    if (this.running) {
-      throw new Error('Optimizer is already running');
-    }
+      validity = null,
+      dataSnapshot = null,
+      snapshotStoreDir = null,
+      simulationContractVersion = 'v2_next_bar_open',
+      timeContract = null,
+    } = executableParams;
 
     const objective = normalizeOptimizerObjective(optimizeFor);
     const normalizedMinimumTrades = normalizeOptimizerMinimumTrades(minimumTrades);
@@ -517,6 +538,7 @@ class OptimizerService {
       candles,
       higherTfCandles,
       lowerTfCandles,
+      dataSnapshot,
     });
 
     this.running = true;
@@ -553,6 +575,11 @@ class OptimizerService {
             breakevenConfig,
             executionPolicy,
             executionConfigOverride,
+            validity,
+            dataSnapshot,
+            snapshotStoreDir,
+            simulationContractVersion,
+            timeContract,
             onProgress,
             minimumTrades: normalizedMinimumTrades,
             paramSpecs,
@@ -574,6 +601,10 @@ class OptimizerService {
             breakevenConfig,
             executionPolicy,
             executionConfigOverride,
+            validity,
+            dataSnapshot,
+            simulationContractVersion,
+            timeContract,
             onProgress,
             minimumTrades: normalizedMinimumTrades,
             paramSpecs,
@@ -611,7 +642,19 @@ class OptimizerService {
         bestResult: normalizedResults[0] || null,
         top10: normalizedResults.slice(0, 10),
         allResults: normalizedResults,
+        trialLedgerRows: runState.trials || [],
         completedAt: new Date().toISOString(),
+        validity,
+        dataSnapshot,
+        simulationContract: { version: simulationContractVersion },
+        timeContract,
+        performance: {
+          simulationMs: Date.now() - runStartedAt,
+          totalMs: Date.now() - runStartedAt,
+          candleCount: this._estimateCandleLoad(candles, higherTfCandles, lowerTfCandles),
+          workerCount,
+          peakMemoryEstimateBytes: process.memoryUsage().heapUsed,
+        },
       };
 
       this.lastResult = optimizerResult;
@@ -631,7 +674,7 @@ class OptimizerService {
 
       return optimizerResult;
     } catch (err) {
-      if (workerCount > 1 && WorkerThread) {
+      if (workerCount > 1 && researchWorkerPoolService.isAvailable()) {
         console.warn(`[Optimizer] Parallel worker run failed, falling back to sequential mode: ${err.message}`);
         this.activeWorkers = [];
         this.activeWorkerCount = 1;
@@ -659,6 +702,10 @@ class OptimizerService {
           breakevenConfig,
           executionPolicy,
           executionConfigOverride,
+          validity,
+          dataSnapshot,
+          simulationContractVersion,
+          timeContract,
           onProgress,
           minimumTrades: normalizedMinimumTrades,
           paramSpecs,
@@ -696,7 +743,20 @@ class OptimizerService {
           bestResult: normalizedResults[0] || null,
           top10: normalizedResults.slice(0, 10),
           allResults: normalizedResults,
+          trialLedgerRows: sequentialState.trials || [],
           completedAt: new Date().toISOString(),
+          validity,
+          dataSnapshot,
+          simulationContract: { version: simulationContractVersion },
+          timeContract,
+          performance: {
+            simulationMs: Date.now() - runStartedAt,
+            totalMs: Date.now() - runStartedAt,
+            candleCount: this._estimateCandleLoad(candles, higherTfCandles, lowerTfCandles),
+            workerCount: 1,
+            parallelFallbackUsed: true,
+            peakMemoryEstimateBytes: process.memoryUsage().heapUsed,
+          },
         };
 
         this.lastResult = optimizerResult;
@@ -733,7 +793,8 @@ class OptimizerService {
 
     for (const worker of this.activeWorkers) {
       try {
-        worker.postMessage({ type: 'stop' });
+        if (typeof worker.cancel === 'function') worker.cancel();
+        else if (typeof worker.postMessage === 'function') worker.postMessage({ type: 'stop' });
       } catch (err) {
         // Ignore stop races against worker teardown.
       }

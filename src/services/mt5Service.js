@@ -10,6 +10,77 @@ const readline = require('readline');
 const dotenv = require('dotenv');
 const symbolResolver = require('./symbolResolver');
 const { createSymbolResolver } = symbolResolver;
+const { buildTradeAccountFields } = require('../utils/tradeAccountIdentity');
+const { BROKER_QUERY_CONTRACT, summarizeBrokerDealRows } = require('../utils/brokerSettlementContract');
+const closeOwnership = require('../utils/closeOwnershipContract');
+
+const COMMAND_TIMEOUT_MS = 30000;
+const ORDER_FINALITY_CONTRACT = 'mt5_exact_close_order_finality_v1';
+const ORDER_STATE_NAMES = ['STARTED', 'PLACED', 'CANCELED', 'PARTIAL', 'FILLED',
+  'REJECTED', 'EXPIRED', 'REQUEST_ADD', 'REQUEST_MODIFY', 'REQUEST_CANCEL'];
+const TERMINAL_ORDER_STATES = new Set(['CANCELED', 'FILLED', 'REJECTED', 'EXPIRED']);
+
+function orderFinalityError(code) {
+  // This describes this read-only query, NOT the outcome of an earlier send.
+  return Object.assign(new Error(code), { code, readOnly: true, terminal: false });
+}
+
+function freezeOrderFinalityOwnership(proof) {
+  try {
+    closeOwnership.positionFromProof(proof, proof?.positionId);
+    if (!closeOwnership.validTicket(proof.account.login) || typeof proof.account.login !== 'string'
+      || typeof proof.account.server !== 'string' || !proof.account.server.trim()
+      || ![0, 1, 2].includes(proof.account.tradeMode)
+      || !['BUY', 'SELL'].includes(proof.type) || typeof proof.symbol !== 'string' || !proof.symbol.trim()
+      || typeof proof.volume !== 'number' || !Number.isFinite(proof.volume) || proof.volume <= 0) {
+      throw new Error('invalid');
+    }
+    return Object.freeze({ version: proof.version, accountKey: proof.accountKey,
+      account: Object.freeze({ login: proof.account.login, server: proof.account.server,
+        tradeMode: proof.account.tradeMode }),
+      positionId: proof.positionId, symbol: proof.symbol, type: proof.type, volume: proof.volume,
+      magic: proof.magic ?? null, comment: proof.comment ?? null });
+  } catch (_) {
+    throw orderFinalityError('ORDER_FINALITY_OWNERSHIP_REQUIRED');
+  }
+}
+
+function verifyOrderFinalityAccount(account, proof) {
+  if (!account || account.isHedging !== true || (account.marginMode ?? account.margin_mode) !== 2
+      || buildTradeAccountFields(account).accountKey !== proof.accountKey) {
+    throw orderFinalityError('ORDER_FINALITY_ACCOUNT_MISMATCH');
+  }
+}
+
+function verifyOrderFinalityReceipt(receipt, orderId, proof) {
+  const fail = () => { throw orderFinalityError('ORDER_FINALITY_RECEIPT_INVALID'); };
+  if (!receipt || receipt.version !== ORDER_FINALITY_CONTRACT || receipt.orderId !== orderId
+      || receipt.positionId !== proof.positionId || receipt.symbol !== proof.symbol
+      || receipt.accountKey !== proof.accountKey || receipt.accountVerified !== true
+      || receipt.hedgingVerified !== true || receipt.activeQueryComplete !== true
+      || receipt.historyQueryComplete !== true) fail();
+  const side = proof.type === 'BUY' ? 'SELL' : 'BUY';
+  for (const rows of [receipt.activeBefore, receipt.history, receipt.activeAfter]) {
+    if (!Array.isArray(rows) || rows.length > 1) fail();
+    for (const row of rows) {
+      if (!row || row.orderId !== orderId || row.positionId !== proof.positionId
+        || row.symbol !== proof.symbol || row.type !== side || !Number.isInteger(row.state)
+        || row.stateName !== (ORDER_STATE_NAMES[row.state] || 'UNKNOWN')
+        || typeof row.volumeInitial !== 'number' || !Number.isFinite(row.volumeInitial) || row.volumeInitial <= 0
+        || typeof row.volumeCurrent !== 'number' || !Number.isFinite(row.volumeCurrent) || row.volumeCurrent < 0
+        || row.volumeCurrent > row.volumeInitial + Math.max(1e-8, row.volumeInitial * 1e-8)
+        || (row.stateName === 'FILLED' && row.volumeCurrent > 1e-8)) fail();
+    }
+  }
+  const active = receipt.activeBefore.length > 0 || receipt.activeAfter.length > 0;
+  const historical = receipt.history[0];
+  const terminal = !active && !!historical && TERMINAL_ORDER_STATES.has(historical.stateName);
+  const reasonCode = active ? 'ORDER_FINALITY_ACTIVE_ORDER_PRESENT'
+    : !historical ? 'ORDER_FINALITY_ORDER_NOT_FOUND'
+      : terminal ? null : 'ORDER_FINALITY_HISTORY_NOT_TERMINAL';
+  if (receipt.terminal !== terminal || receipt.reasonCode !== reasonCode) fail();
+  return receipt;
+}
 
 const ACCOUNT_MODE_NAMES = {
   0: 'DEMO',
@@ -132,8 +203,30 @@ class MT5Service {
     this.ready = false;
     this.connecting = false;
     this._pendingRequests = new Map();
+    this._symbolResolutionPromises = new Map();
     this._requestId = 0;
     this._rl = null;
+    const entryDealAttemptsSetting = options.entryDealRetryAttempts
+      ?? process.env[`${this.envPrefix}_ENTRY_DEAL_RETRY_ATTEMPTS`]
+      ?? process.env.MT5_ENTRY_DEAL_RETRY_ATTEMPTS;
+    const entryDealDelaySetting = options.entryDealRetryDelayMs
+      ?? process.env[`${this.envPrefix}_ENTRY_DEAL_RETRY_DELAY_MS`]
+      ?? process.env.MT5_ENTRY_DEAL_RETRY_DELAY_MS;
+    const configuredEntryDealAttempts = String(entryDealAttemptsSetting ?? '').trim() === ''
+      ? Number.NaN
+      : Number(entryDealAttemptsSetting);
+    const configuredEntryDealDelayMs = String(entryDealDelaySetting ?? '').trim() === ''
+      ? Number.NaN
+      : Number(entryDealDelaySetting);
+    this.entryDealRetryAttempts = Number.isInteger(configuredEntryDealAttempts)
+      ? Math.max(1, Math.min(20, configuredEntryDealAttempts))
+      : 10;
+    this.entryDealRetryDelayMs = Number.isFinite(configuredEntryDealDelayMs)
+      ? Math.max(0, Math.min(2000, configuredEntryDealDelayMs))
+      : 250;
+    this._wait = typeof options.wait === 'function'
+      ? options.wait
+      : (delayMs) => new Promise((resolve) => setTimeout(resolve, delayMs));
   }
 
   /**
@@ -637,7 +730,11 @@ class MT5Service {
 
         // Reject all pending requests
         for (const [id, pending] of this._pendingRequests) {
-          pending.reject(new Error('MT5 bridge process exited'));
+          const error = new Error('MT5 bridge process exited');
+          error.code = 'MT5_BRIDGE_EXITED';
+          error.method = pending.method || null;
+          error.details = { scope: this.scope, method: error.method, exitCode: code };
+          pending.reject(error);
         }
         this._pendingRequests.clear();
       });
@@ -662,7 +759,9 @@ class MT5Service {
       }
 
       const id = String(++this._requestId);
-      const command = JSON.stringify({ id, method, params }) + '\n';
+      const deadline = Date.now() + COMMAND_TIMEOUT_MS;
+      const payload = method === 'placeOrder' ? { ...params, expiresAtMs: deadline } : params;
+      const command = JSON.stringify({ id, method, params: payload }) + '\n';
 
       this._pendingRequests.set(id, { method, resolve, reject });
 
@@ -673,7 +772,7 @@ class MT5Service {
           const error = new Error(`MT5 ${this.scope} command timed out: ${method}`);
           error.code = 'MT5_COMMAND_TIMEOUT';
           error.method = method;
-          error.timeoutMs = 30000;
+          error.timeoutMs = COMMAND_TIMEOUT_MS;
           error.details = {
             scope: this.scope,
             method,
@@ -681,7 +780,7 @@ class MT5Service {
           };
           reject(error);
         }
-      }, 30000);
+      }, COMMAND_TIMEOUT_MS);
 
       // Wrap resolve/reject to clear timeout
       const origResolve = this._pendingRequests.get(id).resolve;
@@ -692,7 +791,20 @@ class MT5Service {
         reject: (err) => { clearTimeout(timeout); origReject(err); },
       });
 
-      this.process.stdin.write(command);
+      try {
+        this.process.stdin.write(command);
+      } catch (writeError) {
+        clearTimeout(timeout);
+        this._pendingRequests.delete(id);
+        writeError.code = writeError.code || 'MT5_BRIDGE_WRITE_FAILED';
+        writeError.method = method;
+        writeError.details = {
+          ...(writeError.details || {}),
+          scope: this.scope,
+          method,
+        };
+        reject(writeError);
+      }
     });
   }
 
@@ -840,6 +952,55 @@ class MT5Service {
     return mode.isDemo || mode.isContest;
   }
 
+  normalizeAccountMarginMode(accountInfo = {}) {
+    const nested = accountInfo && typeof accountInfo.accountInfo === 'object'
+      ? accountInfo.accountInfo
+      : {};
+    const rawName = accountInfo.marginModeName
+      ?? accountInfo.margin_mode_name
+      ?? nested.marginModeName
+      ?? nested.margin_mode_name
+      ?? null;
+    const rawValue = accountInfo.marginMode
+      ?? accountInfo.margin_mode
+      ?? nested.marginMode
+      ?? nested.margin_mode
+      ?? null;
+    const normalizedName = String(rawName || '').trim().toUpperCase();
+    const numeric = Number(rawValue);
+    if (normalizedName.includes('HEDGING') || numeric === 2) {
+      return { marginMode: Number.isFinite(numeric) ? numeric : 2, marginModeName: 'RETAIL_HEDGING', isHedging: true };
+    }
+    if (normalizedName.includes('NETTING') || numeric === 0) {
+      return { marginMode: Number.isFinite(numeric) ? numeric : 0, marginModeName: 'RETAIL_NETTING', isHedging: false };
+    }
+    if (normalizedName.includes('EXCHANGE') || numeric === 1) {
+      return { marginMode: Number.isFinite(numeric) ? numeric : 1, marginModeName: 'EXCHANGE', isHedging: false };
+    }
+    return { marginMode: rawValue ?? null, marginModeName: normalizedName || 'UNKNOWN', isHedging: false };
+  }
+
+  ensureLiveHedgingAccount(accountInfo = {}) {
+    const marginMode = this.normalizeAccountMarginMode(accountInfo);
+    // Require the bridge's explicit attestation as well as a recognized MT5
+    // margin mode. An older/partial bridge response is an unknown isolation
+    // state and must not be treated as safe for automated live execution.
+    if (accountInfo.isHedging !== true || !marginMode.isHedging) {
+      const error = new Error(
+        `Automated live execution requires MT5 RETAIL_HEDGING isolation. Current margin mode: ${marginMode.marginModeName}`
+      );
+      error.code = 'LIVE_HEDGING_ACCOUNT_REQUIRED';
+      error.codeName = 'LIVE_HEDGING_ACCOUNT_REQUIRED';
+      error.method = 'accountIsolation';
+      error.details = {
+        ...marginMode,
+        bridgeAttestedHedging: accountInfo.isHedging === true,
+      };
+      throw error;
+    }
+    return marginMode;
+  }
+
   ensurePaperTradingAccount(accountInfo = {}) {
     const mode = this.getAccountModeName(accountInfo);
     if (!this.isDemoLikeAccount(accountInfo)) {
@@ -867,16 +1028,30 @@ class MT5Service {
     }
 
     this.ensureLiveAccountReady(accountInfo);
+    this.ensureLiveHedgingAccount(accountInfo);
   }
 
-  async getPositions() {
+  async getPositions(options = {}) {
     this._ensureConnected();
+    if (options.positionId != null) {
+      if (!closeOwnership.validTicket(options.positionId)) closeOwnership.reject('CLOSE_OWNERSHIP_POSITION_ID_INVALID');
+      return await this._sendCommand('getPositions', { positionId: String(options.positionId) });
+    }
+    if (options.requireComplete === true) return await this._sendCommand('getPositions', { requireComplete: true });
     return await this._sendCommand('getPositions');
   }
 
-  async getOrders() {
+  async getOrders(options = {}) {
     this._ensureConnected();
+    if (options.requireComplete === true) return await this._sendCommand('getOrders', { requireComplete: true });
     return await this._sendCommand('getOrders');
+  }
+
+  async cancelOrder(orderId, { entryAuthorization, accountInfo } = {}) {
+    this._ensureConnected();
+    return await this._sendCommand('cancelOrder', { orderId: String(orderId),
+      ...(entryAuthorization ? { entryAuthorization: this._entryAuthorizationForCurrentAccount(entryAuthorization, accountInfo) } : {}),
+    });
   }
 
   /**
@@ -890,7 +1065,63 @@ class MT5Service {
     return this.symbolResolver.resolveForBroker(symbol);
   }
 
-  async preflightOrder(symbol, type, volume, stopLoss, takeProfit, comment = '') {
+  _buildEntryAuthorization(accountInfo, maxLoss) {
+    const login = String(accountInfo?.login ?? '').trim();
+    const server = String(accountInfo?.server ?? '').trim();
+    const tradeMode = accountInfo?.tradeMode;
+    const marginMode = accountInfo?.marginMode;
+    const currency = accountInfo?.currency;
+    const sessionId = accountInfo?.bridgeSessionId;
+    if (!/^[1-9]\d*$/.test(login) || !server || ![0, 1, 2].includes(tradeMode)
+      || ![0, 1, 2].includes(marginMode) || !/^[A-Z]{3}$/.test(currency || '')
+      || !/^[a-f0-9]{32}$/.test(sessionId || '') || !Number.isFinite(maxLoss) || maxLoss <= 0) {
+      throw Object.assign(new Error('Order requires a current account identity and positive risk budget'), {
+        code: 'ENTRY_AUTHORIZATION_REQUIRED', details: { orderSendAttempted: false },
+      });
+    }
+    return { version: 'mt5_entry_authorization_v1', scope: this.scope,
+      account: { login, server, tradeMode, marginMode, currency, sessionId }, maxLoss };
+  }
+
+  _matchesEntryAccount(authorization, accountInfo, { matchSession = true } = {}) {
+    const actual = this._buildEntryAuthorization(accountInfo, authorization.maxLoss);
+    return authorization.scope === this.scope && Object.keys(actual.account).every(key =>
+      (!matchSession && key === 'sessionId') || actual.account[key] === authorization.account?.[key]);
+  }
+
+  _entryAuthorizationForCurrentAccount(authorization, accountInfo) {
+    if (!this._matchesEntryAccount(authorization, accountInfo, { matchSession: false })) {
+      throw Object.assign(new Error('Entry account changed before reconciliation'), { code: 'ENTRY_ACCOUNT_MISMATCH' });
+    }
+    return { ...authorization, account: { ...authorization.account, sessionId: accountInfo.bridgeSessionId } };
+  }
+
+  async getEntryOrderFinality(orderId, authorization, accountInfo) {
+    this._ensureConnected();
+    return await this._sendCommand('getEntryOrderFinality', {
+      orderId: String(orderId),
+      entryAuthorization: this._entryAuthorizationForCurrentAccount(authorization, accountInfo),
+    });
+  }
+
+  async findHistoricalPaperEntryOrder(authorization, accountInfo, from, to) {
+    this._ensureConnected();
+    const result = await this._sendCommand('findHistoricalPaperEntryOrder', {
+      entryAuthorization: this._entryAuthorizationForCurrentAccount(authorization, accountInfo),
+      from: from.toISOString(), to: to.toISOString(),
+    });
+    if (result?.orderId === null) return null;
+    if (!closeOwnership.validTicket(result?.orderId)) throw orderFinalityError('ENTRY_ORDER_HISTORY_UNAVAILABLE');
+    return String(result.orderId);
+  }
+
+  async verifyEntryProtection(positionId, filledVolume, authorization, accountInfo) {
+    this._ensureConnected();
+    const current = this._entryAuthorizationForCurrentAccount(authorization, accountInfo);
+    return await this._sendCommand('verifyEntryProtection', { positionId: String(positionId), filledVolume, entryAuthorization: current });
+  }
+
+  async preflightOrder(symbol, type, volume, stopLoss, takeProfit, comment = '', { accountInfo, maxLoss } = {}) {
     this._ensureConnected();
     const broker = this._resolveSymbol(symbol);
     return await this._sendCommand('preflightOrder', {
@@ -900,6 +1131,7 @@ class MT5Service {
       sl: stopLoss,
       tp: takeProfit,
       comment: comment || `QM-${type}-${symbol}`,
+      ...(accountInfo ? { entryAuthorization: this._buildEntryAuthorization(accountInfo, maxLoss) } : {}),
     });
   }
 
@@ -912,32 +1144,274 @@ class MT5Service {
    * @param {number} takeProfit - Take profit price
    * @param {string} comment - Order comment
    */
-  async placeOrder(symbol, type, volume, stopLoss, takeProfit, comment = '') {
+  async placeOrder(symbol, type, volume, stopLoss, takeProfit, comment = '', { accountInfo, preflight } = {}) {
     this._ensureConnected();
     const broker = this._resolveSymbol(symbol);
 
-    const result = await this._sendCommand('placeOrder', {
-      symbol: broker,
-      type,
-      volume,
-      sl: stopLoss,
-      tp: takeProfit,
-      comment: comment || `QM-${type}-${symbol}`,
-    });
+    const authorization = preflight?.entryAuthorization;
+    const request = authorization?.request;
+    const brokerComment = comment || `QM-${type}-${symbol}`;
+    if (preflight?.allowed !== true || !request || !['BUY', 'SELL'].includes(type)
+      || request.symbol !== broker || request.type !== (type === 'BUY' ? 0 : 1)
+      || request.comment !== brokerComment || request.volume !== volume
+      || request.sl !== stopLoss || request.tp !== takeProfit
+      || !this._matchesEntryAccount(authorization, accountInfo)) {
+      throw Object.assign(new Error('Order does not match the approved entry preflight'), {
+        code: 'ENTRY_AUTHORIZATION_REQUIRED', details: { orderSendAttempted: false },
+      });
+    }
+    let result = null;
+    try {
+      result = await this._sendCommand('placeOrder', {
+        symbol: broker,
+        type,
+        volume,
+        sl: stopLoss,
+        tp: takeProfit,
+        comment: brokerComment,
+        entryAuthorization: authorization,
+      });
+    } catch (error) {
+      if (this.isAmbiguousOrderSubmissionError(error)) {
+        error.executionOutcome = 'AMBIGUOUS';
+        error.outcomeCertainty = 'UNKNOWN';
+      }
+      throw error;
+    }
 
+    let reconciledResult = null;
+    try {
+      reconciledResult = await this._reconcilePlacedOrderEntryDeal(result, authorization);
+      const filledVolume = Number(reconciledResult.entryDeal?.volume);
+      let entryProtection = null;
+      if (reconciledResult.positionId && filledVolume > 0 && Number(result.retcode) === 10009) {
+        try {
+          entryProtection = await this.verifyEntryProtection(reconciledResult.positionId, filledVolume, authorization, accountInfo);
+        } catch (error) {
+          entryProtection = { passed: false, code: error.code || 'ENTRY_POSITION_PROTECTION_UNVERIFIED' };
+        }
+      }
+      reconciledResult = { ...reconciledResult, entryProtection, entryAuthorization: authorization };
+    } catch (error) {
+      // order_send already returned a broker identity. Preserve it so callers
+      // can quarantine/reconcile rather than treating a local follow-up failure
+      // as a definite rejection.
+      error.method = error.method || 'placeOrder';
+      error.executionOutcome = 'SUBMITTED_RECONCILIATION_PENDING';
+      error.outcomeCertainty = 'BROKER_ACCEPTED';
+      error.orderResult = { ...result, entryAuthorization: authorization };
+      throw error;
+    }
     console.log(`${this._logPrefix()} Order placed: ${type} ${volume} ${symbol}${broker !== symbol ? ` (broker: ${broker})` : ''} | SL: ${stopLoss} TP: ${takeProfit}`);
-    return result;
+    return reconciledResult;
+  }
+
+  isAmbiguousOrderSubmissionError(error = null) {
+    if (!error) return false;
+    if (error.executionOutcome === 'AMBIGUOUS' || error.code === 'ENTRY_SUBMISSION_OUTCOME_UNKNOWN') return true;
+    if (error.details?.orderSendAttempted === false) return false;
+    const code = String(error.code || '').toUpperCase();
+    const message = String(error.message || '');
+    const method = error.method || error.details?.method || null;
+    const transportCodes = new Set([
+      'MT5_COMMAND_TIMEOUT',
+      'MT5_BRIDGE_EXITED',
+      'MT5_BRIDGE_WRITE_FAILED',
+      'EPIPE',
+      'ECONNRESET',
+    ]);
+    return method === 'placeOrder'
+      && (transportCodes.has(code) || /timed out|bridge process exited|broken pipe|stdout|transport/i.test(message));
+  }
+
+  _hasUsableEntryDeal(deal = null) {
+    return Boolean(deal && Number.isFinite(Number(deal.price)) && Number(deal.price) > 0);
+  }
+
+  _summarizeEntryDeals(deals = [], priceDigits = null) {
+    const entryDeals = this.sortDealsByTime(deals).filter((deal) => this._isEntryDeal(deal));
+    if (entryDeals.length === 0) return null;
+
+    const lastDeal = entryDeals[entryDeals.length - 1];
+    const totalVolume = entryDeals.reduce((sum, deal) => sum + (Number(deal.volume) || 0), 0);
+    const weightedPrice = totalVolume > 0
+      ? entryDeals.reduce((sum, deal) => (
+        sum + ((Number(deal.price) || 0) * (Number(deal.volume) || 0))
+      ), 0) / totalVolume
+      : Number(lastDeal.price);
+
+    if (!Number.isFinite(weightedPrice) || weightedPrice <= 0) return null;
+    // Normalize weighted floating-point accumulation to the broker's declared
+    // price digits. Older bridges do not return digits, so retain a conservative
+    // ten-decimal fallback that only removes binary noise.
+    const parsedPriceDigits = Number(priceDigits);
+    const normalizationDigits = Number.isInteger(parsedPriceDigits)
+      ? Math.max(0, Math.min(10, parsedPriceDigits))
+      : 10;
+    const normalizedWeightedPrice = Number(weightedPrice.toFixed(normalizationDigits));
+    return {
+      ...lastDeal,
+      price: normalizedWeightedPrice,
+      volume: totalVolume || Number(lastDeal.volume) || 0,
+      time: entryDeals[0].time || lastDeal.time || null,
+      commission: entryDeals.reduce((sum, deal) => sum + (Number(deal.commission) || 0), 0),
+      swap: entryDeals.reduce((sum, deal) => sum + (Number(deal.swap) || 0), 0),
+      fee: entryDeals.reduce((sum, deal) => sum + (Number(deal.fee) || 0), 0),
+      componentDealIds: entryDeals.map((deal) => deal.id).filter(Boolean),
+    };
+  }
+
+  async _reconcilePlacedOrderEntryDeal(result = {}, authorization = null) {
+    const bridgeEntryDeal = Array.isArray(result.entryDeals) && result.entryDeals.length > 0
+      ? this._summarizeEntryDeals(result.entryDeals, result.symbolDigits)
+      : result.entryDeal;
+    if (this._hasUsableEntryDeal(bridgeEntryDeal)) {
+      return {
+        ...result,
+        positionId: bridgeEntryDeal.positionId || result.positionId || null,
+        dealId: bridgeEntryDeal.id || result.dealId || null,
+        entryDeal: bridgeEntryDeal,
+        entryReconciliationPending: false,
+        entryReconciliation: {
+          status: 'CONFIRMED',
+          source: 'BRIDGE',
+          attempts: 0,
+          code: null,
+        },
+      };
+    }
+
+    const orderId = result.orderId && String(result.orderId) !== '0' ? String(result.orderId) : null;
+    const positionId = result.positionId && String(result.positionId) !== '0'
+      ? String(result.positionId)
+      : null;
+    const lookupErrors = [];
+
+    for (let attempt = 1; attempt <= this.entryDealRetryAttempts; attempt += 1) {
+      if (this.entryDealRetryDelayMs > 0) {
+        await this._wait(this.entryDealRetryDelayMs);
+      }
+
+      const exactLookups = [];
+      if (orderId) {
+        exactLookups.push({
+          source: 'ORDER_DEALS',
+          load: () => this.getDealsByOrder(orderId),
+        });
+      }
+      if (positionId) {
+        exactLookups.push({
+          source: 'POSITION_DEALS',
+          load: () => this.getDealsByPosition(positionId),
+        });
+      }
+
+      for (const lookup of exactLookups) {
+        try {
+          if (authorization && !this._matchesEntryAccount(authorization, await this.getAccountInfo())) break;
+          const deals = await lookup.load();
+          if (authorization && !this._matchesEntryAccount(authorization, await this.getAccountInfo())) break;
+          const exactDeals = authorization ? deals.filter(deal => String(deal.orderId) === orderId
+            && deal.symbol === authorization.request.symbol && deal.magic === 202400
+            && deal.comment === authorization.request.comment && deal.entryName === 'IN'
+            && (deal.type ?? (deal.typeName === 'BUY' ? 0 : deal.typeName === 'SELL' ? 1 : null)) === authorization.request.type) : deals;
+          if (authorization && (new Set(exactDeals.map(deal => String(deal.positionId))).size > 1
+            || new Set(exactDeals.map(deal => String(deal.id))).size !== exactDeals.length)) continue;
+          const entryDeal = this._summarizeEntryDeals(exactDeals, result.symbolDigits);
+          if (this._hasUsableEntryDeal(entryDeal)) {
+            return {
+              ...result,
+              positionId: entryDeal.positionId || positionId || result.positionId || null,
+              dealId: entryDeal.id || result.dealId || null,
+              entryDeal,
+              entryReconciliationPending: false,
+              entryReconciliation: {
+                status: 'CONFIRMED',
+                source: lookup.source,
+                attempts: attempt,
+                code: null,
+              },
+            };
+          }
+        } catch (error) {
+          lookupErrors.push({
+            attempt,
+            source: lookup.source,
+            message: error?.message || String(error),
+          });
+        }
+      }
+    }
+
+    return {
+      ...result,
+      entryDeal: null,
+      entryReconciliationPending: true,
+      entryReconciliation: {
+        status: 'PENDING',
+        code: 'ENTRY_DEAL_UNAVAILABLE',
+        attempts: this.entryDealRetryAttempts,
+        orderId,
+        positionId,
+        errors: lookupErrors,
+      },
+    };
   }
 
   /**
    * Close a position
    * @param {string} positionId - MT5 position ID
    */
-  async closePosition(positionId) {
+  async preparePositionClose(position, options = {}) {
     this._ensureConnected();
-    const result = await this._sendCommand('closePosition', { positionId });
-    console.log(`${this._logPrefix()} Position closed: ${positionId}`);
-    return result;
+    try {
+      const before = await this.getAccountInfo();
+      const inventory = await this.getPositions({ positionId: position?.mt5PositionId });
+      const after = await this.getAccountInfo();
+      return closeOwnership.buildCloseOwnershipProof(position, before, inventory, after, options);
+    } catch (error) {
+      if (String(error?.code || '').startsWith('CLOSE_OWNERSHIP')) throw error;
+      closeOwnership.reject('CLOSE_OWNERSHIP_QUERY_UNAVAILABLE');
+    }
+  }
+
+  /** Read-only exact close-order finality. Never resolves a missing order identity,
+   *  proves position closure, or authorizes retry of an earlier unknown send. */
+  async getOrderFinality(orderId, { expectedOwnership } = {}) {
+    if (!closeOwnership.validTicket(orderId)) throw orderFinalityError('ORDER_FINALITY_ORDER_ID_REQUIRED');
+    const proof = freezeOrderFinalityOwnership(expectedOwnership);
+    this._ensureConnected();
+    try {
+      verifyOrderFinalityAccount(await this.getAccountInfo(), proof);
+      const receipt = await this._sendCommand('getOrderFinality', {
+        orderId: String(orderId), expectedOwnership: proof,
+      });
+      verifyOrderFinalityAccount(await this.getAccountInfo(), proof);
+      return verifyOrderFinalityReceipt(receipt, String(orderId), proof);
+    } catch (error) {
+      const code = /^ORDER_FINALITY_[A-Z_]+$/.test(error?.code || '')
+        ? error.code : 'ORDER_FINALITY_QUERY_UNAVAILABLE';
+      throw orderFinalityError(code);
+    }
+  }
+
+  async closePosition(positionId, options = {}) {
+    this._ensureConnected();
+    const params = { positionId };
+    if (Object.prototype.hasOwnProperty.call(options, 'expectedOwnership')) {
+      const local = closeOwnership.positionFromProof(options.expectedOwnership, positionId);
+      params.expectedOwnership = await this.preparePositionClose(local);
+    }
+    try {
+      return await this._sendCommand('closePosition', params);
+    } catch (error) {
+      const definite = error?.details?.orderSendAttempted === false;
+      error.orderSendAttempted = !definite;
+      error.outcomeCertainty = definite ? 'DEFINITE_NOT_SUBMITTED'
+        : error?.details?.closeOutcome === 'DEFINITE_REJECTED' && Number.isInteger(error.code)
+          ? 'DEFINITE_REJECTED' : 'AMBIGUOUS';
+      throw error;
+    }
   }
 
   /**
@@ -946,13 +1420,25 @@ class MT5Service {
    * @param {number} stopLoss - New stop loss
    * @param {number} takeProfit - New take profit
    */
-  async modifyPosition(positionId, stopLoss, takeProfit) {
+  async modifyPosition(positionId, stopLoss, takeProfit, { position } = {}) {
     this._ensureConnected();
-    return await this._sendCommand('modifyPosition', {
-      positionId,
-      sl: stopLoss,
-      tp: takeProfit,
-    });
+    if (!position || !closeOwnership.validTicket(positionId) || String(position.mt5PositionId) !== String(positionId)) {
+      closeOwnership.reject('MODIFY_OWNERSHIP_REQUIRED');
+    }
+    const levels = {};
+    for (const [key, value] of [['sl', stopLoss], ['tp', takeProfit]]) {
+      if (value == null) continue;
+      if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) {
+        closeOwnership.reject('MODIFY_PROTECTIVE_LEVEL_INVALID');
+      }
+      levels[key] = value;
+    }
+    if (Object.keys(levels).length === 0) closeOwnership.reject('MODIFY_PROTECTIVE_LEVEL_REQUIRED');
+    const expectedOwnership = await this.preparePositionClose({
+      ...position,
+      brokerSymbol: position.brokerSymbol || position.resolvedBrokerSymbol || this._resolveSymbol(position.symbol),
+    }, { forModification: true });
+    return await this._sendCommand('modifyPosition', { positionId: String(positionId), ...levels, expectedOwnership });
   }
 
   /**
@@ -961,14 +1447,24 @@ class MT5Service {
    * @param {number} volume - Volume (lots) to close. Must be less than the
    *                         position's current volume and >= minLot.
    */
-  async partialClosePosition(positionId, volume) {
+  async partialClosePosition(positionId, volume, options = {}) {
     this._ensureConnected();
-    const result = await this._sendCommand('partialClosePosition', {
-      positionId,
-      volume,
-    });
-    console.log(`${this._logPrefix()} Partial close: ${positionId} volume=${volume}`);
-    return result;
+    const params = { positionId, volume };
+    if (Object.prototype.hasOwnProperty.call(options, 'expectedOwnership')) {
+      const local = closeOwnership.positionFromProof(options.expectedOwnership, positionId);
+      if (typeof volume !== 'number' || !Number.isFinite(volume) || volume <= 0 || volume >= local.lotSize) {
+        closeOwnership.reject('CLOSE_OWNERSHIP_PARTIAL_VOLUME_INVALID');
+      }
+      params.expectedOwnership = await this.preparePositionClose(local);
+    }
+    try {
+      return await this._sendCommand('partialClosePosition', params);
+    } catch (error) {
+      const definite = error?.details?.orderSendAttempted === false;
+      error.orderSendAttempted = !definite;
+      error.outcomeCertainty = definite ? 'DEFINITE_NOT_SUBMITTED' : 'AMBIGUOUS';
+      throw error;
+    }
   }
 
   /**
@@ -977,16 +1473,37 @@ class MT5Service {
    * @param {string} timeframe - e.g. '1h', '4h', '1d'
    * @param {Date} startTime - Start date
    * @param {number} limit - Number of candles
+   * @param {Date|null} endTime - Optional end date
+   * @param {object} options - Optional positional query settings
+   * @param {number} options.startPosition - MT5 bar position; 1 starts at the latest closed bar
+   * @param {boolean} options.closedOnly - Require MT5-confirmed closed bars only
    */
-  async getCandles(symbol, timeframe, startTime, limit = 500, endTime = null) {
+  async getCandles(symbol, timeframe, startTime, limit = 500, endTime = null, options = {}) {
     this._ensureConnected();
-    return await this._sendCommand('getCandles', {
+    const params = {
       symbol: this._resolveSymbol(symbol),
       timeframe,
       startTime: startTime instanceof Date ? startTime.toISOString() : startTime,
       endTime: endTime instanceof Date ? endTime.toISOString() : endTime,
       limit,
-    });
+    };
+
+    if (options.startPosition !== undefined) {
+      const startPosition = Number(options.startPosition);
+      if (!Number.isInteger(startPosition) || startPosition < 0) {
+        throw new Error('Candle startPosition must be a non-negative integer');
+      }
+      params.startPosition = startPosition;
+    }
+
+    if (options.closedOnly !== undefined) {
+      if (typeof options.closedOnly !== 'boolean') {
+        throw new Error('Candle closedOnly must be a boolean');
+      }
+      params.closedOnly = options.closedOnly;
+    }
+
+    return await this._sendCommand('getCandles', params);
   }
 
   /**
@@ -1011,6 +1528,20 @@ class MT5Service {
   async getSymbolInfo(symbol) {
     this._ensureConnected();
     return await this._sendCommand('getSymbolInfo', { symbol });
+  }
+
+  async ensureSymbolResolved(symbol) {
+    this._ensureConnected();
+    const candidates = this.symbolResolver.getCandidates(symbol);
+    const current = this.symbolResolver.getResolution(symbol);
+    if (current.status === 'ok' || candidates.length <= 1) return current;
+    if (this._symbolResolutionPromises.has(symbol)) return this._symbolResolutionPromises.get(symbol);
+
+    const resolution = this.symbolResolver.discover(symbol, this).finally(() => {
+      this._symbolResolutionPromises.delete(symbol);
+    });
+    this._symbolResolutionPromises.set(symbol, resolution);
+    return resolution;
   }
 
   async getResolvedSymbolInfo(symbol) {
@@ -1113,7 +1644,9 @@ class MT5Service {
       entryPrice: this._sumWeightedPrice(entryDeals),
       exitPrice: this._sumWeightedPrice(exitDeals),
       entryTime: entryDeals[0]?.time || orderedDeals[0]?.time || null,
+      entryTimeDomain: entryDeals[0]?.timeDomain || orderedDeals[0]?.timeDomain || null,
       exitTime: lastExitDeal?.time || null,
+      exitTimeDomain: lastExitDeal?.timeDomain || null,
       positionId: lastExitDeal?.positionId || entryDeals[0]?.positionId || orderedDeals[0]?.positionId || null,
       entryVolume: entryDeals.reduce((sum, deal) => sum + (Number(deal.volume) || 0), 0),
       exitVolume: exitDeals.reduce((sum, deal) => sum + (Number(deal.volume) || 0), 0),
@@ -1127,8 +1660,34 @@ class MT5Service {
   }
 
   async getPositionDealSummary(positionId, startTime = null, endTime = null) {
+    // Bind the exact-position query to the same runtime account on both sides.
+    // Do not read configuration credentials or infer provenance from a deal ID.
+    const before = await this.getAccountInfo();
+    const beforeIdentity = buildTradeAccountFields(before, { scope: this.scope });
+    const identityError = (code) => Object.assign(new Error(code), { code });
+    if (!beforeIdentity.accountKey || beforeIdentity.accountMode === 'UNKNOWN') {
+      throw identityError('BROKER_SETTLEMENT_ACCOUNT_UNVERIFIED');
+    }
     const deals = await this.getDealsByPosition(positionId, startTime, endTime);
-    return this.summarizePositionDeals(deals);
+    const after = await this.getAccountInfo();
+    const afterIdentity = buildTradeAccountFields(after, { scope: this.scope });
+    if (beforeIdentity.accountKey !== afterIdentity.accountKey) {
+      throw identityError('BROKER_SETTLEMENT_ACCOUNT_CHANGED');
+    }
+    const validated = summarizeBrokerDealRows(deals, { positionId });
+    if (!validated.passed) throw identityError(validated.reasonCode);
+    return {
+      ...validated.summary,
+      queryReceipt: {
+        version: BROKER_QUERY_CONTRACT,
+        positionId: String(positionId),
+        accountKey: beforeIdentity.accountKey,
+        accountVerified: true,
+        hedgingVerified: before.isHedging === true && after.isHedging === true
+          && this.normalizeAccountMarginMode(before).isHedging
+          && this.normalizeAccountMarginMode(after).isHedging,
+      },
+    };
   }
 
   isOrderAllowed(preflight = {}) {

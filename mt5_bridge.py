@@ -7,6 +7,9 @@ import sys
 import json
 import traceback
 import os
+import math
+import hashlib
+import secrets
 from datetime import datetime, timedelta, timezone
 
 try:
@@ -18,6 +21,9 @@ except ImportError:
         "error": "MetaTrader5 package not installed. Run: pip install MetaTrader5"
     }), flush=True)
     sys.exit(1)
+
+
+entry_session_id = secrets.token_hex(16)
 
 
 def get_filling_mode(symbol):
@@ -55,6 +61,22 @@ TIMEFRAME_MAP = {
     "1mn": mt5.TIMEFRAME_MN1,
 }
 
+TIMEFRAME_ALIASES = {
+    "M1": "1m",
+    "M5": "5m",
+    "M15": "15m",
+    "M30": "30m",
+    "H1": "1h",
+    "H2": "2h",
+    "H4": "4h",
+    "H6": "6h",
+    "H8": "8h",
+    "H12": "12h",
+    "D1": "1d",
+    "W1": "1w",
+    "MN1": "1mn",
+}
+
 TIMEFRAME_TO_SECONDS = {
     "1m": 60,
     "5m": 5 * 60,
@@ -75,7 +97,8 @@ TIMEFRAME_TO_SECONDS = {
 # and stitch the series back together so intraday backtests remain stable.
 CHUNKED_RANGE_DAYS_BY_TIMEFRAME = {
     "1m": 30,
-    "5m": 90,
+    "5m": 30,
+    "15m": 180,
 }
 
 try:
@@ -87,6 +110,12 @@ ACCOUNT_TRADE_MODE_NAMES = {
     getattr(mt5, "ACCOUNT_TRADE_MODE_DEMO", 0): "DEMO",
     getattr(mt5, "ACCOUNT_TRADE_MODE_CONTEST", 1): "CONTEST",
     getattr(mt5, "ACCOUNT_TRADE_MODE_REAL", 2): "REAL",
+}
+
+ACCOUNT_MARGIN_MODE_NAMES = {
+    getattr(mt5, "ACCOUNT_MARGIN_MODE_RETAIL_NETTING", 0): "RETAIL_NETTING",
+    getattr(mt5, "ACCOUNT_MARGIN_MODE_EXCHANGE", 1): "EXCHANGE",
+    getattr(mt5, "ACCOUNT_MARGIN_MODE_RETAIL_HEDGING", 2): "RETAIL_HEDGING",
 }
 
 SYMBOL_TRADE_MODE_NAMES = {
@@ -171,6 +200,18 @@ DEAL_TYPE_NAMES = {
     getattr(mt5, "DEAL_TYPE_SELL_CANCELED", 14): "SELL_CANCELED",
 }
 
+ORDER_TYPE_NAMES = {
+    getattr(mt5, "ORDER_TYPE_BUY", 0): "BUY",
+    getattr(mt5, "ORDER_TYPE_SELL", 1): "SELL",
+    getattr(mt5, "ORDER_TYPE_BUY_LIMIT", 2): "BUY_LIMIT",
+    getattr(mt5, "ORDER_TYPE_SELL_LIMIT", 3): "SELL_LIMIT",
+    getattr(mt5, "ORDER_TYPE_BUY_STOP", 4): "BUY_STOP",
+    getattr(mt5, "ORDER_TYPE_SELL_STOP", 5): "SELL_STOP",
+    getattr(mt5, "ORDER_TYPE_BUY_STOP_LIMIT", 6): "BUY_STOP_LIMIT",
+    getattr(mt5, "ORDER_TYPE_SELL_STOP_LIMIT", 7): "SELL_STOP_LIMIT",
+    getattr(mt5, "ORDER_TYPE_CLOSE_BY", 8): "CLOSE_BY",
+}
+
 
 def parse_datetime(value, default_value):
     if not value:
@@ -185,6 +226,18 @@ def parse_datetime(value, default_value):
             return default_value
 
 
+def normalize_timeframe_key(value):
+    raw = str(value or "1h").strip()
+    if not raw:
+        return "1h"
+
+    lowered = raw.lower()
+    if lowered in TIMEFRAME_MAP:
+        return lowered
+
+    return TIMEFRAME_ALIASES.get(raw.upper(), lowered)
+
+
 def timeframe_step_delta(timeframe_str):
     seconds = TIMEFRAME_TO_SECONDS.get(timeframe_str)
     return timedelta(seconds=seconds) if seconds else timedelta(minutes=1)
@@ -195,6 +248,54 @@ def should_chunk_range(timeframe_str, dt_from, dt_to):
     if not chunk_days:
         return False
     return (dt_to - dt_from) > timedelta(days=chunk_days)
+
+
+def is_success_last_error(error):
+    """MT5 sometimes returns no rates while last_error is `(1, "Success")`.
+    Treat that as an empty history window, not as a bridge failure.
+    """
+    if not error:
+        return True
+
+    if isinstance(error, (tuple, list)) and len(error) > 0:
+        try:
+            code = int(error[0])
+            if code in (0, 1):
+                return True
+        except (TypeError, ValueError):
+            pass
+
+        if len(error) > 1 and str(error[1]).strip().lower() == "success":
+            return True
+
+    return str(error).strip().lower() == "success"
+
+
+def estimate_range_bar_count(timeframe_str, dt_from, dt_to, requested_limit):
+    timeframe_seconds = TIMEFRAME_TO_SECONDS.get(timeframe_str, 60)
+    seconds = max(0, int((dt_to - dt_from).total_seconds()))
+    estimated = int(seconds / timeframe_seconds) + 10
+    return max(int(requested_limit or 0), estimated, 1)
+
+
+def filter_rates_by_datetime(rates, dt_from, dt_to):
+    if rates is None:
+        return None
+
+    filtered = []
+    for rate in rates:
+        rate_time = datetime.fromtimestamp(int(rate[0]), tz=timezone.utc)
+        if dt_from <= rate_time < dt_to:
+            filtered.append(rate)
+    return filtered
+
+
+def copy_rates_from_range_fallback(symbol, tf, dt_from, dt_to, timeframe_str, limit):
+    fallback_limit = estimate_range_bar_count(timeframe_str, dt_from, dt_to, limit)
+    rates = mt5.copy_rates_from(symbol, tf, dt_to, fallback_limit)
+    if rates is None:
+        return None, mt5.last_error()
+    return filter_rates_by_datetime(rates, dt_from, dt_to), None
 
 
 def copy_rates_range_chunked(symbol, tf, dt_from, dt_to, timeframe_str):
@@ -212,7 +313,11 @@ def copy_rates_range_chunked(symbol, tf, dt_from, dt_to, timeframe_str):
         chunk_end = min(cursor + chunk_delta, dt_to)
         chunk_rates = mt5.copy_rates_range(symbol, tf, cursor, chunk_end)
         if chunk_rates is None:
-            return None, mt5.last_error()
+            error = mt5.last_error()
+            if is_success_last_error(error):
+                cursor = chunk_end + step_delta
+                continue
+            return None, error
 
         if len(chunk_rates) > 0:
             for rate in chunk_rates:
@@ -257,14 +362,16 @@ def serialize_deal(deal):
         "profit": deal.profit,
         "swap": deal.swap,
         "commission": deal.commission,
-        "fee": getattr(deal, "fee", 0.0),
+        "fee": getattr(deal, "fee", None),
+        "magic": getattr(deal, "magic", None),
         "comment": deal.comment,
         "entry": entry,
         "entryName": DEAL_ENTRY_NAMES.get(entry, str(entry) if entry is not None else None),
         "reason": reason,
         "reasonName": DEAL_REASON_NAMES.get(reason, str(reason) if reason is not None else None),
         "time": datetime.fromtimestamp(deal.time, tz=timezone.utc).isoformat(),
-        "timeMsc": getattr(deal, "time_msc", 0),
+        "timeDomain": "MT5_BROKER_EPOCH_RENDERED_LABEL_NOT_VERIFIED_UTC",
+        "timeMsc": getattr(deal, "time_msc", None),
     }
 
 
@@ -481,18 +588,33 @@ def serialize_trade_check(check_result, symbol_info=None, tick=None):
     }
 
 
-def get_order_deals(order_ticket):
-    deals = mt5.history_deals_get(ticket=int(order_ticket))
+class DealHistoryUnavailable(RuntimeError):
+    """A failed broker query is not a successful empty deal inventory."""
+
+
+def query_deal_history(*args, **kwargs):
+    try:
+        deals = mt5.history_deals_get(*args, **kwargs)
+    except Exception:
+        # Native diagnostics may contain private terminal/account information.
+        raise DealHistoryUnavailable("BROKER_DEAL_HISTORY_UNAVAILABLE") from None
+    if deals is None:
+        raise DealHistoryUnavailable("BROKER_DEAL_HISTORY_UNAVAILABLE")
     return sort_deals(deals)
+
+
+def get_order_deals(order_ticket):
+    return query_deal_history(ticket=int(order_ticket))
 
 
 def get_position_deals(position_id):
-    deals = mt5.history_deals_get(position=int(position_id))
-    return sort_deals(deals)
+    return query_deal_history(position=int(position_id))
 
 
 def handle_connect(params):
     """Initialize MT5 connection with broker credentials"""
+    global entry_session_id
+    entry_session_id = secrets.token_hex(16)
     login = int(params["login"])
     password = str(params["password"])
     server = str(params["server"])
@@ -526,6 +648,8 @@ def handle_connect(params):
 
 def handle_disconnect(_params):
     """Shutdown MT5 connection"""
+    global entry_session_id
+    entry_session_id = secrets.token_hex(16)
     mt5.shutdown()
     return {"success": True, "result": True}
 
@@ -537,8 +661,11 @@ def handle_get_account_info(_params):
         return {"success": False, "error": f"Failed to get account info: {mt5.last_error()}"}
 
     trade_mode_name = ACCOUNT_TRADE_MODE_NAMES.get(info.trade_mode, str(info.trade_mode))
+    margin_mode = getattr(info, "margin_mode", None)
+    margin_mode_name = ACCOUNT_MARGIN_MODE_NAMES.get(margin_mode, str(margin_mode) if margin_mode is not None else None)
 
     return {"success": True, "result": {
+        "bridgeSessionId": entry_session_id,
         "balance": info.balance,
         "equity": info.equity,
         "currency": info.currency,
@@ -552,6 +679,9 @@ def handle_get_account_info(_params):
         "tradeAllowed": info.trade_allowed,
         "tradeMode": info.trade_mode,
         "tradeModeName": trade_mode_name,
+        "marginMode": margin_mode,
+        "marginModeName": margin_mode_name,
+        "isHedging": margin_mode_name == "RETAIL_HEDGING",
         "isDemo": trade_mode_name == "DEMO",
         "isContest": trade_mode_name == "CONTEST",
         "isReal": trade_mode_name == "REAL",
@@ -562,8 +692,13 @@ def handle_get_account_info(_params):
 
 def handle_get_positions(_params):
     """Get all open positions"""
-    positions = mt5.positions_get()
+    exact = _params.get("positionId")
+    positions = mt5.positions_get(ticket=int(exact)) if exact is not None else mt5.positions_get()
     if positions is None:
+        if exact is not None:
+            return _close_ownership_error("CLOSE_OWNERSHIP_QUERY_UNAVAILABLE")
+        if _params.get("requireComplete") is True:
+            return {"success": False, "error": "Broker position inventory unavailable", "code": "BROKER_POSITION_INVENTORY_UNAVAILABLE"}
         # No positions or error
         error = mt5.last_error()
         if error[0] != 0:
@@ -595,6 +730,8 @@ def handle_get_orders(_params):
     """Get pending orders"""
     orders = mt5.orders_get()
     if orders is None:
+        if _params.get("requireComplete") is True:
+            return {"success": False, "error": "Broker order inventory unavailable", "code": "BROKER_ORDER_INVENTORY_UNAVAILABLE"}
         error = mt5.last_error()
         if error[0] != 0:
             return {"success": False, "error": f"Failed to get orders: {error}"}
@@ -606,19 +743,227 @@ def handle_get_orders(_params):
             "id": str(o.ticket),
             "symbol": o.symbol,
             "type": o.type,
+            "typeName": ORDER_TYPE_NAMES.get(o.type, str(o.type)),
             "volume": o.volume_current,
             "openPrice": o.price_open,
             "stopLoss": o.sl,
             "takeProfit": o.tp,
             "currentPrice": o.price_current,
             "comment": o.comment,
+            "magic": getattr(o, "magic", None),
         })
 
     return {"success": True, "result": result}
 
 
+def _order_finality_failure(code):
+    # A read failure says nothing about whether a previous close was submitted.
+    return {"success": False, "error": code, "code": code,
+            "details": {"readOnly": True, "terminal": False}}
+
+
+def _valid_ticket(value):
+    return ((type(value) is int and value > 0)
+            or (type(value) is str and value.isascii()
+                and value.isdigit() and not value.startswith("0")))
+
+
+def _order_finality_expected(params):
+    order_id = params.get("orderId")
+    expected = params.get("expectedOwnership")
+    if not _valid_ticket(order_id):
+        raise ValueError("ORDER_FINALITY_ORDER_ID_REQUIRED")
+    if (not isinstance(expected, dict) or expected.get("version") != "mt5_close_ownership_v1"
+            or type(expected.get("positionId")) is not str or not _valid_ticket(expected["positionId"])
+            or expected.get("type") not in ("BUY", "SELL")
+            or type(expected.get("symbol")) is not str or not expected["symbol"].strip()
+            or type(expected.get("volume")) not in (int, float)
+            or not math.isfinite(expected["volume"]) or expected["volume"] <= 0):
+        raise ValueError("ORDER_FINALITY_OWNERSHIP_REQUIRED")
+    account = expected.get("account")
+    if (not isinstance(account, dict) or type(account.get("login")) is not str
+            or not _valid_ticket(account["login"]) or type(account.get("server")) is not str
+            or not account["server"].strip() or type(account.get("tradeMode")) is not int
+            or account["tradeMode"] not in (0, 1, 2)):
+        raise ValueError("ORDER_FINALITY_OWNERSHIP_REQUIRED")
+    identity = "{}|{}|{}".format(account["server"].strip().lower(), account["login"],
+                                 {0: "DEMO", 1: "CONTEST", 2: "REAL"}[account["tradeMode"]])
+    account_key = "acct_" + hashlib.sha256(identity.encode("utf-8")).hexdigest()[:20]
+    if expected.get("accountKey") != account_key:
+        raise ValueError("ORDER_FINALITY_OWNERSHIP_REQUIRED")
+    return int(order_id), expected
+
+
+def _serialize_exact_close_order(order, order_id, expected):
+    # Official ORDER_POSITION_ID denotes the position changed by execution;
+    # absent/zero position linkage cannot establish this close's finality.
+    side = 1 if expected["type"] == "BUY" else 0
+    if (type(getattr(order, "ticket", None)) is not int or order.ticket != order_id
+            or type(getattr(order, "position_id", None)) is not int
+            or str(order.position_id) != expected["positionId"]
+            or getattr(order, "symbol", None) != expected["symbol"]
+            or type(getattr(order, "type", None)) is not int or order.type != side
+            or getattr(order, "position_by_id", 0) != 0):
+        raise ValueError("ORDER_FINALITY_ORDER_IDENTITY_MISMATCH")
+    state = getattr(order, "state", None)
+    initial = getattr(order, "volume_initial", None)
+    current = getattr(order, "volume_current", None)
+    if (type(state) is not int or type(initial) not in (int, float)
+            or not math.isfinite(initial) or initial <= 0
+            or type(current) not in (int, float) or not math.isfinite(current) or current < 0
+            or current > initial + max(1e-8, initial * 1e-8)):
+        raise ValueError("ORDER_FINALITY_ORDER_FIELDS_INVALID")
+    names = {getattr(mt5, "ORDER_STATE_" + name, index): name for index, name in enumerate(
+        ("STARTED", "PLACED", "CANCELED", "PARTIAL", "FILLED", "REJECTED", "EXPIRED",
+         "REQUEST_ADD", "REQUEST_MODIFY", "REQUEST_CANCEL"))}
+    state_name = names.get(state, "UNKNOWN")
+    if state_name == "FILLED" and current > 1e-8:
+        raise ValueError("ORDER_FINALITY_ORDER_FIELDS_INVALID")
+    return {"orderId": str(order_id), "positionId": str(order.position_id), "symbol": order.symbol,
+            "type": "BUY" if side == 0 else "SELL", "state": state, "stateName": state_name,
+            "volumeInitial": initial, "volumeCurrent": current}
+
+
+def handle_get_order_finality(params):
+    """Only reads exact active/history orders, bracketed by the supplied account.
+
+    https://www.mql5.com/en/docs/python_metatrader5/mt5ordersget_py
+    https://www.mql5.com/en/docs/python_metatrader5/mt5historyordersget_py
+    https://www.mql5.com/en/docs/constants/tradingconstants/orderproperties
+    This is not a deal/inventory settlement or an authorization to resend.
+    """
+    try:
+        order_id, expected = _order_finality_expected(params)
+        _check_close_account(expected)
+
+        def query(loader, unavailable_code):
+            try:
+                rows = loader(ticket=order_id)
+            except Exception:
+                raise ValueError(unavailable_code) from None
+            if rows is None:
+                raise ValueError(unavailable_code)
+            if not isinstance(rows, (tuple, list)) or len(rows) > 1:
+                raise ValueError("ORDER_FINALITY_QUERY_AMBIGUOUS")
+            return [_serialize_exact_close_order(row, order_id, expected) for row in rows]
+
+        before = query(mt5.orders_get, "ORDER_FINALITY_ACTIVE_QUERY_UNAVAILABLE")
+        history = query(mt5.history_orders_get, "ORDER_FINALITY_HISTORY_QUERY_UNAVAILABLE")
+        after = query(mt5.orders_get, "ORDER_FINALITY_ACTIVE_QUERY_UNAVAILABLE")
+        _check_close_account(expected)
+        active = bool(before or after)
+        terminal = not active and bool(history) and history[0]["stateName"] in (
+            "CANCELED", "FILLED", "REJECTED", "EXPIRED")
+        reason = ("ORDER_FINALITY_ACTIVE_ORDER_PRESENT" if active else
+                  "ORDER_FINALITY_ORDER_NOT_FOUND" if not history else
+                  None if terminal else "ORDER_FINALITY_HISTORY_NOT_TERMINAL")
+        return {"success": True, "result": {
+            "version": "mt5_exact_close_order_finality_v1", "orderId": str(order_id),
+            "positionId": expected["positionId"], "symbol": expected["symbol"],
+            "accountKey": expected["accountKey"], "accountVerified": True, "hedgingVerified": True,
+            "activeQueryComplete": True, "historyQueryComplete": True,
+            "activeBefore": before, "history": history, "activeAfter": after,
+            "terminal": terminal, "reasonCode": reason}}
+    except Exception as exc:
+        code = str(exc)
+        if code.startswith("CLOSE_OWNERSHIP_"):
+            code = code.replace("CLOSE_OWNERSHIP_", "ORDER_FINALITY_", 1)
+        if not code.startswith("ORDER_FINALITY_"):
+            code = "ORDER_FINALITY_QUERY_UNAVAILABLE"
+        return _order_finality_failure(code)
+
+
+def _entry_failure(code, attempted=False):
+    return {"success": False, "error": code, "code": code, "details": {"orderSendAttempted": attempted}}
+
+
+def _check_entry_account(authorization):
+    if not isinstance(authorization, dict) or authorization.get("version") != "mt5_entry_authorization_v1":
+        raise ValueError("ENTRY_AUTHORIZATION_REQUIRED")
+    expected = authorization.get("account")
+    if (not isinstance(expected, dict) or expected.get("sessionId") != entry_session_id
+            or not isinstance(expected.get("login"), str) or not expected["login"].isdigit()
+            or int(expected["login"]) <= 0 or not isinstance(expected.get("server"), str)
+            or not expected["server"].strip() or type(expected.get("tradeMode")) is not int
+            or type(expected.get("marginMode")) is not int
+            or expected["marginMode"] not in (0, 1, 2) or not isinstance(expected.get("currency"), str)
+            or len(expected["currency"]) != 3):
+        raise ValueError("ENTRY_ACCOUNT_UNVERIFIED")
+    scope = authorization.get("scope")
+    if ((scope == "live" and (expected["tradeMode"] != 2 or expected["marginMode"] != 2))
+            or (scope == "paper" and expected["tradeMode"] not in (0, 1))
+            or scope not in ("live", "paper")):
+        raise ValueError("ENTRY_ACCOUNT_SCOPE_MISMATCH")
+    actual = mt5.account_info()
+    if (actual is None or str(getattr(actual, "login", "")) != expected["login"]
+            or str(getattr(actual, "server", "")).strip().lower() != expected["server"].strip().lower()
+            or getattr(actual, "trade_mode", None) != expected["tradeMode"]
+            or getattr(actual, "margin_mode", None) != expected["marginMode"]
+            or getattr(actual, "currency", None) != expected["currency"]):
+        raise ValueError("ENTRY_ACCOUNT_MISMATCH")
+    return actual
+
+
+def _check_entry_deadline(params):
+    deadline = params.get("expiresAtMs")
+    if type(deadline) is not int or datetime.now(timezone.utc).timestamp() * 1000 >= deadline:
+        raise ValueError("ENTRY_COMMAND_EXPIRED")
+
+
+def _entry_loss(request, authorization):
+    price, sl, tp = request["price"], request["sl"], request["tp"]
+    buy = request["type"] == mt5.ORDER_TYPE_BUY
+    if (not all(type(x) in (float, int) and math.isfinite(x) and x > 0 for x in (price, sl, tp, request["volume"]))
+            or not (sl < price < tp if buy else tp < price < sl)):
+        raise ValueError("ENTRY_PROTECTION_INVALID")
+    budget = authorization.get("maxLoss")
+    if type(budget) not in (int, float) or not math.isfinite(budget) or budget <= 0:
+        raise ValueError("ENTRY_RISK_BUDGET_UNVERIFIED")
+    profit = mt5.order_calc_profit(request["type"], request["symbol"], request["volume"], price, sl)
+    if type(profit) not in (int, float) or not math.isfinite(profit) or profit >= 0:
+        raise ValueError("ENTRY_RISK_UNVERIFIED")
+    if -profit > budget + max(1e-8, budget * 1e-10):
+        raise ValueError("ENTRY_RISK_BUDGET_EXCEEDED")
+    return -profit
+
+
+def handle_verify_entry_protection(params):
+    try:
+        authorization = params.get("entryAuthorization")
+        _check_entry_account(authorization)
+        position_id = params.get("positionId")
+        if not isinstance(position_id, str) or not position_id.isdigit() or int(position_id) <= 0:
+            raise ValueError("ENTRY_POSITION_UNVERIFIED")
+        positions = mt5.positions_get(ticket=int(position_id))
+        if positions is None or len(positions) != 1:
+            raise ValueError("ENTRY_POSITION_UNVERIFIED")
+        position = positions[0]
+        approved = authorization["request"]
+        if (str(position.ticket) != position_id or position.symbol != approved["symbol"]
+                or position.type != approved["type"] or position.magic != 202400
+                or not math.isclose(position.volume, params["filledVolume"], rel_tol=1e-6, abs_tol=1e-8)
+                or not math.isclose(position.sl, approved["sl"], rel_tol=0, abs_tol=1e-8)
+                or not math.isclose(position.tp, approved["tp"], rel_tol=0, abs_tol=1e-8)):
+            raise ValueError("ENTRY_POSITION_PROTECTION_MISMATCH")
+        actual = {**approved, "price": position.price_open, "sl": position.sl, "tp": position.tp, "volume": position.volume}
+        expected_loss = _entry_loss(actual, authorization)
+        _check_entry_account(authorization)
+        return {"success": True, "result": {"passed": True, "positionId": position_id,
+                "sl": position.sl, "tp": position.tp, "volume": position.volume, "expectedLossAmount": expected_loss}}
+    except ValueError as exc:
+        return _entry_failure(str(exc), attempted=True)
+    except Exception:
+        return _entry_failure("ENTRY_POSITION_PROTECTION_UNVERIFIED", attempted=True)
+
+
 def handle_preflight_order(params):
     """Validate whether a market order is currently tradable without sending it"""
+    authorization = params.get("entryAuthorization")
+    if authorization is not None:
+        try:
+            _check_entry_account(authorization)
+        except ValueError as exc:
+            return _entry_failure(str(exc))
     symbol = params["symbol"]
     order_type = params["type"]
     volume = float(params["volume"])
@@ -635,6 +980,14 @@ def handle_preflight_order(params):
     if is_tick_stale(tick):
         return {"success": True, "result": build_market_closed_result(symbol_info, tick, request)}
 
+    if authorization is not None:
+        try:
+            expected_loss = _entry_loss(request, authorization)
+            _check_entry_account(authorization)
+        except ValueError as exc:
+            return _entry_failure(str(exc))
+        except Exception:
+            return _entry_failure("ENTRY_RISK_UNVERIFIED")
     check = mt5.order_check(request)
     if check is None:
         last_error = mt5.last_error()
@@ -649,6 +1002,12 @@ def handle_preflight_order(params):
         )
 
     check_result = serialize_trade_check(check, symbol_info, tick)
+    if authorization is not None:
+        try:
+            _check_entry_account(authorization)
+        except ValueError as exc:
+            return _entry_failure(str(exc))
+        check_result["entryAuthorization"] = {**authorization, "request": request, "expectedLossAmount": expected_loss}
     trade_mode_name = check_result["symbolInfo"]["tradeModeName"] if check_result["symbolInfo"] else "UNKNOWN"
     if trade_mode_name == "DISABLED":
         check_result["allowed"] = False
@@ -672,6 +1031,12 @@ def handle_preflight_order(params):
 
 def handle_place_order(params):
     """Place a market order"""
+    authorization = params.get("entryAuthorization")
+    try:
+        _check_entry_deadline(params)
+        _check_entry_account(authorization)
+    except ValueError as exc:
+        return _entry_failure(str(exc))
     symbol = params["symbol"]
     order_type = params["type"]  # "BUY" or "SELL"
     volume = float(params["volume"])
@@ -686,20 +1051,37 @@ def handle_place_order(params):
     if is_tick_stale(tick):
         return build_market_closed_error(symbol_info, tick, request)
 
-    result = mt5.order_send(request)
+    approved = authorization.get("request")
+    try:
+        if (not isinstance(approved, dict)
+                or any(request.get(key) != approved.get(key) for key in ("symbol", "type", "volume", "sl", "tp", "comment"))):
+            return _entry_failure("ENTRY_PROTECTION_CHANGED")
+        expected_loss = _entry_loss(request, authorization)
+        if authorization["scope"] == "paper" and authorization["account"]["marginMode"] != 2:
+            positions = mt5.positions_get(symbol=symbol)
+            orders = mt5.orders_get(symbol=symbol)
+            if positions is None or orders is None or positions or orders:
+                return _entry_failure("PAPER_NETTING_SYMBOL_NOT_FLAT")
+        current_account = _check_entry_account(authorization)
+        if getattr(current_account, "trade_allowed", None) is not True:
+            return _entry_failure("ENTRY_ACCOUNT_TRADING_DISABLED")
+        _check_entry_deadline(params)
+    except ValueError as exc:
+        return _entry_failure(str(exc))
+    except Exception:
+        return _entry_failure("ENTRY_RISK_UNVERIFIED")
+    try:
+        result = mt5.order_send(request)
+    except Exception:
+        return _entry_failure("ENTRY_SUBMISSION_OUTCOME_UNKNOWN", attempted=True)
     if result is None:
-        last_error = mt5.last_error()
-        return error_response(
-            f"Order send failed: {last_error}",
-            code=last_error[0] if isinstance(last_error, tuple) and len(last_error) > 0 else None,
-            details={
-                "symbol": symbol,
-                "symbolInfo": serialize_symbol_info(symbol_info, tick),
-                "request": serialize_order_request(request),
-                "lastError": last_error,
-            },
-        )
-    if result.retcode != mt5.TRADE_RETCODE_DONE:
+        return _entry_failure("ENTRY_SUBMISSION_OUTCOME_UNKNOWN", attempted=True)
+    accepted_retcodes = {
+        getattr(mt5, "TRADE_RETCODE_PLACED", 10008),
+        getattr(mt5, "TRADE_RETCODE_DONE", 10009),
+        getattr(mt5, "TRADE_RETCODE_DONE_PARTIAL", 10010),
+    }
+    if result.retcode not in accepted_retcodes:
         return error_response(
             f"Order failed: retcode={result.retcode}, comment={result.comment}",
             code=result.retcode,
@@ -711,27 +1093,258 @@ def handle_place_order(params):
             },
         )
 
-    order_deals = get_order_deals(result.order)
+    history_error = None
+    try:
+        _check_entry_account(authorization)
+        order_deals = get_order_deals(result.order)
+        _check_entry_account(authorization)
+        order_deals = [d for d in order_deals if d.order == result.order and d.symbol == request["symbol"]
+                       and getattr(d, "magic", None) == request["magic"] and d.comment == request["comment"]
+                       and d.entry == getattr(mt5, "DEAL_ENTRY_IN", 0) and d.type == request["type"]]
+        if (len({d.position_id for d in order_deals}) > 1
+                or len({d.ticket for d in order_deals}) != len(order_deals)):
+            raise ValueError("ENTRY_DEAL_OWNERSHIP_AMBIGUOUS")
+        serialized_entry_deals = [serialize_deal(deal) for deal in order_deals]
+    except Exception:
+        # Submission was accepted. Never turn a subsequent receipt/query failure
+        # into a definitive rejection that might invite another order submission.
+        order_deals = []
+        serialized_entry_deals = []
+        history_error = "BROKER_DEAL_HISTORY_UNAVAILABLE"
     executed_deal = order_deals[-1] if order_deals else None
-    position_id = getattr(executed_deal, "position_id", None) or result.order
+    # An order ticket is not a position ticket on all MT5 account modes. Leave
+    # positionId unknown until an exact deal supplies position_id.
+    position_id = getattr(executed_deal, "position_id", None) if executed_deal else None
+    reconciled_volume = sum(float(getattr(deal, "volume", 0.0) or 0.0) for deal in order_deals)
+    acceptance_status = TRADE_RETCODE_NAMES.get(result.retcode, str(result.retcode))
 
     return {"success": True, "result": {
-        "positionId": str(position_id),
+        "retcode": int(result.retcode),
+        "retcodeName": acceptance_status,
+        "brokerAccepted": True,
+        "brokerAcceptanceStatus": acceptance_status,
+        "sentProtection": {"sl": request["sl"], "tp": request["tp"], "expectedLossAmount": expected_loss},
+        "reconciliationPending": not bool(serialized_entry_deals),
+        "reconciliationCode": history_error or (None if serialized_entry_deals else "BROKER_ENTRY_DEAL_UNAVAILABLE"),
+        "positionId": str(position_id) if position_id else None,
         "orderId": str(result.order),
         "dealId": str(result.deal),
+        "requestedVolume": volume,
         "volume": result.volume,
+        "executedVolume": reconciled_volume if reconciled_volume > 0 else None,
         "price": result.price,
+        "symbolDigits": int(getattr(symbol_info, "digits", 10)),
         "entryDeal": serialize_deal(executed_deal),
+        "entryDeals": serialized_entry_deals,
     }}
 
 
-def execute_position_close(position_id, volume=None, comment="close", reject_full_close=False):
-    # Find the position
-    positions = mt5.positions_get(ticket=position_id)
-    if positions is None or len(positions) == 0:
-        return {"success": False, "error": f"Position {position_id} not found"}
+def _check_owned_entry_order(order, order_id, authorization):
+    approved = authorization["request"]
+    if (str(order.ticket) != str(order_id) or order.symbol != approved["symbol"]
+            or order.type != approved["type"] or order.magic != 202400 or order.comment != approved["comment"]
+            or not math.isclose(order.volume_initial, approved["volume"], rel_tol=1e-6, abs_tol=1e-8)):
+        raise ValueError("ENTRY_ORDER_OWNERSHIP_MISMATCH")
+    return order
 
+
+def handle_get_entry_order_finality(params):
+    try:
+        authorization = params.get("entryAuthorization")
+        _check_entry_account(authorization)
+        order_id = int(params["orderId"])
+        if order_id <= 0:
+            raise ValueError("ENTRY_ORDER_UNVERIFIED")
+
+        def exact(query):
+            rows = query(ticket=order_id)
+            if rows is None or len(rows) > 1:
+                raise ValueError("ENTRY_ORDER_QUERY_UNVERIFIED")
+            return _check_owned_entry_order(rows[0], order_id, authorization) if rows else None
+
+        before = exact(mt5.orders_get)
+        history = exact(mt5.history_orders_get)
+        after = exact(mt5.orders_get)
+        _check_entry_account(authorization)
+        active = before is not None or after is not None
+        terminal = history is not None and not active and history.state in (2, 4, 5, 6)
+        return {"success": True, "result": {
+            "orderId": str(order_id), "terminal": terminal, "active": active,
+            "state": history.state if history is not None else None,
+            "sl": getattr(history, "sl", None), "tp": getattr(history, "tp", None),
+            "remainingVolume": getattr(history, "volume_current", None),
+        }}
+    except ValueError as exc:
+        return _entry_failure(str(exc))
+    except Exception:
+        return _entry_failure("ENTRY_ORDER_QUERY_UNVERIFIED")
+
+
+def handle_find_paper_entry_order(params):
+    try:
+        authorization = params.get("entryAuthorization")
+        _check_entry_account(authorization)
+        request = authorization.get("request", {})
+        token = request.get("comment", "")
+        if (authorization["scope"] != "paper" or not isinstance(token, str)
+                or len(token) != 28 or not token.startswith("qmp_")
+                or any(char not in "0123456789abcdef" for char in token[4:])):
+            raise ValueError("ENTRY_ORDER_INTENT_INVALID")
+        start = parse_datetime(params.get("from"), None)
+        end = parse_datetime(params.get("to"), None)
+        if start is None or end is None or start.tzinfo is None or end.tzinfo is None or start >= end:
+            raise ValueError("ENTRY_ORDER_HISTORY_WINDOW_INVALID")
+        rows = mt5.history_orders_get(start, end, group=request["symbol"])
+        _check_entry_account(authorization)
+        if rows is None:
+            raise ValueError("ENTRY_ORDER_HISTORY_UNAVAILABLE")
+        matched = [order for order in rows if order.comment == token and order.symbol == request["symbol"]]
+        if len(matched) > 1:
+            raise ValueError("ENTRY_ORDER_IDENTITY_AMBIGUOUS")
+        if not matched:
+            return {"success": True, "result": {"orderId": None}}
+        order = _check_owned_entry_order(matched[0], matched[0].ticket, authorization)
+        return {"success": True, "result": {"orderId": str(order.ticket)}}
+    except ValueError as exc:
+        return _entry_failure(str(exc))
+    except Exception:
+        return _entry_failure("ENTRY_ORDER_HISTORY_UNAVAILABLE")
+
+
+def handle_cancel_order(params):
+    """Cancel an exact active order and return a verifiable broker receipt."""
+    order_id = int(params["orderId"])
+    authorization = params.get("entryAuthorization")
+    if authorization is not None:
+        try:
+            _check_entry_account(authorization)
+        except ValueError as exc:
+            return _entry_failure(str(exc))
+    existing = mt5.orders_get(ticket=order_id)
+    if authorization is not None:
+        try:
+            if existing is None or len(existing) > 1:
+                return _entry_failure("ENTRY_ORDER_QUERY_UNVERIFIED")
+            if existing:
+                _check_owned_entry_order(existing[0], order_id, authorization)
+            _check_entry_account(authorization)
+        except ValueError as exc:
+            return _entry_failure(str(exc))
+    if existing is not None and len(existing) == 0:
+        return {"success": True, "result": {
+            "orderId": str(order_id),
+            "cancelled": False,
+            "alreadyAbsent": True,
+            "brokerAccepted": True,
+        }}
+
+    request = {
+        "action": getattr(mt5, "TRADE_ACTION_REMOVE", 8),
+        "order": order_id,
+        "comment": "QM-cancel-remainder",
+    }
+    result = mt5.order_send(request)
+    if result is None:
+        last_error = mt5.last_error()
+        return error_response(
+            f"Order cancellation failed: {last_error}",
+            code=last_error[0] if isinstance(last_error, tuple) and len(last_error) > 0 else None,
+            details={"orderId": str(order_id), "lastError": last_error},
+        )
+
+    accepted_retcodes = {
+        getattr(mt5, "TRADE_RETCODE_PLACED", 10008),
+        getattr(mt5, "TRADE_RETCODE_DONE", 10009),
+    }
+    if result.retcode not in accepted_retcodes:
+        return error_response(
+            f"Order cancellation failed: retcode={result.retcode}, comment={result.comment}",
+            code=result.retcode,
+            details={"orderId": str(order_id), "comment": result.comment},
+        )
+
+    return {"success": True, "result": {
+        "orderId": str(order_id),
+        "cancelled": result.retcode == getattr(mt5, "TRADE_RETCODE_DONE", 10009),
+        "alreadyAbsent": False,
+        "brokerAccepted": True,
+        "retcode": int(result.retcode),
+        "retcodeName": TRADE_RETCODE_NAMES.get(result.retcode, str(result.retcode)),
+    }}
+
+
+def _close_ownership_error(code):
+    return {"success": False, "error": code, "code": code, "details": {"orderSendAttempted": False}}
+
+
+def _close_submission_unknown():
+    return {"success": False, "error": "Close submission outcome unknown",
+            "code": "CLOSE_SUBMISSION_OUTCOME_UNKNOWN", "details": {"orderSendAttempted": True}}
+
+
+def _check_close_account(expected, margin_mode=2):
+    actual = mt5.account_info()
+    if actual is None:
+        raise ValueError("CLOSE_OWNERSHIP_ACCOUNT_UNAVAILABLE")
+    account = expected["account"]
+    if (str(getattr(actual, "login", "")) != account["login"]
+            or str(getattr(actual, "server", "")).strip().lower() != account["server"].strip().lower()
+            or getattr(actual, "trade_mode", None) != account["tradeMode"]
+            or getattr(actual, "margin_mode", None) != margin_mode):
+        raise ValueError("CLOSE_OWNERSHIP_ACCOUNT_MISMATCH")
+
+
+def _close_ownership_snapshot(position_id, expected, final=False, for_modify=False):
+    """No sends; native failures are sanitized by the caller."""
+    version = "mt5_modify_ownership_v1" if for_modify else "mt5_close_ownership_v1"
+    if (not isinstance(expected, dict) or expected.get("version") != version
+            or expected.get("positionId") != str(position_id) or position_id <= 0
+            or expected.get("type") not in ("BUY", "SELL")
+            or not isinstance(expected.get("symbol"), str) or not expected["symbol"]
+            or type(expected.get("volume")) not in (int, float)
+            or not math.isfinite(expected["volume"]) or expected["volume"] <= 0):
+        raise ValueError("CLOSE_OWNERSHIP_PROOF_INVALID")
+    account = expected.get("account")
+    if (not isinstance(account, dict) or not isinstance(account.get("login"), str)
+            or not account["login"].isdigit() or int(account["login"]) <= 0
+            or not isinstance(account.get("server"), str) or not account["server"].strip()
+            or type(account.get("tradeMode")) is not int or account["tradeMode"] not in (0, 1, 2)):
+        raise ValueError("CLOSE_OWNERSHIP_ACCOUNT_UNVERIFIED")
+    margin_mode = account.get("marginMode") if for_modify else 2
+    if type(margin_mode) is not int or margin_mode not in (0, 1, 2):
+        raise ValueError("CLOSE_OWNERSHIP_ACCOUNT_UNVERIFIED")
+    _check_close_account(expected, margin_mode)
+    positions = mt5.positions_get(ticket=position_id)
+    if positions is None or len(positions) != 1:
+        raise ValueError("CLOSE_OWNERSHIP_POSITION_UNAVAILABLE")
     position = positions[0]
+    actual_volume = getattr(position, "volume", None)
+    if (str(getattr(position, "ticket", "")) != str(position_id)
+            or getattr(position, "symbol", None) != expected["symbol"]
+            or getattr(position, "type", None) != (0 if expected["type"] == "BUY" else 1)
+            or type(actual_volume) not in (int, float) or not math.isfinite(actual_volume)
+            or abs(actual_volume - expected["volume"]) > max(1e-8, expected["volume"] * 1e-8)
+            or (expected.get("magic") is not None and getattr(position, "magic", None) != expected["magic"])
+            or (expected.get("comment") is not None and getattr(position, "comment", None) != expected["comment"])):
+        raise ValueError("CLOSE_OWNERSHIP_POSITION_MISMATCH")
+    if final:
+        _check_close_account(expected, margin_mode)
+    return position
+
+
+def execute_position_close(position_id, volume=None, comment="close", reject_full_close=False, expected_ownership=None):
+    # Find the position
+    if expected_ownership is not None:
+        try:
+            position = _close_ownership_snapshot(position_id, expected_ownership)
+        except Exception as exc:
+            code = str(exc) if str(exc).startswith("CLOSE_OWNERSHIP_") else "CLOSE_OWNERSHIP_QUERY_UNAVAILABLE"
+            return _close_ownership_error(code)
+    else:
+        positions = mt5.positions_get(ticket=position_id)
+        if positions is None or len(positions) == 0:
+            return {"success": False, "error": f"Position {position_id} not found"}
+        position = positions[0]
     symbol = position.symbol
     current_volume = float(position.volume)
     close_volume = current_volume if volume is None else float(volume)
@@ -748,12 +1361,47 @@ def execute_position_close(position_id, volume=None, comment="close", reject_ful
         symbol, close_type, close_volume, 0, 0, comment, position_id=position_id
     )
     if error:
+        if expected_ownership is not None:
+            error = {**error, "details": {**(error.get("details") or {}), "orderSendAttempted": False}}
         return error
     if is_tick_stale(tick):
-        return build_market_closed_error(symbol_info, tick, request)
+        error = build_market_closed_error(symbol_info, tick, request)
+        if expected_ownership is not None:
+            error = {**error, "details": {**(error.get("details") or {}), "orderSendAttempted": False}}
+        return error
 
-    result = mt5.order_send(request)
+    if expected_ownership is not None and reject_full_close:
+        minimum = getattr(symbol_info, "volume_min", None)
+        maximum = getattr(symbol_info, "volume_max", None)
+        step = getattr(symbol_info, "volume_step", None)
+        if any(type(value) not in (int, float) or not math.isfinite(value) or value <= 0
+               for value in (minimum, maximum, step)):
+            return _close_ownership_error("CLOSE_OWNERSHIP_PARTIAL_GRID_UNAVAILABLE")
+        remainder = current_volume - close_volume
+        tolerance = max(1e-8, current_volume * 1e-8)
+        if (close_volume < minimum - tolerance or close_volume > maximum + tolerance
+                or remainder < minimum - tolerance
+                or abs(close_volume / step - round(close_volume / step)) > 1e-7
+                or abs(remainder / step - round(remainder / step)) > 1e-7):
+            return _close_ownership_error("CLOSE_OWNERSHIP_PARTIAL_GRID_INVALID")
+
+    if expected_ownership is not None:
+        try:
+            _close_ownership_snapshot(position_id, expected_ownership, final=True)
+            if (request.get("position") != position_id or request.get("symbol") != symbol
+                    or request.get("type") != (1 if position.type == 0 else 0)
+                    or request.get("volume") != close_volume):
+                return _close_ownership_error("CLOSE_OWNERSHIP_REQUEST_MISMATCH")
+        except Exception as exc:
+            code = str(exc) if str(exc).startswith("CLOSE_OWNERSHIP_") else "CLOSE_OWNERSHIP_QUERY_UNAVAILABLE"
+            return _close_ownership_error(code)
+    try:
+        result = mt5.order_send(request)
+    except Exception:
+        return _close_submission_unknown()
     if result is None:
+        if expected_ownership is not None:
+            return _close_submission_unknown()
         last_error = mt5.last_error()
         return error_response(
             f"Close failed: {last_error}",
@@ -765,11 +1413,27 @@ def execute_position_close(position_id, volume=None, comment="close", reject_ful
                 "lastError": last_error,
             },
         )
-    if result.retcode != mt5.TRADE_RETCODE_DONE:
+    if result.retcode not in {
+        getattr(mt5, "TRADE_RETCODE_PLACED", 10008),
+        getattr(mt5, "TRADE_RETCODE_DONE", 10009),
+        getattr(mt5, "TRADE_RETCODE_DONE_PARTIAL", 10010),
+    }:
+        # A rejection with no native order, deal or executed volume can be
+        # released only after the caller independently rechecks ownership.
+        rejected_without_effect = (
+            expected_ownership is not None and not reject_full_close
+            and result.retcode in {10004, 10006, 10013, 10014, 10015, 10016,
+                                   10017, 10018, 10019, 10020, 10021, 10030}
+            and getattr(result, "order", None) == 0
+            and getattr(result, "deal", None) == 0
+            and getattr(result, "volume", None) == 0
+        )
         return error_response(
             f"Close failed: retcode={result.retcode}, comment={result.comment}",
             code=result.retcode,
             details={
+                "orderSendAttempted": True,
+                "closeOutcome": "DEFINITE_REJECTED" if rejected_without_effect else "AMBIGUOUS",
                 "comment": result.comment,
                 "symbol": symbol,
                 "symbolInfo": serialize_symbol_info(symbol_info, tick),
@@ -777,58 +1441,98 @@ def execute_position_close(position_id, volume=None, comment="close", reject_ful
             },
         )
 
-    order_deals = get_order_deals(result.order)
-    close_deal = None
-    for deal in reversed(order_deals):
-        if str(getattr(deal, "position_id", "")) == str(position_id):
-            close_deal = deal
-            break
-    if close_deal is None and order_deals:
-        close_deal = order_deals[-1]
+    history_error = None
+    serialized_close_deal = None
+    try:
+        order_deals = get_order_deals(result.order)
+        for deal in reversed(order_deals):
+            if (str(getattr(deal, "position_id", "")) == str(position_id)
+                    and getattr(deal, "symbol", None) == symbol
+                    and getattr(deal, "entry", None) == getattr(mt5, "DEAL_ENTRY_OUT", 1)):
+                serialized_close_deal = serialize_deal(deal)
+                break
+    except Exception:
+        history_error = "BROKER_DEAL_HISTORY_UNAVAILABLE"
 
     return {"success": True, "result": {
+        "retcode": int(result.retcode),
+        "retcodeName": TRADE_RETCODE_NAMES.get(result.retcode, str(result.retcode)),
+        "brokerAccepted": True,
+        "reconciliationPending": serialized_close_deal is None or result.retcode != getattr(mt5, "TRADE_RETCODE_DONE", 10009),
+        "reconciliationCode": history_error or (None if serialized_close_deal else "BROKER_EXIT_DEAL_UNAVAILABLE"),
         "positionId": str(position_id),
         "orderId": str(result.order),
         "dealId": str(result.deal),
         "volume": result.volume,
         "price": result.price,
-        "closeDeal": serialize_deal(close_deal),
+        "closeDeal": serialized_close_deal,
     }}
 
 
 def handle_close_position(params):
     """Close an open position"""
     position_id = int(params["positionId"])
-    return execute_position_close(position_id)
+    if "expectedOwnership" in params and not isinstance(params["expectedOwnership"], dict):
+        return _close_ownership_error("CLOSE_OWNERSHIP_PROOF_INVALID")
+    return execute_position_close(position_id, expected_ownership=params.get("expectedOwnership"))
 
 
 def handle_partial_close_position(params):
     """Partially close an open position"""
     position_id = int(params["positionId"])
+    if "expectedOwnership" in params:
+        if not isinstance(params["expectedOwnership"], dict):
+            return _close_ownership_error("CLOSE_OWNERSHIP_PROOF_INVALID")
+        value = params.get("volume")
+        if type(value) not in (int, float) or not math.isfinite(value) or value <= 0:
+            return _close_ownership_error("CLOSE_OWNERSHIP_PARTIAL_VOLUME_INVALID")
+        expected_volume = params["expectedOwnership"].get("volume")
+        if type(expected_volume) not in (int, float) or not math.isfinite(expected_volume) or value >= expected_volume:
+            return _close_ownership_error("CLOSE_OWNERSHIP_PARTIAL_VOLUME_INVALID")
     volume = float(params["volume"])
-    return execute_position_close(position_id, volume=volume, comment="partial_close", reject_full_close=True)
+    return execute_position_close(position_id, volume=volume, comment="partial_close", reject_full_close=True,
+                                  expected_ownership=params.get("expectedOwnership"))
 
 
 def handle_modify_position(params):
-    """Modify position stop loss / take profit"""
+    """Apply specified protective levels to a verified position."""
+    if not _valid_ticket(params.get("positionId")):
+        return _close_ownership_error("MODIFY_POSITION_ID_INVALID")
     position_id = int(params["positionId"])
-    sl = float(params.get("sl", 0))
-    tp = float(params.get("tp", 0))
+    expected = params.get("expectedOwnership")
+    if not isinstance(expected, dict):
+        return _close_ownership_error("MODIFY_OWNERSHIP_REQUIRED")
 
-    # Find the position to get symbol
-    positions = mt5.positions_get(ticket=position_id)
-    if positions is None or len(positions) == 0:
-        return {"success": False, "error": f"Position {position_id} not found"}
+    levels = {}
+    for key in ("sl", "tp"):
+        value = params.get(key)
+        if value is None:
+            continue
+        try:
+            if type(value) not in (int, float) or not math.isfinite(value) or value < 0:
+                return _close_ownership_error("MODIFY_PROTECTIVE_LEVEL_INVALID")
+        except OverflowError:
+            return _close_ownership_error("MODIFY_PROTECTIVE_LEVEL_INVALID")
+        levels[key] = float(value)
+    if not levels:
+        return _close_ownership_error("MODIFY_PROTECTIVE_LEVEL_REQUIRED")
 
-    position = positions[0]
+    try:
+        position = _close_ownership_snapshot(position_id, expected, final=True, for_modify=True)
+    except Exception as exc:
+        code = str(exc) if str(exc).startswith("CLOSE_OWNERSHIP_") else "CLOSE_OWNERSHIP_QUERY_UNAVAILABLE"
+        return _close_ownership_error(code)
 
     request = {
         "action": mt5.TRADE_ACTION_SLTP,
         "symbol": position.symbol,
         "position": position_id,
-        "sl": sl,
-        "tp": tp,
+        "sl": levels["sl"] if "sl" in levels else getattr(position, "sl", None),
+        "tp": levels["tp"] if "tp" in levels else getattr(position, "tp", None),
     }
+    if any(type(request[key]) not in (int, float) or not math.isfinite(request[key]) or request[key] < 0
+           for key in ("sl", "tp")):
+        return _close_ownership_error("MODIFY_BROKER_PROTECTIVE_LEVEL_UNVERIFIED")
 
     result = mt5.order_send(request)
     if result is None:
@@ -842,14 +1546,24 @@ def handle_modify_position(params):
 def handle_get_candles(params):
     """Get historical candles"""
     symbol = params["symbol"]
-    timeframe_str = params.get("timeframe", "1h")
+    requested_timeframe = params.get("timeframe", "1h")
+    timeframe_str = normalize_timeframe_key(requested_timeframe)
     limit = int(params.get("limit", 500))
     start_time = params.get("startTime")
     end_time = params.get("endTime")
+    closed_only = params.get("closedOnly", False)
+    if not isinstance(closed_only, bool):
+        return {"success": False, "error": "Candle closedOnly must be a boolean"}
+    try:
+        start_position = int(params.get("startPosition", 0))
+    except (TypeError, ValueError):
+        return {"success": False, "error": "Candle startPosition must be a non-negative integer"}
+    if start_position < 0:
+        return {"success": False, "error": "Candle startPosition must be a non-negative integer"}
 
     tf = TIMEFRAME_MAP.get(timeframe_str)
     if tf is None:
-        return {"success": False, "error": f"Unknown timeframe: {timeframe_str}"}
+        return {"success": False, "error": f"Unknown timeframe: {requested_timeframe}"}
 
     # Ensure symbol is selected
     symbol_info = mt5.symbol_info(symbol)
@@ -858,6 +1572,7 @@ def handle_get_candles(params):
     if not symbol_info.visible:
         mt5.symbol_select(symbol, True)
 
+    uses_time_query = bool(start_time)
     if start_time and end_time:
         try:
             dt_from = datetime.fromisoformat(start_time.replace("Z", "+00:00"))
@@ -869,10 +1584,11 @@ def handle_get_candles(params):
         except (ValueError, AttributeError):
             dt_to = datetime.fromtimestamp(int(end_time) / 1000, tz=timezone.utc)
 
+        range_error = None
         if should_chunk_range(timeframe_str, dt_from, dt_to):
             rates, chunk_error = copy_rates_range_chunked(symbol, tf, dt_from, dt_to, timeframe_str)
             if rates is None:
-                return {"success": False, "error": f"Failed to get candles for {symbol}: {chunk_error}"}
+                range_error = chunk_error
         else:
             rates = mt5.copy_rates_range(symbol, tf, dt_from, dt_to)
             if rates is None:
@@ -885,10 +1601,28 @@ def handle_get_candles(params):
                 ):
                     rates, chunk_error = copy_rates_range_chunked(symbol, tf, dt_from, dt_to, timeframe_str)
                     if rates is None:
-                        return {"success": False, "error": f"Failed to get candles for {symbol}: {chunk_error}"}
+                        range_error = chunk_error
+                else:
+                    range_error = error
 
-        if rates is not None and len(rates) > limit:
-            rates = rates[-limit:]
+        if rates is None or len(rates) == 0:
+            fallback_rates, fallback_error = copy_rates_from_range_fallback(
+                symbol,
+                tf,
+                dt_from,
+                dt_to,
+                timeframe_str,
+                limit,
+            )
+            if fallback_rates is not None and len(fallback_rates) > 0:
+                rates = fallback_rates
+            elif range_error is not None and not is_success_last_error(range_error):
+                return {"success": False, "error": f"Failed to get candles for {symbol}: {range_error}"}
+            elif fallback_error is not None and not is_success_last_error(fallback_error):
+                return {"success": False, "error": f"Failed to get candles for {symbol}: {fallback_error}"}
+            else:
+                rates = []
+
     elif start_time:
         # copy_rates_from returns candles at/before the requested time, so keep this
         # path only for backward-looking fetches used by live analysis.
@@ -899,16 +1633,54 @@ def handle_get_candles(params):
 
         rates = mt5.copy_rates_from(symbol, tf, dt, limit)
     else:
-        rates = mt5.copy_rates_from_pos(symbol, tf, 0, limit)
+        effective_start_position = max(start_position, 1) if closed_only else start_position
+        rates = mt5.copy_rates_from_pos(symbol, tf, effective_start_position, limit)
 
-    if rates is None or len(rates) == 0:
+    if rates is None:
         error = mt5.last_error()
-        return {"success": False, "error": f"Failed to get candles for {symbol}: {error}"}
+        if is_success_last_error(error):
+            rates = []
+        else:
+            return {"success": False, "error": f"Failed to get candles for {symbol}: {error}"}
+
+    if closed_only and uses_time_query:
+        latest_closed_rates = mt5.copy_rates_from_pos(symbol, tf, 1, 1)
+        if latest_closed_rates is None or len(latest_closed_rates) == 0:
+            error = mt5.last_error()
+            return {
+                "success": False,
+                "error": (
+                    f"Failed to resolve latest closed candle for {symbol} {timeframe_str} "
+                    f"from MT5 position=1: {error}"
+                ),
+            }
+
+        latest_closed_timestamp = int(latest_closed_rates[-1][0])
+        timeframe_seconds = TIMEFRAME_TO_SECONDS.get(timeframe_str)
+        latest_rates = mt5.copy_rates_from_pos(symbol, tf, 0, 1) if end_time and timeframe_seconds else None
+        if latest_rates is not None and len(latest_rates) > 0:
+            latest_timestamp = int(latest_rates[-1][0])
+            # During a market closure, position zero can still be the final
+            # completed bar. Keep it once its full UTC interval has elapsed.
+            if (
+                latest_timestamp > latest_closed_timestamp
+                and latest_timestamp + timeframe_seconds <= datetime.now(timezone.utc).timestamp()
+            ):
+                latest_closed_timestamp = latest_timestamp
+        rates = [rate for rate in rates if int(rate[0]) <= latest_closed_timestamp]
+
+    if len(rates) > limit:
+        rates = rates[-limit:]
+
+    if len(rates) == 0:
+        return {"success": True, "result": []}
 
     candles = []
     for r in rates:
         candles.append({
             "time": datetime.fromtimestamp(r[0], tz=timezone.utc).isoformat(),
+            "sourceEpoch": int(r[0]),
+            "sourceEpochUnit": "seconds",
             "open": float(r[1]),
             "high": float(r[2]),
             "low": float(r[3]),
@@ -1057,24 +1829,24 @@ def handle_get_deals(params):
     dt_from = parse_datetime(start_time, datetime(2020, 1, 1, tzinfo=timezone.utc))
     dt_to = parse_datetime(end_time, datetime.now(timezone.utc))
 
-    if ticket:
-        deals = get_order_deals(ticket)
-    elif position_id:
-        deals = get_position_deals(position_id)
-    else:
-        deals = mt5.history_deals_get(dt_from, dt_to)
-
-    if deals is None:
-        error = mt5.last_error()
-        if error[0] != 0:
-            return {"success": False, "error": f"Failed to get deals: {error}"}
-        return {"success": True, "result": []}
+    try:
+        if ticket:
+            deals = get_order_deals(ticket)
+        elif position_id:
+            deals = get_position_deals(position_id)
+        else:
+            deals = query_deal_history(dt_from, dt_to)
+    except DealHistoryUnavailable:
+        return {"success": False, "error": "Broker deal history unavailable",
+                "codeName": "BROKER_DEAL_HISTORY_UNAVAILABLE"}
 
     result = []
+    exact_identity_lookup = bool(ticket or position_id)
     for d in sort_deals(deals):
-        deal_time = datetime.fromtimestamp(d.time, tz=timezone.utc)
-        if deal_time < dt_from or deal_time > dt_to:
-            continue
+        if not exact_identity_lookup:
+            deal_time = datetime.fromtimestamp(d.time, tz=timezone.utc)
+            if deal_time < dt_from or deal_time > dt_to:
+                continue
         result.append(serialize_deal(d))
 
     return {"success": True, "result": result}
@@ -1087,8 +1859,13 @@ HANDLERS = {
     "getAccountInfo": handle_get_account_info,
     "getPositions": handle_get_positions,
     "getOrders": handle_get_orders,
+    "getOrderFinality": handle_get_order_finality,
     "preflightOrder": handle_preflight_order,
     "placeOrder": handle_place_order,
+    "verifyEntryProtection": handle_verify_entry_protection,
+    "getEntryOrderFinality": handle_get_entry_order_finality,
+    "findHistoricalPaperEntryOrder": handle_find_paper_entry_order,
+    "cancelOrder": handle_cancel_order,
     "closePosition": handle_close_position,
     "partialClosePosition": handle_partial_close_position,
     "modifyPosition": handle_modify_position,

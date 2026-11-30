@@ -31,7 +31,12 @@ const tradeManagementConfig = require('./tradeManagementConfig');
 const { getInstrument } = require('../config/instruments');
 const instrumentValuation = require('../utils/instrumentValuation');
 const { positionsDb } = require('../config/db');
+const { isAppliedPartialCloseResult } = require('./positionCloseCoordinator');
 const auditService = require('./auditService');
+const {
+  createInitialPostBeCaptureState,
+  hasActiveOrCompletedCapture,
+} = require('../utils/postBreakevenCandleCapture');
 
 const EVENT = Object.freeze({
   EARLY_PROTECTION_MONITORING: 'EARLY_PROTECTION_MONITORING',
@@ -42,6 +47,7 @@ const EVENT = Object.freeze({
   BREAKEVEN_MOVED: 'BREAKEVEN_MOVED',
   PARTIAL_TP_SUGGESTED: 'PARTIAL_TP_SUGGESTED',
   PARTIAL_TP_EXECUTED: 'PARTIAL_TP_EXECUTED',
+  PARTIAL_TP_PENDING: 'PARTIAL_TP_PENDING',
   PARTIAL_TP_SKIPPED_INVALID_VOLUME: 'PARTIAL_TP_SKIPPED_INVALID_VOLUME',
   SETUP_INVALIDATED: 'SETUP_INVALIDATED',
   INVALIDATION_EXIT: 'INVALIDATION_EXIT',
@@ -58,6 +64,11 @@ const TELEGRAM_NOTIFY_TYPES = new Set([
   EVENT.EARLY_ADVERSE_EXIT,
   EVENT.NEWS_PROTECTIVE_BREAKEVEN,
   EVENT.INVALIDATION_EXIT,
+]);
+
+const POST_BE_CAPTURE_EVENT_TYPES = new Set([
+  EVENT.BREAKEVEN_MOVED,
+  EVENT.NEWS_PROTECTIVE_BREAKEVEN,
 ]);
 
 /**
@@ -98,7 +109,7 @@ function _isAlreadyAtBreakeven(position, instrument) {
   if (!position || !instrument) return false;
   const entryPrice = Number(position.entryPrice);
   const currentSl = Number(position.currentSl);
-  if (!Number.isFinite(entryPrice) || !Number.isFinite(currentSl)) return false;
+  if (!Number.isFinite(entryPrice) || entryPrice <= 0 || !Number.isFinite(currentSl) || currentSl <= 0) return false;
   const tolerance = Number(instrument.pipSize || 0.0001) * 0.5;
   if (String(position.type || '').toUpperCase() === 'SELL') {
     return currentSl <= entryPrice + tolerance;
@@ -328,19 +339,22 @@ class TradeManagementService {
           } else {
             const partialResult = await this._tryPartialClose({
               position, actions, volume: plan.volume,
-              remaining: plan.remaining,
             });
-            events.push(await this._record(position, EVENT.PARTIAL_TP_EXECUTED, {
+            events.push(await this._record(position, partialResult.success ? EVENT.PARTIAL_TP_EXECUTED : EVENT.PARTIAL_TP_PENDING, {
               ...baseDetails,
               action: 'PARTIAL_TAKE_PROFIT',
               reason: 'allowPartialTakeProfit=true',
               ratio: policy.partialCloseRatio,
-              volume: plan.volume,
-              remaining: plan.remaining,
+              requestedVolume: plan.volume,
+              volume: partialResult.success ? partialResult.result.receipt.actualClosedVolume : null,
+              remaining: partialResult.result?.receipt?.remainingVolume ?? null,
               success: partialResult.success,
               error: partialResult.error || null,
               mt5Result: partialResult.result || null,
             }));
+            // The snapshot predates a possibly submitted partial; no further
+            // invalidation/news/close action is safe in this same scan.
+            return events;
           }
         }
       }
@@ -495,6 +509,7 @@ class TradeManagementService {
   }
 
   _partialAlreadyTakenByService(position) {
+    if ((position?.partialCloseCompletedKeys || []).includes('trade_management:partial')) return true;
     const events = Array.isArray(position?.managementEvents) ? position.managementEvents : [];
     return events.some((event) => event && event.type === EVENT.PARTIAL_TP_EXECUTED && event.status === 'success');
   }
@@ -518,7 +533,7 @@ class TradeManagementService {
     }
   }
 
-  async _tryPartialClose({ position, actions, volume, remaining = null }) {
+  async _tryPartialClose({ position, actions, volume }) {
     const fn = actions && typeof actions.partialCloseFn === 'function' ? actions.partialCloseFn : null;
     if (!fn) return { success: false, error: 'partialCloseFn not provided' };
 
@@ -527,15 +542,11 @@ class TradeManagementService {
       if (!stillExists) return { success: false, error: 'position not found before partial close' };
 
       const result = await fn(position, volume);
-      const nextLotSize = Number.isFinite(Number(remaining))
-        ? Number(remaining)
-        : parseFloat((Number(position.lotSize) - Number(volume)).toFixed(8));
-      if (Number.isFinite(nextLotSize) && nextLotSize > 0) {
-        await this._updatePositionFields(position, {
-          lotSize: nextLotSize,
-          lastTradeManagementSyncAt: new Date().toISOString(),
-        });
-      }
+      if (!isAppliedPartialCloseResult(result, position, volume, 'trade_management:partial')) return {
+        success: false, result, error: result?.code || 'PARTIAL_CLOSE_UNCONFIRMED',
+      };
+      // Only the coordinator persists quantity and trigger markers.
+      position.lotSize = result.receipt.remainingVolume;
       return { success: true, result };
     } catch (err) {
       return { success: false, error: err && err.message ? err.message : String(err) };
@@ -586,7 +597,13 @@ class TradeManagementService {
   async _verifyPositionExists(position) {
     try {
       const fresh = await positionsDb.findOne({ _id: position._id });
-      return Boolean(fresh && fresh._id);
+      return Boolean(fresh && fresh._id && fresh.status === 'OPEN'
+        && (!fresh.closeSubmissionState || fresh.closeSubmissionState === 'NOT_SUBMITTED')
+        && (!fresh.partialCloseIntent || ['APPLIED', 'NOT_SUBMITTED'].includes(fresh.partialCloseIntent.state))
+        && fresh.accountKey === position.accountKey
+        && String(fresh.mt5PositionId) === String(position.mt5PositionId)
+        && fresh.symbol === position.symbol && fresh.type === position.type
+        && Number(fresh.lotSize) === Number(position.lotSize));
     } catch (err) {
       return false;
     }
@@ -635,15 +652,33 @@ class TradeManagementService {
       const fresh = await positionsDb.findOne({ _id: position._id });
       const existing = Array.isArray(fresh?.managementEvents) ? fresh.managementEvents : [];
       const next = [...existing, event];
+      const patch = { managementEvents: next };
+      const basePosition = fresh || position;
+      if (
+        event.status === 'success'
+        && POST_BE_CAPTURE_EVENT_TYPES.has(event.type)
+        && !hasActiveOrCompletedCapture(basePosition)
+      ) {
+        patch.postBreakevenCandleCapture = createInitialPostBeCaptureState({
+          position: basePosition,
+          triggerEventId: event.id,
+          triggerType: event.type,
+          triggerPrice: event.currentPrice ?? event.newSl ?? null,
+          startedAt: event.createdAt,
+        });
+      }
       if (this._writer) {
-        await this._writer(position._id, { managementEvents: next });
+        await this._writer(position._id, patch);
       } else {
-        await positionsDb.update({ _id: position._id }, { $set: { managementEvents: next } });
+        await positionsDb.update({ _id: position._id }, { $set: patch });
       }
       if (Array.isArray(position.managementEvents)) {
         position.managementEvents.push(event);
       } else {
         position.managementEvents = next;
+      }
+      if (patch.postBreakevenCandleCapture) {
+        position.postBreakevenCandleCapture = patch.postBreakevenCandleCapture;
       }
     } catch (err) {
       // Persistence failure must not break the scan loop.

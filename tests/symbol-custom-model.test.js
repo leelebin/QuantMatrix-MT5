@@ -99,7 +99,7 @@ describe('SymbolCustom model', () => {
       },
       parameterSchema: [{ key: 'lookback', type: 'number' }],
       parameters: { lookback: 20 },
-      riskConfig: { riskWeight: 0.75 },
+      riskConfig: { riskWeight: 0.75, allowAggressiveMinLot: true },
       hypothesis: 'JPY trend continuation after London open',
     });
 
@@ -118,7 +118,10 @@ describe('SymbolCustom model', () => {
       version: 1,
       parameterSchema: [{ key: 'lookback', type: 'number' }],
       parameters: { lookback: 20 },
-      riskConfig: expect.objectContaining({ riskWeight: 0.75 }),
+      riskConfig: expect.objectContaining({
+        riskWeight: 0.75,
+        allowAggressiveMinLot: true,
+      }),
       createdAt: expect.any(Date),
       updatedAt: expect.any(Date),
     }));
@@ -151,7 +154,7 @@ describe('SymbolCustom model', () => {
       allowLive: 'yes',
       parameterSchema: {},
       parameters: [],
-      riskConfig: { riskWeight: 'heavy' },
+      riskConfig: { riskWeight: 'heavy', allowAggressiveMinLot: 'yes' },
     }))
       .rejects
       .toMatchObject({
@@ -165,6 +168,7 @@ describe('SymbolCustom model', () => {
           expect.objectContaining({ field: 'parameterSchema' }),
           expect.objectContaining({ field: 'parameters' }),
           expect.objectContaining({ field: 'riskConfig.riskWeight' }),
+          expect.objectContaining({ field: 'riskConfig.allowAggressiveMinLot' }),
         ]),
       });
   });
@@ -198,6 +202,7 @@ describe('SymbolCustom model', () => {
         maxRiskPerTradePct: null,
         maxDailyLossR: null,
         maxConsecutiveLosses: null,
+        allowAggressiveMinLot: false,
       },
     }));
   });
@@ -261,6 +266,31 @@ describe('SymbolCustom model', () => {
       parameters: { lookback: 34, threshold: 0.6 },
       updatedAt: expect.any(Date),
     }));
+  });
+
+  test('partial riskConfig update preserves existing risk limits', async () => {
+    const { SymbolCustom } = loadSymbolCustomModel();
+    const created = await SymbolCustom.create({
+      symbol: 'US30',
+      symbolCustomName: 'US30_PROBABILITY_RANGE_SCALPER_V1',
+      riskConfig: {
+        maxRiskPerTradePct: 0.15,
+        maxDailyLossR: 2,
+        maxConsecutiveLosses: 2,
+      },
+    });
+
+    const updated = await SymbolCustom.update(created._id, {
+      riskConfig: { allowAggressiveMinLot: true },
+    });
+
+    expect(updated.riskConfig).toEqual({
+      riskWeight: null,
+      maxRiskPerTradePct: 0.15,
+      maxDailyLossR: 2,
+      maxConsecutiveLosses: 2,
+      allowAggressiveMinLot: true,
+    });
   });
 
   test('duplicate forces execution-related switches off', async () => {

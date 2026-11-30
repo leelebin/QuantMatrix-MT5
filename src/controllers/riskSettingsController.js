@@ -1,5 +1,7 @@
 const RiskProfile = require('../models/RiskProfile');
 const strategyDailyStopService = require('../services/strategyDailyStopService');
+const mt5Service = require('../services/mt5Service');
+const riskAccountingService = require('../services/riskAccountingService');
 
 async function buildRiskSettingsPayload() {
   const profiles = await RiskProfile.findAll();
@@ -88,22 +90,17 @@ exports.getStrategyDailyStops = async (req, res) => {
   try {
     const scope = strategyDailyStopService.normalizeScope(req.query?.scope || 'live');
     const config = await strategyDailyStopService.getActiveConfig();
-    const todayStoppedStrategies = await strategyDailyStopService.getTodayStoppedStrategies({ scope }, config);
-    const { tradingDay, resetAt } = strategyDailyStopService.resolveTradingDay(new Date(), config);
-    const blockedEntriesToday = strategyDailyStopService.getBlockedEntriesToday(tradingDay, scope);
-
-    res.json({
-      success: true,
-      data: {
-        scope,
-        config,
-        tradingDay,
-        resetAt,
-        todayStoppedStrategies,
-        todayStoppedStrategiesCount: todayStoppedStrategies.length,
-        blockedEntriesTodayByStrategyDailyStop: blockedEntriesToday,
-      },
-    });
+    const broker = mt5Service.getScopedService(scope);
+    let projection = null;
+    if (broker.isConnected()) {
+      try {
+        const accountInfo = await broker.getAccountInfo();
+        projection = await riskAccountingService.projectAccount({ scope, accountInfo });
+      } catch (_) {
+        projection = null;
+      }
+    }
+    res.json({ success: true, data: { ...strategyDailyStopService.buildProjectedStatus(scope, projection, config), config } });
   } catch (err) {
     sendError(res, err);
   }

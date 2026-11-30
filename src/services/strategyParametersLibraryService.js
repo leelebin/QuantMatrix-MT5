@@ -1,4 +1,5 @@
 const Strategy = require('../models/Strategy');
+const StrategyInstance = require('../models/StrategyInstance');
 const RiskProfile = require('../models/RiskProfile');
 const { getStrategyInstance } = require('./strategyInstanceService');
 const breakevenService = require('./breakevenService');
@@ -38,15 +39,33 @@ function buildRiskParameterSummary(resolvedParameters = {}) {
 }
 
 async function listAssignedStrategyRiskStatuses() {
-  const [strategies, activeProfile] = await Promise.all([
+  const [strategies, activeProfile, instances] = await Promise.all([
     Strategy.findAll(),
     RiskProfile.getActive(),
+    StrategyInstance.findAll(),
   ]);
 
   const rows = [];
+  const runtimeEnabledSymbolsByStrategy = new Map();
+  for (const instance of instances || []) {
+    if (!instance?.strategyName || !instance?.symbol) continue;
+    const paperEnabled = instance.paperEnabled !== undefined
+      ? instance.paperEnabled !== false
+      : instance.enabled !== false;
+    if (paperEnabled !== true && instance.liveEnabled !== true) continue;
+    if (!runtimeEnabledSymbolsByStrategy.has(instance.strategyName)) {
+      runtimeEnabledSymbolsByStrategy.set(instance.strategyName, new Set());
+    }
+    runtimeEnabledSymbolsByStrategy.get(instance.strategyName).add(instance.symbol);
+  }
 
   for (const strategy of strategies || []) {
-    const assignedSymbols = [...new Set(Array.isArray(strategy.symbols) ? strategy.symbols : [])];
+    const assignedSymbols = [
+      ...new Set([
+        ...(Array.isArray(strategy.symbols) ? strategy.symbols : []),
+        ...[...(runtimeEnabledSymbolsByStrategy.get(strategy.name) || new Set())],
+      ]),
+    ];
 
     for (const symbol of assignedSymbols) {
       const strategyInstance = await getStrategyInstance(symbol, strategy.name, { activeProfile });

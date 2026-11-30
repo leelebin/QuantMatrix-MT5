@@ -77,6 +77,23 @@ function buildConfiguredSymbolSets(strategies = []) {
   );
 }
 
+function buildRuntimeUnionSymbolSets({ strategies = [], instances = [], symbols = [] } = {}) {
+  const validSymbolSet = new Set(symbols);
+  const validStrategySet = new Set(strategies.map((strategy) => strategy.name));
+  const unionByStrategy = new Map(strategies.map((strategy) => [strategy.name, new Set()]));
+
+  for (const instance of instances || []) {
+    if (!instance || !validStrategySet.has(instance.strategyName) || !validSymbolSet.has(instance.symbol)) {
+      continue;
+    }
+    if (isEnabledForScope(instance, 'paper') || isEnabledForScope(instance, 'live')) {
+      unionByStrategy.get(instance.strategyName).add(instance.symbol);
+    }
+  }
+
+  return unionByStrategy;
+}
+
 function buildRuntimeMatrixPayload({
   scope,
   symbols,
@@ -86,15 +103,24 @@ function buildRuntimeMatrixPayload({
   summary = null,
 }) {
   const enabledBySymbol = buildEmptyEnabledBySymbol(symbols);
+  const paperEnabledBySymbol = buildEmptyEnabledBySymbol(symbols);
+  const liveEnabledBySymbol = buildEmptyEnabledBySymbol(symbols);
   const validSymbolSet = new Set(symbols);
 
   for (const strategy of strategies) {
     for (const symbol of symbols) {
       const instance = instanceMap.get(buildInstanceKey(strategy.name, symbol));
-      if (!isEnabledForScope(instance, scope)) {
+      if (!validSymbolSet.has(symbol)) {
         continue;
       }
-      if (!validSymbolSet.has(symbol)) {
+
+      if (isEnabledForScope(instance, 'paper')) {
+        paperEnabledBySymbol[symbol].push(strategy.name);
+      }
+      if (isEnabledForScope(instance, 'live')) {
+        liveEnabledBySymbol[symbol].push(strategy.name);
+      }
+      if (!isEnabledForScope(instance, scope)) {
         continue;
       }
       enabledBySymbol[symbol].push(strategy.name);
@@ -106,6 +132,10 @@ function buildRuntimeMatrixPayload({
     symbols,
     strategies: normalizeStrategyList(strategies),
     enabledBySymbol,
+    scopeEnabledBySymbol: {
+      paper: paperEnabledBySymbol,
+      live: liveEnabledBySymbol,
+    },
     enabledByStrategy: buildEnabledByStrategy(strategies, enabledBySymbol),
     changes,
     summary: summary || {
@@ -185,31 +215,33 @@ function buildChanges({ scope, strategies, symbols, beforeSet, afterSet, configu
   return changes;
 }
 
-async function ensureConfiguredSymbols({ strategies, symbols, enabledBySymbol }) {
+function sortSymbolsByInstrumentOrder(symbols = [], instrumentSymbols = []) {
   const symbolOrder = new Map(symbols.map((symbol, index) => [symbol, index]));
+  return [...new Set(instrumentSymbols)].sort((left, right) => (
+    (symbolOrder.get(left) ?? Number.MAX_SAFE_INTEGER)
+    - (symbolOrder.get(right) ?? Number.MAX_SAFE_INTEGER)
+  ));
+}
 
+async function syncConfiguredSymbolsToRuntimeUnion({ strategies, instances, symbols }) {
+  const unionByStrategy = buildRuntimeUnionSymbolSets({ strategies, instances, symbols });
+  const syncChanges = [];
   for (const strategy of strategies) {
-    const currentSymbols = new Set(Array.isArray(strategy.symbols) ? strategy.symbols : []);
-    let changed = false;
-
-    for (const [symbol, strategyNames] of Object.entries(enabledBySymbol)) {
-      if (!strategyNames.includes(strategy.name) || currentSymbols.has(symbol)) {
-        continue;
-      }
-      currentSymbols.add(symbol);
-      changed = true;
-    }
-
-    if (!changed) {
+    const currentSymbols = [...new Set(Array.isArray(strategy.symbols) ? strategy.symbols : [])];
+    const nextSymbols = sortSymbolsByInstrumentOrder(symbols, [...(unionByStrategy.get(strategy.name) || new Set())]);
+    if (JSON.stringify(currentSymbols) === JSON.stringify(nextSymbols)) {
       continue;
     }
 
-    const nextSymbols = [...currentSymbols].sort((left, right) => (
-      (symbolOrder.get(left) ?? Number.MAX_SAFE_INTEGER)
-      - (symbolOrder.get(right) ?? Number.MAX_SAFE_INTEGER)
-    ));
     await Strategy.update(strategy._id, { symbols: nextSymbols });
+    syncChanges.push({
+      strategyName: strategy.name,
+      before: currentSymbols,
+      after: nextSymbols,
+    });
   }
+
+  return syncChanges;
 }
 
 async function getRuntimeMatrix({ scope = 'paper' } = {}) {
@@ -259,12 +291,6 @@ async function updateRuntimeMatrix({ scope = 'paper', enabledBySymbol } = {}) {
     configuredSymbolSets,
   });
 
-  await ensureConfiguredSymbols({
-    strategies,
-    symbols,
-    enabledBySymbol: normalizedEnabledBySymbol,
-  });
-
   for (const change of changes) {
     const patch = normalizedScope === 'live'
       ? { liveEnabled: change.after }
@@ -273,6 +299,11 @@ async function updateRuntimeMatrix({ scope = 'paper', enabledBySymbol } = {}) {
   }
 
   const updatedInstances = await StrategyInstance.findAll();
+  const assignmentSyncChanges = await syncConfiguredSymbolsToRuntimeUnion({
+    strategies,
+    instances: updatedInstances,
+    symbols,
+  });
   const updatedStrategies = await Strategy.findAll();
   const updatedInstanceMap = buildInstanceMap(updatedInstances);
   const summary = {
@@ -281,6 +312,7 @@ async function updateRuntimeMatrix({ scope = 'paper', enabledBySymbol } = {}) {
     enabledCount: changes.filter((change) => change.after === true).length,
     disabledCount: changes.filter((change) => change.after === false).length,
     createdConfigurationCount: changes.filter((change) => change.createdConfiguration === true).length,
+    assignmentSyncCount: assignmentSyncChanges.length,
   };
 
   return buildRuntimeMatrixPayload({
@@ -294,7 +326,9 @@ async function updateRuntimeMatrix({ scope = 'paper', enabledBySymbol } = {}) {
 }
 
 module.exports = {
+  buildRuntimeUnionSymbolSets,
   getRuntimeMatrix,
   normalizeScope,
+  syncConfiguredSymbolsToRuntimeUnion,
   updateRuntimeMatrix,
 };

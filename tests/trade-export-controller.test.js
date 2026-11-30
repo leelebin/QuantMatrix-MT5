@@ -42,6 +42,10 @@ function createRes() {
       this.body = body;
       return this;
     },
+    json(body) {
+      this.body = body;
+      return this;
+    },
   };
 }
 
@@ -94,5 +98,41 @@ describe('trade export controller source selection', () => {
     expect(tradeLedgerService.getRows).not.toHaveBeenCalled();
     expect(buildExportFilename).toHaveBeenCalledWith(expect.objectContaining({ source: 'broker' }));
     expect(res.body).toBe('csv-body');
+  });
+
+  test('builds ledger stats from closed trades with profitLoss', async () => {
+    tradeLedgerService.normalizeLedgerSource.mockReturnValue('matched');
+    tradeLedgerService.getRows.mockResolvedValue([
+      { status: 'CLOSED', profitLoss: 12.5 },
+      { status: 'CLOSED', profitLoss: -2.5 },
+      { status: 'OPEN', profitLoss: 99 },
+      { status: 'CLOSED', profitLoss: null },
+    ]);
+
+    const req = { query: { source: 'matched', symbol: 'EURUSD' } };
+    const res = createRes();
+
+    await positionController.getTradeLedgerStats(req, res);
+
+    expect(tradeLedgerService.getRows).toHaveBeenCalledWith({
+      source: 'matched',
+      filters: {
+        symbol: 'EURUSD',
+        strategy: undefined,
+        status: undefined,
+        startDate: undefined,
+        endDate: undefined,
+      },
+    });
+    expect(res.body).toEqual({
+      success: true,
+      source: 'matched',
+      data: {
+        totalTrades: 2,
+        winRate: 0.5,
+        totalProfit: 10,
+        averageProfit: 5,
+      },
+    });
   });
 });

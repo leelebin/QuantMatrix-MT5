@@ -15,6 +15,10 @@ describe('TradeLog metadata', () => {
   test('logOpen preserves SymbolCustom metadata fields', async () => {
     await TradeLog.logOpen({
       symbol: 'USDJPY',
+      accountKey: 'acct_demo',
+      accountBroker: 'Elev8',
+      accountLogin: '230044684',
+      accountServer: 'Elev8-Demo2',
       type: 'BUY',
       lotSize: 0.1,
       entryPrice: 156.12,
@@ -28,6 +32,10 @@ describe('TradeLog metadata', () => {
       parameterSnapshot: { risk: 0.5 },
       setupType: 'macro_reversal',
       scope: 'paper',
+      accountKey: 'acct_demo',
+      accountBroker: 'Elev8',
+      accountLogin: '230044684',
+      accountServer: 'Elev8-Demo2',
       positionDbId: 'paper-position-1',
     });
 

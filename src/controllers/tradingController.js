@@ -6,10 +6,8 @@ const riskManager = require('../services/riskManager');
 const strategyDailyStopService = require('../services/strategyDailyStopService');
 const indicatorService = require('../services/indicatorService');
 const websocketService = require('../services/websocketService');
-const tradeNotificationService = require('../services/tradeNotificationService');
+const notificationHubService = require('../services/notificationHubService');
 const Strategy = require('../models/Strategy');
-const ExecutionAudit = require('../models/ExecutionAudit');
-const { positionsDb, tradesDb } = require('../config/db');
 const {
   CadenceScheduler,
   buildAssignmentStats,
@@ -17,10 +15,11 @@ const {
   listActiveAssignments,
 } = require('../services/assignmentRuntimeService');
 const { getAllSymbols, getInstrument, instruments, INSTRUMENT_CATEGORIES } = require('../config/instruments');
-const { buildBrokerComment, buildTradeComment } = require('../utils/tradeComment');
-const { buildOpenTradeCapture } = require('../utils/tradeDataCapture');
 const symbolResolver = require('../services/symbolResolver');
 const liveTradingPermissionService = require('../services/liveTradingPermissionService');
+const symbolCustomLiveRuntimeService = require('../services/symbolCustomLiveRuntimeService');
+const symbolCustomPaperCandleProviderService = require('../services/symbolCustomPaperCandleProviderService');
+const { resolveEntryMode } = require('../services/riskLocalLedgerProjection');
 
 let tradingScheduler = null;
 
@@ -55,28 +54,6 @@ function createHttpError(message, statusCode = 400, details = null) {
   return error;
 }
 
-function ensureDebugTradingAllowed(accountInfo = {}) {
-  const mode = mt5Service.getAccountModeName(accountInfo);
-  const isPaperLike = accountInfo.isDemo === true
-    || accountInfo.isContest === true
-    || mode === 'DEMO'
-    || mode === 'CONTEST';
-
-  if (isPaperLike) {
-    mt5Service.ensurePaperTradingAccount(accountInfo);
-    return {
-      mode,
-      scope: 'paper',
-    };
-  }
-
-  mt5Service.ensureLiveTradingAllowed(accountInfo);
-  return {
-    mode,
-    scope: 'live',
-  };
-}
-
 function normalizeManualVolume(volume, instrument) {
   const numericVolume = Number(volume);
   if (!Number.isFinite(numericVolume) || numericVolume <= 0) {
@@ -104,31 +81,7 @@ function normalizeManualVolume(volume, instrument) {
   return normalizedVolume;
 }
 
-async function recordTestOrderAudit(stage, status, signal, extra = {}) {
-  const audit = await ExecutionAudit.create({
-    scope: 'live',
-    stage,
-    status,
-    symbol: signal?.symbol || extra.symbol || null,
-    type: signal?.signal || extra.type || null,
-    strategy: signal?.strategy || 'TestOrder',
-    volume: extra.volume ?? null,
-    code: extra.code ?? null,
-    codeName: extra.codeName || null,
-    message: extra.message || '',
-    accountMode: extra.accountInfo ? mt5Service.getAccountModeName(extra.accountInfo) : null,
-    accountLogin: extra.accountInfo?.login || null,
-    accountServer: extra.accountInfo?.server || null,
-    source: 'test_order',
-    details: extra.details || null,
-    createdAt: extra.createdAt || new Date(),
-  });
-
-  websocketService.broadcast('status', 'execution_audit', audit);
-  return audit;
-}
-
-async function buildProtectedTestSignal(symbol, direction, priceData) {
+async function buildProtectedTestSignal(symbol, direction, priceData, broker) {
   const instrument = getInstrument(symbol);
   if (!instrument) {
     throw createHttpError(`Unknown instrument: ${symbol}`);
@@ -141,7 +94,7 @@ async function buildProtectedTestSignal(symbol, direction, priceData) {
 
   let atr = null;
   try {
-    const candles = await mt5Service.getCandles(symbol, instrument.timeframe || '1h', null, 120);
+    const candles = await broker.getCandles(symbol, instrument.timeframe || '1h', null, 120);
     const closedCandles = Array.isArray(candles) && candles.length > 1 ? candles.slice(0, -1) : [];
     if (closedCandles.length >= 20) {
       const atrSeries = indicatorService.atr(closedCandles, 14);
@@ -180,112 +133,6 @@ async function buildProtectedTestSignal(symbol, direction, priceData) {
     reason: atr ? 'Protected live test order' : 'Protected live test order (fallback distance)',
     indicatorsSnapshot: atr ? { atr } : {},
   };
-}
-
-async function persistOpenedDebugTrade(signal, volume, order, brokerComment) {
-  const executedEntryPrice = order.entryDeal?.price || order.price || signal.entryPrice;
-  const openedAt = order.entryDeal?.time ? new Date(order.entryDeal.time) : new Date();
-  const mt5PositionId = order.positionId || order.orderId || null;
-  const mt5EntryDealId = order.entryDeal?.id || order.dealId || null;
-  const mt5Comment = order.entryDeal?.comment || brokerComment;
-  const tradeComment = buildTradeComment(signal, mt5Comment);
-  const entryCommission = Number(order.entryDeal?.commission) || 0;
-  const entrySwap = Number(order.entryDeal?.swap) || 0;
-  const entryFee = Number(order.entryDeal?.fee) || 0;
-  const openCapture = buildOpenTradeCapture(signal, {});
-  const slippageEstimate = Number.isFinite(Number(executedEntryPrice)) && Number.isFinite(Number(signal.entryPrice))
-    ? parseFloat((Number(executedEntryPrice) - Number(signal.entryPrice)).toFixed(10))
-    : null;
-
-  const position = await positionsDb.insert({
-    symbol: signal.symbol,
-    type: signal.signal,
-    entryPrice: executedEntryPrice,
-    currentPrice: executedEntryPrice,
-    currentSl: signal.sl,
-    currentTp: signal.tp,
-    lotSize: volume,
-    originalLotSize: volume,
-    mt5PositionId,
-    mt5EntryDealId,
-    mt5Comment,
-    strategy: signal.strategy,
-    comment: tradeComment,
-    confidence: signal.confidence,
-    reason: openCapture.signalReason || signal.reason,
-    atrAtEntry: signal.indicatorsSnapshot?.atr || 0,
-    ...openCapture,
-    partialsExecutedIndices: [],
-    maxFavourablePrice: executedEntryPrice,
-    requestedEntryPrice: signal.entryPrice || null,
-    slippageEstimate,
-    brokerRetcodeOpen: order.retcode ?? null,
-    indicatorsSnapshot: openCapture.indicatorsSnapshot,
-    unrealizedPl: 0,
-    openedAt,
-    status: 'OPEN',
-  });
-
-  await tradesDb.insert({
-    symbol: signal.symbol,
-    type: signal.signal,
-    entryPrice: executedEntryPrice,
-    sl: signal.sl,
-    tp: signal.tp,
-    lotSize: volume,
-    strategy: signal.strategy,
-    confidence: signal.confidence,
-    reason: openCapture.signalReason || signal.reason,
-    entryReason: openCapture.entryReason,
-    setupReason: openCapture.setupReason,
-    triggerReason: openCapture.triggerReason,
-    initialSl: openCapture.initialSl,
-    initialTp: openCapture.initialTp,
-    finalSl: openCapture.finalSl,
-    finalTp: openCapture.finalTp,
-    requestedEntryPrice: signal.entryPrice || null,
-    slippageEstimate,
-    brokerRetcodeOpen: order.retcode ?? null,
-    indicatorsSnapshot: openCapture.indicatorsSnapshot,
-    commission: entryCommission,
-    swap: entrySwap,
-    fee: entryFee,
-    mt5PositionId,
-    mt5OrderId: order.orderId || null,
-    mt5EntryDealId,
-    mt5Comment,
-    comment: tradeComment,
-    positionDbId: position._id,
-    status: 'OPEN',
-    openedAt,
-    closedAt: null,
-    exitPrice: null,
-    exitReason: null,
-    profitLoss: null,
-    profitPips: null,
-  });
-
-  websocketService.broadcast('trades', 'trade_opened', position);
-  websocketService.broadcast('positions', 'position_update', { action: 'opened', position });
-  await tradeNotificationService.notifyTradeOpened({
-    scope: 'live',
-    ...position,
-    symbol: position.symbol || signal.symbol,
-    type: position.type || signal.signal,
-    side: position.type || signal.signal,
-    entryPrice: position.entryPrice ?? executedEntryPrice,
-    stopLoss: position.currentSl ?? signal.sl,
-    takeProfit: position.currentTp ?? signal.tp,
-    volume: position.lotSize ?? volume,
-    strategy: position.strategy || signal.strategy,
-    confidence: position.confidence ?? signal.confidence,
-    reason: position.reason || openCapture.signalReason || signal.reason,
-    openedAt: position.openedAt || openedAt,
-    mt5OrderId: position.mt5OrderId || order.orderId || null,
-    mt5PositionId: position.mt5PositionId || mt5PositionId,
-  }, { immediate: true });
-
-  return position;
 }
 
 async function getLiveAssignments(activeProfile = null) {
@@ -467,6 +314,20 @@ function getTradingScheduler() {
   return tradingScheduler;
 }
 
+function startSymbolCustomLiveRuntime() {
+  return symbolCustomLiveRuntimeService.start({
+    getCandlesFn: symbolCustomPaperCandleProviderService.getSymbolCustomLiveCandles,
+  });
+}
+
+function stopSymbolCustomLiveRuntime() {
+  return symbolCustomLiveRuntimeService.stop();
+}
+
+function getSymbolCustomLiveRuntimeStatus() {
+  return symbolCustomLiveRuntimeService.getStatus();
+}
+
 // @desc    Start automated trading
 // @route   POST /api/trading/start
 exports.startTrading = async (req, res) => {
@@ -490,8 +351,15 @@ exports.startTrading = async (req, res) => {
     const assignmentStats = buildAssignmentStats(assignments);
     positionMonitor.start();
     getTradingScheduler().start();
+    const symbolCustomLiveRuntime = startSymbolCustomLiveRuntime();
 
     const signalScanBuckets = buildSignalScanBucketStatus(assignments, getTradingScheduler().getBucketStates());
+    queueLiveTradingSystemNotification('start', {
+      accountInfo,
+      assignmentStats,
+      symbolCustomLiveRuntime,
+      reconnected,
+    });
 
     res.json({
       success: true,
@@ -510,6 +378,7 @@ exports.startTrading = async (req, res) => {
         signalScanBuckets,
         scanBuckets: signalScanBuckets,
         positionMonitor: positionMonitor.getStatus(),
+        symbolCustomLiveRuntime,
         liveTradingAllowed: liveTradingPermissionService.isAllowLiveTradingEnabled(),
         allowLiveTradingPersisted: Boolean(liveTradingPermission?.persisted),
         liveConnection: buildLiveConnectionStatus(accountInfo, accountConfigMatch),
@@ -519,6 +388,9 @@ exports.startTrading = async (req, res) => {
   } catch (err) {
     console.error('[Trading] Start error:', err.message);
     const failure = buildLiveTradingStartFailure(err);
+    // Paper start always reports to Telegram; a failed live start used to be
+    // silent, which looked like "live never started". Report it explicitly.
+    queueLiveTradingSystemNotification('start_failed', { errorMessage: failure.message });
     res.status(500).json({ success: false, message: failure.message, data: failure.data });
   }
 };
@@ -535,12 +407,81 @@ exports.stopTrading = async (req, res) => {
     }
 
     positionMonitor.stop();
+    const symbolCustomLiveRuntime = stopSymbolCustomLiveRuntime();
+    queueLiveTradingSystemNotification('stop');
 
-    res.json({ success: true, message: 'Trading stopped' });
+    res.json({
+      success: true,
+      message: 'Trading stopped',
+      data: {
+        symbolCustomLiveRuntime,
+      },
+    });
   } catch (err) {
     res.status(500).json({ success: false, message: err.message });
   }
 };
+
+function queueLiveTradingSystemNotification(event, details = {}) {
+  const started = event === 'start';
+  const failed = event === 'start_failed';
+  const account = details.accountInfo || {};
+  const assignmentStats = details.assignmentStats || {};
+  const lines = failed
+    ? ['<b>System: START FAILED</b>', '', 'Live Trading did not start',
+      `Reason: ${escapeNotification(String(details.errorMessage || 'unknown error').slice(0, 500))}`]
+    : [
+      `<b>System: ${started ? 'START' : 'STOP'}</b>`,
+      '',
+      `Live Trading ${started ? 'started' : 'stopped'}`,
+    ];
+
+  if (started) {
+    lines.push(`Account: ${escapeNotification(account.login || '--')}`);
+    lines.push(`Server: ${escapeNotification(account.server || '--')}`);
+    if (account.balance !== undefined) {
+      lines.push(`Balance: ${formatNotificationNumber(account.balance)} ${escapeNotification(account.currency || '')}`.trim());
+    }
+    lines.push(`Active assignments: ${Number(assignmentStats.activeAssignments || 0)}`);
+    lines.push(`Active symbols: ${Number(assignmentStats.activeSymbols || 0)}`);
+    if (details.symbolCustomLiveRuntime) {
+      lines.push(`SymbolCustom live runtime: ${details.symbolCustomLiveRuntime.running ? 'running' : 'stopped'}`);
+    }
+    if (details.reconnected) {
+      lines.push('MT5: reconnected to configured live account');
+    }
+    lines.push(`Risk accounting entry mode: ${escapeNotification(resolveEntryMode())}`);
+  }
+
+  lines.push(`Time: ${new Date().toISOString().replace('T', ' ').slice(0, 19)}`);
+
+  try {
+    notificationHubService.enqueueTelegram({
+      type: 'system',
+      scope: 'live',
+      priority: 9,
+      title: failed ? 'Live trading start failed' : (started ? 'Live trading started' : 'Live trading stopped'),
+      message: lines.join('\n'),
+      immediate: true,
+    }).catch((error) => {
+      console.warn(`[Trading] Live system notification failed: ${error.message}`);
+    });
+  } catch (error) {
+    console.warn(`[Trading] Live system notification failed: ${error.message}`);
+  }
+}
+
+function escapeNotification(value) {
+  return notificationHubService._internals?.escapeHtml
+    ? notificationHubService._internals.escapeHtml(value)
+    : String(value ?? '');
+}
+
+function formatNotificationNumber(value) {
+  const numeric = Number(value);
+  if (!Number.isFinite(numeric)) return escapeNotification(value);
+  return numeric.toFixed(2);
+}
 
 // @desc    Get trading status
 // @route   GET /api/trading/status
@@ -578,22 +519,13 @@ exports.getStatus = async (req, res) => {
     let strategyDailyStopStatus = null;
     try {
       const config = await strategyDailyStopService.getActiveConfig();
-      const { tradingDay, resetAt } = strategyDailyStopService.resolveTradingDay(new Date(), config);
-      const todayStoppedStrategies = await strategyDailyStopService.getTodayStoppedStrategies({ scope: 'live' }, config);
-      strategyDailyStopStatus = {
-        scope: 'live',
-        enabled: config?.enabled !== false,
-        tradingDay,
-        resetAt,
-        todayStoppedStrategies,
-        todayStoppedStrategiesCount: todayStoppedStrategies.length,
-        blockedEntriesTodayByStrategyDailyStop: strategyDailyStopService.getBlockedEntriesToday(tradingDay, 'live'),
-      };
+      strategyDailyStopStatus = strategyDailyStopService.buildProjectedStatus('live', riskStatus?.riskAccountingProjection, config);
     } catch (_) {
       strategyDailyStopStatus = null;
     }
 
     const liveRuntime = buildLiveRuntimeStatus(liveConnection.runtimeIdentity);
+    const symbolCustomLiveRuntime = getSymbolCustomLiveRuntimeStatus();
 
     res.json({
       success: true,
@@ -609,6 +541,7 @@ exports.getStatus = async (req, res) => {
         liveConnection,
         runtimeIdentity: liveRuntime,
         liveRuntimeIdentity: liveRuntime,
+        symbolCustomLiveRuntime,
         wsClients: websocketService.getClientCount(),
         tradingEnabled,
         liveTradingAllowed: liveTradingPermissionService.isAllowLiveTradingEnabled(),
@@ -634,224 +567,55 @@ exports.getStatus = async (req, res) => {
 // @desc    Test/debug order placement - supports manual lot size and optional auto-close
 // @route   POST /api/trading/test-order
 exports.testOrder = async (req, res) => {
-  let order = null;
-
   try {
-    if (!mt5Service.isConnected()) {
-      await mt5Service.connect();
+    const { symbol = 'EURUSD', type = 'BUY', volume, autoClose, scope } = req.body || {};
+    const direction = String(type).toUpperCase();
+    if (!['BUY', 'SELL'].includes(direction) || (scope != null && !['live', 'paper'].includes(scope))) {
+      throw createHttpError('Order direction or scope is invalid');
     }
-
-    const accountInfo = await mt5Service.getAccountInfo();
-    const debugAccount = ensureDebugTradingAllowed(accountInfo);
-
-    const {
-      symbol = 'EURUSD',
-      type = 'BUY',
-      volume,
-      autoClose,
-    } = req.body || {};
-    const direction = type.toUpperCase() === 'SELL' ? 'SELL' : 'BUY';
     const instrument = getInstrument(symbol);
-    if (!instrument) {
-      return res.status(400).json({ success: false, message: `Unknown instrument: ${symbol}` });
+    if (!instrument) throw createHttpError('Unknown instrument: ' + symbol);
+    const manual = volume != null && String(volume).trim() !== '';
+    const requestedVolume = manual ? normalizeManualVolume(volume, instrument) : undefined;
+    const shouldAutoClose = autoClose === undefined ? !manual : autoClose === true || autoClose === 'true';
+    let executionScope = scope;
+    if (executionScope == null || executionScope === 'live') {
+      if (!mt5Service.isConnected()) await mt5Service.connect();
+      const account = await mt5Service.getAccountInfo();
+      executionScope = executionScope || (mt5Service.isDemoLikeAccount(account) ? 'paper' : 'live');
+      if (executionScope === 'live') mt5Service.ensureLiveTradingAllowed(account);
     }
-
-    const manualVolumeRequested = volume !== undefined && volume !== null && String(volume).trim() !== '';
-    const autoCloseExplicit = autoClose === true || String(autoClose).toLowerCase() === 'true';
-    const shouldAutoClose = autoClose === undefined ? !manualVolumeRequested : autoCloseExplicit;
-    const price = await mt5Service.getPrice(symbol);
-    if (!price || (!price.bid && !price.ask)) {
-      return res.status(400).json({ success: false, message: `Cannot get price for ${symbol}` });
+    const paper = executionScope === 'paper' ? require('../services/paperTradingService') : null;
+    const broker = paper ? mt5Service.getScopedService('paper') : mt5Service;
+    if (paper) await paper.ensureConnected();
+    const accountMode = broker.getAccountModeName(await broker.getAccountInfo());
+    const signal = await buildProtectedTestSignal(symbol, direction, await broker.getPrice(symbol), broker);
+    signal.strategy = manual ? 'ManualDebug' : 'TestOrder';
+    const result = paper
+      ? await paper.submitManualSignal(signal, { requestedVolume })
+      : await tradeExecutor.executeTrade(signal, { requestedVolume });
+    const position = result?.position || result?.trade;
+    if (!result?.success || !position?._id) {
+      const pending = result?.status === 'PENDING' || result?.reconciliationPending === true;
+      return res.status(pending ? 202 : 400).json({ success: false,
+        message: result?.message || result?.code || 'Debug entry was not confirmed', code: result?.code || null,
+        data: { executionScope, accountMode, reconciliationPending: pending } });
     }
+    const data = { symbol, type: direction, volume: position.lotSize, openPrice: position.entryPrice,
+      accountMode, executionScope, stopLoss: position.currentSl, takeProfit: position.currentTp,
+      autoClose: shouldAutoClose, position };
+    if (!shouldAutoClose) return res.json({ success: true, message: 'Debug order opened', data });
 
-    const baseSignal = await buildProtectedTestSignal(symbol, direction, price);
-    const signal = {
-      ...baseSignal,
-      strategy: manualVolumeRequested ? 'ManualDebug' : 'TestOrder',
-      reason: manualVolumeRequested
-        ? 'Manual debug order from Settings'
-        : baseSignal.reason,
-    };
-
-    let finalVolume = null;
-
-    if (manualVolumeRequested) {
-      finalVolume = normalizeManualVolume(volume, instrument);
-    } else {
-      const riskCheck = await riskManager.validateTrade(signal, accountInfo, { scope: 'live' });
-      if (!riskCheck.allowed) {
-        await recordTestOrderAudit('risk', 'BLOCKED', signal, {
-          message: riskCheck.reason,
-          code: 'RISK_RULE',
-          codeName: 'RISK_RULE',
-          volume: riskCheck.lotSize || null,
-          accountInfo,
-          details: { riskCheck },
-        });
-        return res.status(400).json({ success: false, message: riskCheck.reason });
-      }
-
-      if (riskCheck.overrideApplied && riskCheck.auditMessage) {
-        await recordTestOrderAudit('risk', 'INFO', signal, {
-          message: riskCheck.auditMessage,
-          code: 'AGGRESSIVE_MIN_LOT',
-          codeName: 'AGGRESSIVE_MIN_LOT',
-          volume: riskCheck.lotSize,
-          accountInfo,
-          details: { riskCheck },
-        });
-      }
-
-      finalVolume = riskCheck.lotSize;
+    const closeResult = await (paper || tradeExecutor).closePosition(position._id);
+    if (!closeResult?.success) {
+      return res.status(202).json({ success: false,
+        message: closeResult?.message || closeResult?.code || 'Debug entry is open and its close is pending',
+        data: { ...data, closeResult } });
     }
-
-    const brokerComment = buildBrokerComment(signal, 'QM');
-    const preflight = await mt5Service.preflightOrder(
-      symbol,
-      direction,
-      finalVolume,
-      signal.sl,
-      signal.tp,
-      brokerComment
-    );
-    if (!mt5Service.isOrderAllowed(preflight)) {
-      const preflightMessage = mt5Service.getPreflightMessage(preflight);
-      await recordTestOrderAudit('preflight', 'BLOCKED', signal, {
-        message: preflightMessage,
-        code: preflight.retcode,
-        codeName: preflight.retcodeName,
-        volume: finalVolume,
-        accountInfo,
-        details: preflight,
-      });
-      return res.status(400).json({ success: false, message: preflightMessage });
-    }
-
-    console.log(`[Test Order] Placing protected ${direction} ${finalVolume} ${symbol}...`);
-
-    order = await mt5Service.placeOrder(
-      symbol,
-      direction,
-      finalVolume,
-      signal.sl,
-      signal.tp,
-      brokerComment
-    );
-
-    console.log('[Test Order] Order placed:', JSON.stringify(order));
-
-    if (shouldAutoClose) {
-      await new Promise((resolve) => setTimeout(resolve, 2000));
-
-      if (order && order.positionId) {
-        try {
-          const closeResult = await mt5Service.closePosition(String(order.positionId));
-          console.log('[Test Order] Position closed.');
-
-          return res.json({
-            success: true,
-            message: `Test order completed: ${direction} ${finalVolume} ${symbol} opened and closed with protection`,
-            data: {
-              symbol,
-              type: direction,
-              volume: finalVolume,
-              openPrice: order?.price || signal.entryPrice,
-              accountMode: debugAccount.mode,
-              executionScope: debugAccount.scope,
-              stopLoss: signal.sl,
-              takeProfit: signal.tp,
-              autoClose: true,
-              order,
-              closeResult,
-            },
-          });
-        } catch (closeErr) {
-          const message = `Test order opened with protective SL/TP, but auto-close failed: ${closeErr.message}`;
-          await recordTestOrderAudit('test_order_close', 'ERROR', signal, {
-            message,
-            code: closeErr.code ?? closeErr.details?.retcode ?? null,
-            codeName: closeErr.codeName ?? closeErr.details?.retcodeName ?? null,
-            volume: finalVolume,
-            accountInfo,
-            details: {
-              order,
-              stopLoss: signal.sl,
-              takeProfit: signal.tp,
-              error: closeErr.message,
-            },
-          });
-
-          return res.status(500).json({
-            success: false,
-            message,
-            data: {
-              symbol,
-              type: direction,
-              volume: finalVolume,
-              stopLoss: signal.sl,
-              takeProfit: signal.tp,
-              order,
-            },
-          });
-        }
-      }
-
-      const message = 'Test order was placed with protective SL/TP, but no position id was returned for auto-close.';
-      await recordTestOrderAudit('test_order_close', 'ERROR', signal, {
-        message,
-        volume: finalVolume,
-        accountInfo,
-        details: { order, stopLoss: signal.sl, takeProfit: signal.tp },
-      });
-
-      return res.status(500).json({
-        success: false,
-        message,
-        data: {
-          symbol,
-          type: direction,
-          volume: finalVolume,
-          stopLoss: signal.sl,
-          takeProfit: signal.tp,
-          order,
-        },
-      });
-    }
-
-    const position = await persistOpenedDebugTrade(signal, finalVolume, order, brokerComment);
-    await recordTestOrderAudit('test_order_open', 'INFO', signal, {
-      message: `Manual debug order opened: ${direction} ${finalVolume} ${symbol}`,
-      volume: finalVolume,
-      accountInfo,
-      details: {
-        autoClose: false,
-        order,
-        positionId: position._id,
-        stopLoss: signal.sl,
-        takeProfit: signal.tp,
-      },
-    });
-
-    return res.json({
-      success: true,
-      message: `Debug order opened: ${direction} ${finalVolume} ${symbol}`,
-      data: {
-        symbol,
-        type: direction,
-        volume: finalVolume,
-        openPrice: order?.price || signal.entryPrice,
-        accountMode: debugAccount.mode,
-        executionScope: debugAccount.scope,
-        stopLoss: signal.sl,
-        takeProfit: signal.tp,
-        autoClose: false,
-        order,
-        position,
-      },
-    });
-  } catch (err) {
-    console.error('[Test Order] Error:', err.message);
-    res.status(err.statusCode || 500).json({ success: false, message: err.message, data: order ? { order } : undefined });
+    return res.json({ success: true, message: 'Debug order opened and closed', data: { ...data, closeResult } });
+  } catch (error) {
+    console.error('[Test Order] Error:', error.message);
+    return res.status(error.statusCode || 500).json({ success: false, message: error.message });
   }
 };
 

@@ -1,6 +1,7 @@
 describe('optimizer parallel minimumTrades handling', () => {
   afterEach(() => {
-    jest.dontMock('worker_threads');
+    jest.dontMock('../src/services/researchWorkerPoolService');
+    jest.dontMock('../src/services/backtestSnapshotService');
     jest.dontMock('../src/config/db');
     jest.resetModules();
   });
@@ -21,45 +22,12 @@ describe('optimizer parallel minimumTrades handling', () => {
         remove: jest.fn(),
       },
     }));
-    jest.doMock('worker_threads', () => ({
-      Worker: class FakeOptimizerWorker {
-        constructor(script, options) {
-          this.workerData = options.workerData;
-          this.listeners = new Map();
-          workerRuns.push(this.workerData);
-          setImmediate(() => this.finish());
-        }
-
-        on(event, handler) {
-          if (!this.listeners.has(event)) {
-            this.listeners.set(event, []);
-          }
-          this.listeners.get(event).push(handler);
-          return this;
-        }
-
-        removeAllListeners() {
-          this.listeners.clear();
-        }
-
-        postMessage() {}
-
-        terminate() {
-          return Promise.resolve();
-        }
-
-        emit(event, payload) {
-          for (const handler of this.listeners.get(event) || []) {
-            handler(payload);
-          }
-        }
-
-        finish() {
-          const {
-            startIndex,
-            endIndex,
-            minimumTrades,
-          } = this.workerData;
+    jest.doMock('../src/services/researchWorkerPoolService', () => ({
+      isAvailable: () => true,
+      runTask: (_type, workerData, options = {}) => {
+        workerRuns.push(workerData);
+        const promise = Promise.resolve().then(() => {
+          const { startIndex, endIndex, minimumTrades } = workerData;
           const results = [];
 
           for (let comboIndex = startIndex; comboIndex < endIndex; comboIndex++) {
@@ -79,13 +47,23 @@ describe('optimizer parallel minimumTrades handling', () => {
             }
           }
 
-          this.emit('message', {
-            type: 'done',
-            processed: endIndex - startIndex,
+          if (options.onProgress) {
+            options.onProgress({ processed: endIndex - startIndex, currentParams: null });
+          }
+          return {
+            processedCombinations: endIndex - startIndex,
             results,
-          });
-        }
+            trials: results.map((row) => ({ ...row, status: 'completed' })),
+          };
+        });
+        return { id: `fake-${workerRuns.length}`, promise, cancel: jest.fn() };
       },
+    }));
+    jest.doMock('../src/services/backtestSnapshotService', () => ({
+      readExecutableSnapshot: jest.fn(async () => ({ datasets: {
+        primary: [{ time: '2026-01-01T00:00:00.000Z', open: 1, high: 1, low: 1, close: 1 }],
+      } })),
+      getStoreDir: jest.fn(() => 'test-snapshot-store'),
     }));
 
     const optimizerService = require('../src/services/optimizerService');
@@ -99,6 +77,7 @@ describe('optimizer parallel minimumTrades handling', () => {
       timeframe: '1h',
       candles: [{ time: '2026-01-01T00:00:00.000Z', open: 1, high: 1, low: 1, close: 1 }],
       costModel,
+      dataSnapshot: { snapshotId: 'snapshot-optimizer-test' },
       paramRanges: {
         comboIndex: { min: 1, max: 60, step: 1 },
       },
@@ -111,6 +90,8 @@ describe('optimizer parallel minimumTrades handling', () => {
     expect(workerRuns).toHaveLength(2);
     expect(workerRuns.every((workerData) => workerData.minimumTrades === 30)).toBe(true);
     expect(workerRuns.every((workerData) => workerData.sharedRunParams.costModel === costModel)).toBe(true);
+    expect(workerRuns.every((workerData) => workerData.sharedRunParams.candles === null)).toBe(true);
+    expect(workerRuns.every((workerData) => workerData.sharedRunParams.dataSnapshot.snapshotId === 'snapshot-optimizer-test')).toBe(true);
     expect(result.processedCombinations).toBe(60);
     expect(result.validResults).toBe(30);
     expect(result.allResults.every((row) => row.summary.totalTrades >= 30)).toBe(true);

@@ -4,6 +4,16 @@ const {
   hasMissingLogicSchema,
   buildSchemaSyncWarning,
   buildPaperReadiness,
+  getSymbolCustomStrategyProfile,
+  XAUUSD_EMA50_PULLBACK_TREND_V1,
+  XAUUSD_EMA50_PULLBACK_TREND_PRESET,
+  XAUUSD_EMA50_PULLBACK_TREND_PARAMETERS,
+  XAUUSD_VOLUME_PROFILE_STRATEGY_V1,
+  XAUUSD_VOLUME_PROFILE_STRATEGY_PRESET,
+  XAUUSD_VOLUME_PROFILE_STRATEGY_PARAMETERS,
+  XAUUSD_ASIA_RANGE_BREAKOUT_LN_NY_V1,
+  XAUUSD_ASIA_RANGE_BREAKOUT_PRESET,
+  XAUUSD_ASIA_RANGE_BREAKOUT_PARAMETERS,
 } = require('../public/js/symbolCustomManager');
 
 describe('symbolCustomManager schema sync UI helpers', () => {
@@ -71,6 +81,8 @@ describe('symbolCustomManager schema sync UI helpers', () => {
       logicName: 'USDJPY_JPY_MACRO_REVERSAL_V1',
       paperEnabled: false,
       liveEnabled: false,
+      allowLive: false,
+      isPrimaryLive: false,
       parameters: {
         enableBuy: true,
         enableSell: false,
@@ -91,7 +103,87 @@ describe('symbolCustomManager schema sync UI helpers', () => {
       paperEnabled: false,
       envEnabled: true,
       liveEnabled: false,
+      allowLive: false,
+      isPrimaryLive: false,
+      liveReadySwitches: false,
     }));
-    expect(readiness.note).toContain('manually enable paperEnabled');
+    expect(readiness.note).toContain('Paper uses paperEnabled');
+    expect(readiness.note).toContain('Live uses liveEnabled, allowLive, isPrimaryLive');
+  });
+
+  test('builds XAUUSD EMA50 pullback strategy profile for UI display', () => {
+    const profile = getSymbolCustomStrategyProfile({
+      _id: 'sc-xauusd-ema50',
+      logicName: XAUUSD_EMA50_PULLBACK_TREND_V1,
+      parameters: {
+        ...XAUUSD_EMA50_PULLBACK_TREND_PARAMETERS,
+        enabled: true,
+      },
+    });
+
+    expect(profile).toEqual(expect.objectContaining({
+      logicName: XAUUSD_EMA50_PULLBACK_TREND_V1,
+      label: 'XAUUSD M30 EMA50 Pullback Trend',
+      candidatePreset: XAUUSD_EMA50_PULLBACK_TREND_PRESET,
+      candidatePresetApplied: true,
+      parameterEnabled: true,
+    }));
+    expect(profile.setup).toContain('EMA50 pullback');
+    expect(profile.risk).toContain('SL 2.0 ATR14');
+  });
+
+  test('builds XAUUSD Volume Profile strategy profile for UI display', () => {
+    const profile = getSymbolCustomStrategyProfile({
+      _id: 'sc-xauusd-volume-profile',
+      logicName: XAUUSD_VOLUME_PROFILE_STRATEGY_V1,
+      parameters: {
+        ...XAUUSD_VOLUME_PROFILE_STRATEGY_PARAMETERS,
+        enabled: true,
+      },
+    });
+
+    expect(profile).toEqual(expect.objectContaining({
+      logicName: XAUUSD_VOLUME_PROFILE_STRATEGY_V1,
+      label: 'XAUUSD Volume Profile Strategy',
+      candidatePreset: XAUUSD_VOLUME_PROFILE_STRATEGY_PRESET,
+      candidatePresetApplied: true,
+      parameterEnabled: true,
+    }));
+    expect(profile.setup).toContain('XAUUSD Volume Profile');
+    expect(profile.setup).toContain('BUY-only');
+    expect(profile.setup).toContain('0.40 ATR');
+    expect(profile.risk).toContain('RR 1:1.5');
+    expect(profile.filters).toContain('max 5 trades/day');
+    expect(profile.filters).toContain('rolling 2-loss cooldown 24 hours');
+  });
+
+  test('builds XAUUSD Asia range breakout strategy profile for UI display', () => {
+    const profile = getSymbolCustomStrategyProfile({
+      _id: 'sc-xauusd-asia-range',
+      logicName: XAUUSD_ASIA_RANGE_BREAKOUT_LN_NY_V1,
+      parameters: {
+        ...XAUUSD_ASIA_RANGE_BREAKOUT_PARAMETERS,
+        enabled: true,
+      },
+    });
+
+    expect(profile).toEqual(expect.objectContaining({
+      logicName: XAUUSD_ASIA_RANGE_BREAKOUT_LN_NY_V1,
+      label: 'XAUUSD Asia Range Breakout London/NY',
+      candidatePreset: XAUUSD_ASIA_RANGE_BREAKOUT_PRESET,
+      candidatePresetApplied: true,
+      parameterEnabled: true,
+    }));
+    expect(profile.setup).toContain('UTC 00-07 Asia range');
+    expect(profile.risk).toContain('TP1 1.2R');
+    expect(profile.filters).toContain('M15 momentum confirmation');
+  });
+
+  test('does not show a strategy profile for unrelated SymbolCustom logic', () => {
+    expect(getSymbolCustomStrategyProfile({
+      _id: 'sc-other',
+      logicName: 'PLACEHOLDER_SYMBOL_CUSTOM',
+      parameters: {},
+    })).toBeNull();
   });
 });

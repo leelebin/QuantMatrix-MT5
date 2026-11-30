@@ -92,6 +92,16 @@ describe('breakeven service', () => {
     }));
   });
 
+  test.each([0, null])('a short with cleared SL %p can add protection once its trigger is met', currentSl => {
+    const position = { type: 'SELL', entryPrice: 1.1, currentSl, atrAtEntry: 0.001 };
+    expect(breakevenService.calculateExitAdjustment(position, 1.098, instrument))
+      .toMatchObject({ shouldUpdate: true });
+    expect(breakevenService.calculateBreakevenStop(position, 1.098, instrument))
+      .toMatchObject({ shouldUpdate: true });
+    expect(breakevenService.calculateExitAdjustment(position, 1.1, instrument))
+      .toMatchObject({ shouldUpdate: false });
+  });
+
   test('legacy positions without a snapshot keep the old 1.0 ATR breakeven trigger', () => {
     const result = breakevenService.calculateBreakevenStop(
       {
@@ -106,6 +116,12 @@ describe('breakeven service', () => {
 
     expect(result.shouldUpdate).toBe(false);
     expect(result.phase).toBe('initial');
+  });
+
+  test('rounding a stored stop does not cause a modification before a trigger', () => {
+    const position = { type: 'BUY', entryPrice: 1.1, currentSl: 1.095126, atrAtEntry: 0.001 };
+    expect(breakevenService.calculateExitAdjustment(position, 1.1, instrument).shouldUpdate).toBe(false);
+    expect(breakevenService.calculateBreakevenStop(position, 1.1, instrument).shouldUpdate).toBe(false);
   });
 
   test('disabled breakeven config does not modify stops', () => {

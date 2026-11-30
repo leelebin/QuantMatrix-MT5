@@ -245,7 +245,8 @@ describe('symbolCustomCandleProviderService', () => {
       '5m',
       expect.any(Date),
       expect.any(Number),
-      expect.any(Date)
+      expect.any(Date),
+      { closedOnly: true }
     );
     expect(candles).toEqual({
       setup: [
@@ -260,6 +261,40 @@ describe('symbolCustomCandleProviderService', () => {
         { time: '2026-04-01T00:00:00.000Z', open: 100, high: 101, low: 99, close: 100.5, volume: 10 },
         { time: '2026-04-01T00:05:00.000Z', open: 100.5, high: 102, low: 100, close: 101, volume: 12 },
       ],
+    });
+  });
+
+  test('uses positive tick volume when historical candle real volume is zero', async () => {
+    const { service } = loadProvider({
+      candlesByKey: {
+        'XAUUSD:5m': [
+          {
+            time: '2026-04-01T00:00:00.000Z',
+            open: 2500,
+            high: 2502,
+            low: 2498,
+            close: 2501,
+            volume: 0,
+            tickVolume: 1234,
+          },
+        ],
+      },
+    });
+
+    const candles = await service.getSymbolCustomCandles({
+      symbol: 'XAUUSD',
+      timeframes: { entryTimeframe: '5m' },
+      startDate: '2026-04-01',
+      endDate: '2026-04-02',
+    });
+
+    expect(candles.entry[0]).toEqual({
+      time: '2026-04-01T00:00:00.000Z',
+      open: 2500,
+      high: 2502,
+      low: 2498,
+      close: 2501,
+      volume: 1234,
     });
   });
 

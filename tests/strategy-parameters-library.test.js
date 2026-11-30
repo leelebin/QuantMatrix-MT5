@@ -6,11 +6,16 @@ jest.mock('../src/models/RiskProfile', () => ({
   getActive: jest.fn(),
 }));
 
+jest.mock('../src/models/StrategyInstance', () => ({
+  findAll: jest.fn(),
+}));
+
 jest.mock('../src/services/strategyInstanceService', () => ({
   getStrategyInstance: jest.fn(),
 }));
 
 const Strategy = require('../src/models/Strategy');
+const StrategyInstance = require('../src/models/StrategyInstance');
 const RiskProfile = require('../src/models/RiskProfile');
 const { getStrategyInstance } = require('../src/services/strategyInstanceService');
 const { listAssignedStrategyRiskStatuses } = require('../src/services/strategyParametersLibraryService');
@@ -18,6 +23,7 @@ const { listAssignedStrategyRiskStatuses } = require('../src/services/strategyPa
 describe('strategy parameters library service', () => {
   beforeEach(() => {
     jest.clearAllMocks();
+    StrategyInstance.findAll.mockResolvedValue([]);
   });
 
   test('aggregates assigned symbol-strategy pairs with effective risk controls', async () => {
@@ -241,6 +247,53 @@ describe('strategy parameters library service', () => {
         slMultiplier: 2,
         tpMultiplier: 5,
       }),
+    }));
+  });
+
+  test('includes runtime-enabled StrategyInstance rows missing from legacy Strategy.symbols', async () => {
+    Strategy.findAll.mockResolvedValue([
+      {
+        name: 'Breakout',
+        displayName: 'Breakout',
+        description: 'Breakout strategy',
+        symbols: [],
+      },
+    ]);
+    StrategyInstance.findAll.mockResolvedValue([
+      {
+        strategyName: 'Breakout',
+        symbol: 'NAS100',
+        paperEnabled: true,
+        liveEnabled: false,
+      },
+    ]);
+    RiskProfile.getActive.mockResolvedValue(null);
+    getStrategyInstance.mockResolvedValue({
+      storedParameters: {},
+      parameters: { riskPercent: 0.01 },
+      enabled: true,
+      paperEnabled: true,
+      liveEnabled: false,
+      source: 'instance',
+      newsBlackout: null,
+      effectiveBreakeven: null,
+      effectiveExitPlan: {},
+      effectiveTradeManagement: null,
+      executionPolicy: null,
+      storedExecutionPolicy: null,
+      storedTradeManagement: null,
+      strategyDefaultParameters: {},
+    });
+
+    const payload = await listAssignedStrategyRiskStatuses();
+
+    expect(payload.rows).toHaveLength(1);
+    expect(payload.rows[0]).toEqual(expect.objectContaining({
+      key: 'Breakout:NAS100',
+      symbol: 'NAS100',
+      strategyName: 'Breakout',
+      paperEnabled: true,
+      liveEnabled: false,
     }));
   });
 });

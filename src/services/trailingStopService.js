@@ -19,6 +19,8 @@
 const { getInstrument, STRATEGY_TYPES } = require('../config/instruments');
 const { getStrategyExecutionConfig } = require('../config/strategyExecution');
 const breakevenService = require('./breakevenService');
+const { isAppliedPartialCloseResult } = require('./positionCloseCoordinator');
+const { detectNewStructureAnchor } = require('./symbolCustomBacktestManagementService');
 const indicatorService = require('./indicatorService');
 const strategyEngine = require('./strategyEngine');
 const { getStrategyInstance } = require('./strategyInstanceService');
@@ -27,6 +29,11 @@ const {
   createManagerAction,
   normalizeHigherTfTrendSnapshot,
 } = require('../utils/positionExitState');
+const {
+  createInitialPostBeCaptureState,
+  hasActiveOrCompletedCapture,
+  isStopAtOrBeyondBreakeven,
+} = require('../utils/postBreakevenCandleCapture');
 
 function normalizeFingerprintNumber(value, digits = 8) {
   if (!Number.isFinite(Number(value))) {
@@ -232,9 +239,17 @@ class TrailingStopService {
       return context;
     };
 
+    const getRecentCandles = async (position) => {
+      const timeframe = position?.entryTimeframe;
+      if (!getCandlesFn || !position?.symbol || !timeframe) return [];
+      const candles = await fetchCachedCandles(position.symbol, timeframe);
+      return this._getClosedCandles(candles);
+    };
+
     return {
       getStrategy,
       getLiveContext,
+      getRecentCandles,
       closePositionFn,
       partialCloseFn,
       updatePositionFn,
@@ -245,21 +260,22 @@ class TrailingStopService {
    * Process all open positions.
    * @param {Array} positions
    * @param {Function} getPriceFn - async (symbol) => { bid, ask }
-   * @param {Function} modifyFn   - async (positionId, newSl, newTp) => result
+   * @param {Function} modifyFn   - async (positionId, newSl, newTp, position) => result
    * @param {object}   hooks      - Optional:
    *   - getStrategy(name): returns a strategy instance for evaluateExit
    *   - getLiveContext(position, evaluatorName): returns { indicators, candles }
    *     for the position's symbol (used by evaluateExit)
    *   - closePositionFn(position, reason): async close (used by timeExit)
-   *   - partialCloseFn(position, volume): async partial close (used by partials)
+   *   - partialCloseFn(position, volume, trigger): durable coordinator result
    *   - updatePositionFn(localId, patch): persists updates (maxFavourablePrice,
-   *     partialsExecutedIndices, exitPlanOverride)
+   *     exitPlanOverride). Quantity and partial markers belong to the coordinator.
    */
   async processPositions(positions, getPriceFn, modifyFn, hooks = {}, runtime = {}) {
     const updates = [];
     const {
       getStrategy = null,
       getLiveContext = null,
+      getRecentCandles = null,
       closePositionFn = null,
       partialCloseFn = null,
       updatePositionFn = null,
@@ -275,6 +291,11 @@ class TrailingStopService {
 
     for (const position of positions) {
       try {
+        if (['RECONCILIATION_PENDING', 'EXECUTION_RECONCILIATION_PENDING'].includes(position?.status)
+          || ['PREPARING', 'SUBMITTING', 'SUBMITTED', 'UNKNOWN'].includes(position?.closeSubmissionState)
+          || (position?.partialCloseIntent && !['APPLIED', 'NOT_SUBMITTED'].includes(position.partialCloseIntent.state))) {
+          continue;
+        }
         const workingPosition = {
           ...position,
           managementEvents: Array.isArray(position.managementEvents) ? [...position.managementEvents] : [],
@@ -297,7 +318,7 @@ class TrailingStopService {
           ? Math.max(Number(position.maxFavourablePrice || position.entryPrice), currentPrice)
           : Math.min(Number(position.maxFavourablePrice || position.entryPrice), currentPrice);
 
-        const positionWithMaxFav = {
+        let positionWithMaxFav = {
           ...workingPosition,
           maxFavourablePrice: favourablePrice,
         };
@@ -330,7 +351,50 @@ class TrailingStopService {
           }
         }
 
-        // ── 3. Time-based exit ──
+        const requiresNewStructure = positionWithMaxFav.requireNewStructureForProtection === true;
+        if (
+          requiresNewStructure
+          && scanMode === 'heavy'
+          && getRecentCandles
+        ) {
+          const recentCandles = await getRecentCandles(positionWithMaxFav);
+          const structure = detectNewStructureAnchor(positionWithMaxFav, recentCandles);
+          if (structure) {
+            const action = createManagerAction('PROTECTIVE_STRUCTURE_CONFIRMED', {
+              structureAnchor: structure.structureAnchor,
+              structureAnchorTime: structure.structureAnchorTime,
+            });
+            workingPosition.managementEvents = appendManagementEvent(workingPosition, action, {
+              status: 'CONFIRMED',
+            });
+            Object.assign(workingPosition, structure);
+            positionWithMaxFav = {
+              ...positionWithMaxFav,
+              ...structure,
+              managementEvents: workingPosition.managementEvents,
+            };
+            if (updatePositionFn) {
+              await updatePositionFn(position._id || position.mt5PositionId, {
+                ...structure,
+                managementEvents: workingPosition.managementEvents,
+              });
+            }
+            updates.push({
+              symbol: position.symbol,
+              positionId: position.mt5PositionId,
+              kind: 'PROTECTIVE_STRUCTURE_CONFIRMED',
+              phase: 'structure',
+              structureAnchor: structure.structureAnchor,
+              structureAnchorTime: structure.structureAnchorTime,
+              scanMode,
+              scanReason: scanMetadata.scanReason || 'cadence',
+              category: scanMetadata.category || null,
+              categoryFallback: scanMetadata.categoryFallback === true,
+            });
+          }
+        }
+
+        // 3. Time-based exit
         const timeExit = breakevenService.isTimeExitTriggered(
           positionWithMaxFav,
           Date.now(),
@@ -401,115 +465,67 @@ class TrailingStopService {
         }
 
         // ── 4. Partial take-profits ──
-        const partialTriggers = breakevenService.findPartialTriggers(
-          positionWithMaxFav,
-          currentPrice,
-          adaptivePlan
-        );
+        const partialTriggers = breakevenService.findPartialTriggers(positionWithMaxFav, currentPrice, adaptivePlan);
+        let partialAttempted = false;
         if (partialTriggers.length > 0 && partialCloseFn && position.mt5PositionId) {
-          const executed = Array.isArray(position.partialsExecutedIndices)
-            ? [...position.partialsExecutedIndices]
-            : [];
-          let remainingLots = Number(position.lotSize) || 0;
-          const originalLots = Number(position.originalLotSize || position.lotSize) || remainingLots;
-
+          const originalLots = Number(position.originalLotSize || position.lotSize);
           for (const trigger of partialTriggers) {
-            const closeLots = Math.max(0, originalLots * trigger.closeFraction);
+            const closeLots = originalLots * trigger.closeFraction;
             const minLot = Number(instrument.minLot) || 0.01;
-            if (closeLots < minLot || remainingLots - closeLots < minLot) {
-              executed.push(trigger.index);
-              continue;
-            }
-            const partialFingerprint = buildFingerprint(position, instrument, {
-              actionType: 'PARTIAL_TP',
-              closeFraction: trigger.closeFraction,
-              closeReason: trigger.label || `partial_${trigger.index}`,
-              targetLimit: currentPrice,
+            if (!(closeLots >= minLot) || Number(position.lotSize) - closeLots < minLot) continue;
+            const fingerprint = buildFingerprint(position, instrument, {
+              actionType: 'PARTIAL_TP', closeFraction: trigger.closeFraction,
+              closeReason: trigger.label || `partial_${trigger.index}`, targetLimit: currentPrice,
             });
-            if (fingerprintStore.has(partialFingerprint)) {
-              continue;
+            if (fingerprintStore.has(fingerprint)) continue;
+            fingerprintStore.add(fingerprint);
+            partialAttempted = true;
+            let partialResult = null;
+            try {
+              if (updatePositionFn) await updatePositionFn(position._id || position.mt5PositionId, {
+                maxFavourablePrice: favourablePrice,
+              });
+              partialResult = await partialCloseFn(positionWithMaxFav, closeLots, trigger);
+            } catch (_) {
+              partialResult = { success: false, code: 'PARTIAL_CLOSE_UNCONFIRMED' };
             }
-            fingerprintStore.add(partialFingerprint);
-            const action = createManagerAction('PARTIAL_TP', {
+            const applied = isAppliedPartialCloseResult(partialResult, position, closeLots, `trailing:${trigger.index}`);
+            updates.push({
+              symbol: position.symbol, positionId: position.mt5PositionId,
+              kind: applied ? 'PARTIAL_TP' : 'PARTIAL_TP_PENDING', phase: 'partial',
               label: trigger.label || `partial_${trigger.index}`,
-              index: trigger.index,
-              closeFraction: trigger.closeFraction,
-              volume: closeLots,
-              currentPrice,
+              volume: applied ? partialResult.receipt.actualClosedVolume : null,
+              volumeClosed: applied ? partialResult.receipt.actualClosedVolume : null,
+              requestedVolume: closeLots, receipt: partialResult?.receipt || null,
+              message: applied ? 'Partial close confirmed and persisted' : 'Partial close not confirmed; this management cycle stopped',
+              reasonCode: partialResult?.code || partialResult?.status || 'PARTIAL_CLOSE_UNCONFIRMED',
+              stopManagementCycle: true, currentPrice, scanMode,
+              scanReason: scanMetadata.scanReason || 'cadence',
+              category: scanMetadata.category || null, categoryFallback: scanMetadata.categoryFallback === true,
             });
-            try {
-              if (updatePositionFn) {
-                workingPosition.managementEvents = appendManagementEvent(workingPosition, action, {
-                  status: 'PENDING',
-                });
-                await updatePositionFn(position._id || position.mt5PositionId, {
-                  pendingExitAction: action,
-                  managerActionId: action.id,
-                  managementEvents: workingPosition.managementEvents,
-                });
-              }
-              await partialCloseFn(positionWithMaxFav, closeLots, trigger);
-              remainingLots -= closeLots;
-              executed.push(trigger.index);
-              workingPosition.managementEvents = appendManagementEvent(workingPosition, action, {
-                status: 'EXECUTED',
-                remainingLots,
-              });
-              updates.push({
-                symbol: position.symbol,
-                positionId: position.mt5PositionId,
-                kind: 'PARTIAL_TP',
-                phase: 'partial',
-                label: trigger.label || `partial_${trigger.index}`,
-                volume: closeLots,
-                volumeClosed: closeLots,
-                message: `Partial close ${trigger.label || trigger.index} executed (${closeLots})`,
-                currentPrice,
-                scanMode,
-                scanReason: scanMetadata.scanReason || 'cadence',
-                category: scanMetadata.category || null,
-                categoryFallback: scanMetadata.categoryFallback === true,
-              });
-              console.log(
-                `[TrailingStop] ${position.symbol} ${position.type}: partial ${trigger.label || trigger.index} closed ${closeLots}`
-              );
-            } catch (partialErr) {
-              console.warn(`[TrailingStop] partial close failed: ${partialErr.message}`);
-              if (updatePositionFn) {
-                workingPosition.managementEvents = appendManagementEvent(workingPosition, action, {
-                  status: 'FAILED',
-                  error: partialErr.message,
-                });
-                await updatePositionFn(position._id || position.mt5PositionId, {
-                  pendingExitAction: null,
-                  managementEvents: workingPosition.managementEvents,
-                });
-              }
-              break;
-            }
-          }
-
-          if (updatePositionFn) {
-            try {
-              await updatePositionFn(position._id || position.mt5PositionId, {
-                partialsExecutedIndices: executed,
-                lotSize: remainingLots,
-                pendingExitAction: null,
-                managementEvents: workingPosition.managementEvents,
-              });
-            } catch (persistErr) {
-              console.warn(`[TrailingStop] persist partials failed: ${persistErr.message}`);
-            }
+            // The coordinator alone persists lots/trigger markers. Even a
+            // successful partial ends this position's scan; no stale BE/exit.
+            break;
           }
         }
+        if (partialAttempted) continue;
 
         // ── 5. BE / Trail SL update ──
-        const result = breakevenService.calculateExitAdjustment(
-          positionWithMaxFav,
-          currentPrice,
-          instrument,
-          adaptivePlan
-        );
+        const protectionReady = positionWithMaxFav.requireNewStructureForProtection !== true
+          || positionWithMaxFav.protectiveStructureFormed === true;
+        const result = protectionReady
+          ? breakevenService.calculateExitAdjustment(
+              positionWithMaxFav,
+              currentPrice,
+              instrument,
+              adaptivePlan
+            )
+          : {
+              shouldUpdate: false,
+              newSl: positionWithMaxFav.currentSl,
+              phase: 'awaiting_structure',
+              planUsed: adaptivePlan,
+            };
 
         if (result.shouldUpdate) {
           const stopFingerprint = buildFingerprint(position, instrument, {
@@ -538,7 +554,7 @@ class TrailingStopService {
               managementEvents: workingPosition.managementEvents,
             });
           }
-          const modifyResult = await modifyFn(position.mt5PositionId, result.newSl, position.currentTp);
+          const modifyResult = await modifyFn(position.mt5PositionId, result.newSl, undefined, position);
           const brokerRetcodeModify = modifyResult?.retcode ?? modifyResult?.retcodeExternal ?? null;
           workingPosition.managementEvents = appendManagementEvent(workingPosition, action, {
             status: 'APPLIED',
@@ -550,15 +566,32 @@ class TrailingStopService {
             sl: result.newSl,
             updatedAt: new Date().toISOString(),
           };
+          const shouldStartPostBeCapture = isStopAtOrBeyondBreakeven(position, result.newSl)
+            && !hasActiveOrCompletedCapture(position)
+            && !hasActiveOrCompletedCapture(workingPosition);
+          if (shouldStartPostBeCapture) {
+            workingPosition.postBreakevenCandleCapture = createInitialPostBeCaptureState({
+              position: workingPosition,
+              triggerEventId: action.id,
+              triggerType: 'TRAILING_TO_BE',
+              triggerPrice: currentPrice,
+              startedAt: action.createdAt,
+            });
+            position.postBreakevenCandleCapture = workingPosition.postBreakevenCandleCapture;
+          }
           if (updatePositionFn) {
-            await updatePositionFn(position._id || position.mt5PositionId, {
+            const patch = {
               currentSl: result.newSl,
               pendingExitAction: null,
               managerActionId: action.id,
               managementEvents: workingPosition.managementEvents,
               protectiveStopState: workingPosition.protectiveStopState,
               brokerRetcodeModify,
-            });
+            };
+            if (workingPosition.postBreakevenCandleCapture) {
+              patch.postBreakevenCandleCapture = workingPosition.postBreakevenCandleCapture;
+            }
+            await updatePositionFn(position._id || position.mt5PositionId, patch);
           }
           updates.push({
             symbol: position.symbol,

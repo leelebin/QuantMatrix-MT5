@@ -21,19 +21,28 @@ function getTimeframeMs(timeframe) {
   return TIMEFRAME_TO_MS[timeframe] || TIMEFRAME_TO_MS['1h'];
 }
 
+function invalidDateRange(message) {
+  return Object.assign(new Error(message), { statusCode: 400, code: 'BACKTEST_DATE_RANGE_INVALID' });
+}
+
+function validDateInput(value, date) {
+  return Number.isFinite(date.getTime())
+    && (typeof value !== 'string' || !DATE_ONLY_RE.test(value) || date.toISOString().slice(0, 10) === value);
+}
+
 function normalizeDateRange(startDateInput, endDateInput) {
   const defaultStart = new Date(Date.now() - 365 * 24 * 60 * 60 * 1000);
   const start = startDateInput ? new Date(startDateInput) : defaultStart;
 
-  if (Number.isNaN(start.getTime())) {
-    throw new Error('Invalid startDate');
+  if (!validDateInput(startDateInput, start)) {
+    throw invalidDateRange('Invalid startDate');
   }
 
   let endExclusive;
   if (endDateInput) {
     endExclusive = new Date(endDateInput);
-    if (Number.isNaN(endExclusive.getTime())) {
-      throw new Error('Invalid endDate');
+    if (!validDateInput(endDateInput, endExclusive)) {
+      throw invalidDateRange('Invalid endDate');
     }
 
     if (typeof endDateInput === 'string' && DATE_ONLY_RE.test(endDateInput)) {
@@ -44,7 +53,7 @@ function normalizeDateRange(startDateInput, endDateInput) {
   }
 
   if (endExclusive <= start) {
-    throw new Error('endDate must be after startDate');
+    throw invalidDateRange('endDate must be after startDate');
   }
 
   return { start, endExclusive };
@@ -77,7 +86,7 @@ function clampDateRangeToNow(start, endExclusive, now = new Date()) {
   }
 
   if (start >= nowDate) {
-    throw new Error('Selected startDate is in the future');
+    throw invalidDateRange('Selected startDate is in the future');
   }
 
   if (endExclusive > nowDate) {

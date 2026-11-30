@@ -128,6 +128,58 @@ exports.cleanupOldRecords = async (req, res) => {
   }
 };
 
+exports.getLiveTradeArchiveStatus = async (req, res) => {
+  try {
+    const data = await databaseMaintenanceService.getLiveTradeArchiveStatus({
+      preview: req.query?.preview == null ? undefined : req.query.preview !== 'false',
+      retentionDays: req.query?.retentionDays,
+      limit: req.query?.limit,
+      archiveDir: req.query?.archiveDir,
+      requireBrokerSync: req.query?.requireBrokerSync == null
+        ? undefined
+        : req.query.requireBrokerSync !== 'false',
+    });
+    res.json({
+      success: true,
+      message: 'Loaded live trade archive status',
+      data,
+    });
+  } catch (error) {
+    const statusCode = error.statusCode || 500;
+    console.error('[Maintenance] getLiveTradeArchiveStatus error:', error.message);
+    res.status(statusCode).json({
+      success: false,
+      message: error.message || 'Failed to load live trade archive status',
+    });
+  }
+};
+
+exports.archiveClosedLiveTrades = async (req, res) => {
+  try {
+    const data = await databaseMaintenanceService.archiveClosedLiveTrades({
+      dryRun: req.body?.dryRun,
+      confirm: req.body?.confirm,
+      retentionDays: req.body?.retentionDays,
+      limit: req.body?.limit,
+      archiveDir: req.body?.archiveDir,
+      compact: req.body?.compact,
+      requireBrokerSync: req.body?.requireBrokerSync,
+    });
+    res.json({
+      success: true,
+      message: data.dryRun ? 'Previewed live trade archive' : 'Archived closed live trades',
+      data,
+    });
+  } catch (error) {
+    const statusCode = error.statusCode || 500;
+    console.error('[Maintenance] archiveClosedLiveTrades error:', error.message);
+    res.status(statusCode).json({
+      success: false,
+      message: error.message || 'Failed to archive closed live trades',
+    });
+  }
+};
+
 exports.exportWeeklyTradeReviews = async (req, res) => {
   try {
     const data = await weeklyReviewExportService.exportWeeklyTradeReviews({

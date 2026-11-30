@@ -67,6 +67,9 @@ function loadService({ records = [], logics = {} } = {}) {
     calculatePositionSize: jest.fn(),
   }));
   jest.doMock('../src/symbolCustom/registry', () => ({
+    isSymbolCustomRegistered: jest.fn((logicName) => (
+      logicName === 'PLACEHOLDER_SYMBOL_CUSTOM' || Boolean(logics[logicName])
+    )),
     getSymbolCustomLogic: jest.fn((logicName) => {
       const defaults = {
         PLACEHOLDER_SYMBOL_CUSTOM: {

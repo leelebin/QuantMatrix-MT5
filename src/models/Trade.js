@@ -1,6 +1,8 @@
 const { tradesDb } = require('../config/db');
 const { normalizeDateStart, normalizeDateEnd } = require('../utils/tradeExport');
 const { normalizeStrategyName, getStrategyNameAliases } = require('../utils/tradeComment');
+const liveTradeArchiveService = require('../services/liveTradeArchiveService');
+const { normalizeTradeAccountFields } = require('../utils/tradeAccountIdentity');
 
 const UNKNOWN_STRATEGY = 'Unknown';
 
@@ -12,25 +14,24 @@ function normalizeStrategy(strategy) {
 function normalizeTradeRecord(trade = null) {
   if (!trade) return trade;
   const strategy = String(trade.strategy || '').trim();
-  if (!strategy) return trade;
-  return {
+  return normalizeTradeAccountFields({
     ...trade,
-    strategy: normalizeStrategy(strategy),
-  };
+    ...(strategy ? { strategy: normalizeStrategy(strategy) } : {}),
+  });
 }
 
-function normalizeTradeWriteFields(fields = {}) {
-  if (!fields || !Object.prototype.hasOwnProperty.call(fields, 'strategy')) {
-    return fields;
-  }
-
+function normalizeTradeWriteFields(fields = {}, { partial = false } = {}) {
+  if (!fields) return fields;
   const strategy = String(fields.strategy || '').trim();
-  if (!strategy) return fields;
-
-  return {
+  const normalized = {
     ...fields,
-    strategy: normalizeStrategy(strategy),
+    ...(strategy ? { strategy: normalizeStrategy(strategy) } : {}),
   };
+  const hasAccountIdentity = [
+    'accountKey', 'accountBroker', 'accountLogin', 'accountServer', 'accountMode',
+    'accountScope', 'accountHistoryLabel', 'accountIdentitySource',
+  ].some((key) => Object.prototype.hasOwnProperty.call(fields, key));
+  return partial && !hasAccountIdentity ? normalized : normalizeTradeAccountFields(normalized);
 }
 
 function getLatestTimestamp(trade = null) {
@@ -55,6 +56,9 @@ const Trade = {
       query.strategy = aliases.length > 1 ? { $in: aliases } : aliases[0];
     }
     if (filters.status) query.status = filters.status;
+    if (filters.accountKey) query.accountKey = filters.accountKey;
+    if (filters.accountLogin) query.accountLogin = String(filters.accountLogin);
+    if (filters.accountServer) query.accountServer = filters.accountServer;
 
     const startDate = normalizeDateStart(filters.startDate);
     const endDate = normalizeDateEnd(filters.endDate);
@@ -69,24 +73,33 @@ const Trade = {
   },
 
   async findAll(query = {}, limit = 100) {
-    const trades = await tradesDb.find(query).sort({ openedAt: -1 }).limit(limit);
+    const trades = await liveTradeArchiveService.findTrades(query, {
+      sort: { openedAt: -1 },
+      limit,
+    });
     return trades.map((trade) => normalizeTradeRecord(trade));
   },
 
   async findByFilters(filters = {}, limit = 100) {
     const query = Trade.buildQuery(filters);
-    const trades = await tradesDb.find(query).sort({ openedAt: -1 }).limit(limit);
+    const trades = await liveTradeArchiveService.findTrades(query, {
+      sort: { openedAt: -1 },
+      limit,
+    });
     return trades.map((trade) => normalizeTradeRecord(trade));
   },
 
   async findForExport(filters = {}) {
     const query = Trade.buildQuery(filters);
-    const trades = await tradesDb.find(query).sort({ openedAt: -1 });
+    const trades = await liveTradeArchiveService.findTrades(query, {
+      sort: { openedAt: -1 },
+    });
     return trades.map((trade) => normalizeTradeRecord(trade));
   },
 
   async findById(id) {
-    const trade = await tradesDb.findOne({ _id: id });
+    const trade = await tradesDb.findOne({ _id: id })
+      || await liveTradeArchiveService.findArchivedTradeById(id);
     return normalizeTradeRecord(trade);
   },
 
@@ -95,7 +108,22 @@ const Trade = {
   },
 
   async updateById(id, fields) {
-    await tradesDb.update({ _id: id }, { $set: normalizeTradeWriteFields(fields) });
+    const normalizedFields = normalizeTradeWriteFields(fields, { partial: true });
+    liveTradeArchiveService.assertRiskAccountingSourceMutable({}, normalizedFields);
+    const updated = await tradesDb.update({ _id: id, riskAccountingOutbox: { $exists: false } }, { $set: normalizedFields });
+    if (updated === 0) {
+      // Zero can mean a protected hot record, not merely an archived record.
+      // Never turn a failed guarded write into an unguarded archive fallback.
+      const current = await tradesDb.findOne({ _id: id });
+      if (current) {
+        liveTradeArchiveService.assertRiskAccountingSourceMutable(current, normalizedFields);
+        throw Object.assign(new Error('Trade update was not confirmed'), { code: 'TRADE_UPDATE_UNCONFIRMED' });
+      }
+      const archivedTrade = await liveTradeArchiveService.updateArchivedTradeById(id, normalizedFields);
+      if (archivedTrade) return normalizeTradeRecord(archivedTrade);
+    } else if (updated !== 1) {
+      throw Object.assign(new Error('Trade update was not confirmed'), { code: 'TRADE_UPDATE_UNCONFIRMED' });
+    }
     return await Trade.findById(id);
   },
 
@@ -110,8 +138,9 @@ const Trade = {
     };
 
     if (filters.symbol) query.symbol = filters.symbol;
+    if (filters.accountKey) query.accountKey = filters.accountKey;
 
-    const trades = await tradesDb.find(query);
+    const trades = await liveTradeArchiveService.findTrades(query);
     return trades.map((trade) => normalizeTradeRecord(trade));
   },
 
@@ -129,12 +158,13 @@ const Trade = {
     }, null);
   },
 
-  async findByBrokerRefs({ positionId, entryDealId, closeDealId, orderId } = {}) {
+  async findByBrokerRefs({ positionId, entryDealId, closeDealId, orderId, accountKey } = {}) {
+    const accountFilter = accountKey ? { accountKey } : {};
     const candidates = [
-      positionId ? { mt5PositionId: String(positionId) } : null,
-      entryDealId ? { mt5EntryDealId: String(entryDealId) } : null,
-      closeDealId ? { mt5CloseDealId: String(closeDealId) } : null,
-      orderId ? { mt5OrderId: String(orderId) } : null,
+      positionId ? { ...accountFilter, mt5PositionId: String(positionId) } : null,
+      entryDealId ? { ...accountFilter, mt5EntryDealId: String(entryDealId) } : null,
+      closeDealId ? { ...accountFilter, mt5CloseDealId: String(closeDealId) } : null,
+      orderId ? { ...accountFilter, mt5OrderId: String(orderId) } : null,
     ].filter(Boolean);
 
     for (const candidate of candidates) {
@@ -142,7 +172,44 @@ const Trade = {
       if (trade) return normalizeTradeRecord(trade);
     }
 
-    return null;
+    return normalizeTradeRecord(await liveTradeArchiveService.findArchivedTradeByBrokerRefs({
+      positionId,
+      entryDealId,
+      closeDealId,
+      orderId,
+      accountKey,
+    }));
+  },
+
+  async listAccounts() {
+    const trades = await liveTradeArchiveService.findTrades({});
+    const accounts = new Map();
+    for (const rawTrade of trades) {
+      const trade = normalizeTradeRecord(rawTrade);
+      const key = trade.accountKey || 'account_unknown';
+      const current = accounts.get(key) || {
+        accountKey: trade.accountKey || null,
+        accountBroker: trade.accountBroker || 'Unknown Broker',
+        accountLogin: trade.accountLogin || null,
+        accountServer: trade.accountServer || null,
+        accountMode: trade.accountMode || 'UNKNOWN',
+        accountScope: trade.accountScope || 'live',
+        accountHistoryLabel: trade.accountHistoryLabel || 'Unassigned legacy history',
+        tradeCount: 0,
+        firstTradeAt: null,
+        lastTradeAt: null,
+      };
+      current.tradeCount += 1;
+      const timestamp = getLatestTimestamp(trade);
+      if (timestamp) {
+        if (!current.firstTradeAt || timestamp < current.firstTradeAt) current.firstTradeAt = timestamp;
+        if (!current.lastTradeAt || timestamp > current.lastTradeAt) current.lastTradeAt = timestamp;
+      }
+      accounts.set(key, current);
+    }
+    return [...accounts.values()].sort((left, right) => (
+      (right.lastTradeAt?.getTime() || 0) - (left.lastTradeAt?.getTime() || 0)
+    ));
   },
 
   async getStats(filters = {}) {
@@ -161,7 +228,7 @@ const Trade = {
         bySymbol: {},
       };
     }
-    const allTrades = await tradesDb.find({ ...baseQuery, status: 'CLOSED' });
+    const allTrades = await liveTradeArchiveService.findTrades({ ...baseQuery, status: 'CLOSED' });
     if (allTrades.length === 0) {
       return { totalTrades: 0, winRate: 0, totalProfit: 0, averageProfit: 0 };
     }

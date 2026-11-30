@@ -42,6 +42,7 @@ describe('symbolCustomManager utils', () => {
       status: 'draft',
       paperEnabled: true,
       liveEnabled: false,
+      allowLive: true,
       isPrimaryLive: false,
       setupTimeframe: '15m',
       entryTimeframe: '5m',
@@ -65,6 +66,7 @@ describe('symbolCustomManager utils', () => {
       symbolCustomName: 'USDJPY_TEST',
       paperEnabled: true,
       liveEnabled: false,
+      allowLive: true,
       logicName: PLACEHOLDER_SYMBOL_CUSTOM,
       timeframes: {
         setupTimeframe: '15m',
@@ -78,8 +80,10 @@ describe('symbolCustomManager utils', () => {
 
   test('shouldShowLiveWarning detects liveEnabled true', () => {
     expect(shouldShowLiveWarning({ liveEnabled: true })).toBe(true);
+    expect(shouldShowLiveWarning({ allowLive: true })).toBe(true);
     expect(shouldShowLiveWarning({ liveEnabled: false })).toBe(false);
-    expect(PHASE_1_LIVE_WARNING).toContain('not supported in Phase 1');
+    expect(PHASE_1_LIVE_WARNING).toContain('live runtime is enabled');
+    expect(PHASE_1_LIVE_WARNING).toContain('allowLive=true');
   });
 
   test('serializeBacktestPayload sends historical date range payload', () => {
@@ -102,6 +106,32 @@ describe('symbolCustomManager utils', () => {
         costModel: { spread: 0, commissionPerTrade: 0, slippage: 0 },
         options: { useHistoricalCandles: true },
       },
+    });
+  });
+
+  test('serializeBacktestPayload temporarily enables a disabled research draft without mutating it', () => {
+    const storedParameters = {
+      enabled: false,
+      minSignalScore: 75,
+    };
+
+    const result = serializeBacktestPayload({
+      record: { parameters: storedParameters },
+      startDate: '2026-04-01',
+      endDate: '2026-05-01',
+      initialBalance: '500',
+      useHistoricalCandles: true,
+    });
+
+    expect(result.valid).toBe(true);
+    expect(result.payload.parameters).toEqual({
+      enabled: true,
+      minSignalScore: 75,
+      backtestEnabledOverride: true,
+    });
+    expect(storedParameters).toEqual({
+      enabled: false,
+      minSignalScore: 75,
     });
   });
 
@@ -206,7 +236,7 @@ describe('symbolCustomManager utils', () => {
         profitFactor: null,
       },
       recommendation: 'PLACEHOLDER_ONLY',
-      warnings: ['SYMBOL_CUSTOM_LIVE_NOT_SUPPORTED_IN_PHASE_1'],
+      warnings: ['SYMBOL_CUSTOM_LIVE_RUNTIME_SAFETY_GATED'],
     })).toEqual({
       symbol: 'USDJPY',
       symbolCustomName: 'USDJPY_DRAFT',
@@ -222,7 +252,7 @@ describe('symbolCustomManager utils', () => {
       latestBacktestNetPnl: 0,
       latestBacktestProfitFactor: '',
       recommendation: 'PLACEHOLDER_ONLY',
-      warnings: 'SYMBOL_CUSTOM_LIVE_NOT_SUPPORTED_IN_PHASE_1',
+      warnings: 'SYMBOL_CUSTOM_LIVE_RUNTIME_SAFETY_GATED',
     });
   });
 

@@ -1,6 +1,7 @@
 const fs = require('fs');
 const path = require('path');
 const { DATA_GROUP_DIRS, tradesDb, tradeLogDb } = require('../config/db');
+const liveTradeArchiveService = require('./liveTradeArchiveService');
 
 const WEEKLY_TRADES_DIR = path.join(DATA_GROUP_DIRS.history, 'weekly-trades');
 
@@ -9,11 +10,13 @@ const SOURCES = Object.freeze({
     label: 'Live trades',
     prefix: 'live',
     db: tradesDb,
+    loadRows: () => liveTradeArchiveService.findTrades({}),
   },
   paper: {
     label: 'Paper trades',
     prefix: 'paper',
     db: tradeLogDb,
+    loadRows: () => tradeLogDb.find({}),
   },
 });
 
@@ -119,7 +122,9 @@ function writeJsonl(filePath, records) {
 
 async function exportSource(sourceName, outputDir) {
   const source = SOURCES[sourceName];
-  const rows = await source.db.find({});
+  const rows = typeof source.loadRows === 'function'
+    ? await source.loadRows()
+    : await source.db.find({});
   const grouped = new Map();
   let skipped = 0;
 

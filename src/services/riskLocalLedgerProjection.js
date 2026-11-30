@@ -35,16 +35,19 @@ function toUtcMs(value) {
   return NaN;
 }
 
-// Closed trades can be persisted with closedAt as a Date or as an ISO string.
-// NeDB never compares a Date with a string, so both shapes are queried.
+// Closed trades can carry closedAt as a Date, an ISO string or epoch ms, and a
+// damaged row may have none. A range query would silently drop the last kind,
+// and a loss that closed today would then be missing from the daily total. So
+// every closed row of the account is read: rows inside the window are counted,
+// and rows without a usable close time are passed on so the projection marks
+// the ledger unresolved and the entry is blocked.
 async function findRecentClosedTrades(store, accountKey, sinceMs) {
-  const since = new Date(sinceMs);
-  const rows = await store.find({
-    accountKey,
-    status: 'CLOSED',
-    $or: [{ closedAt: { $gte: since } }, { closedAt: { $gte: since.toISOString() } }],
+  const rows = await store.find({ accountKey, status: 'CLOSED' });
+  if (!Array.isArray(rows)) return [];
+  return rows.filter((row) => {
+    const closedMs = toUtcMs(row && row.closedAt);
+    return !Number.isFinite(closedMs) || closedMs >= sinceMs;
   });
-  return Array.isArray(rows) ? rows : [];
 }
 
 function buildLocalLedgerProjection({ trades, accountKey, scope, currency, utcDay, policy }) {

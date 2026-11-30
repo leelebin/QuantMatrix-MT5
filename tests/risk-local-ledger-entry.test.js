@@ -107,6 +107,43 @@ describe('local ledger projection', () => {
   });
 });
 
+test.each([
+  ['missing', undefined],
+  ['null', null],
+  ['empty', ''],
+  ['unparseable', 'yesterday-ish'],
+])('store query: a closed trade with a %s close time blocks instead of being skipped', async (_label, closedAt) => {
+  const store = Datastore.create({ inMemoryOnly: true });
+  const damaged = closed({ profitLoss: -40 });
+  if (closedAt === undefined) delete damaged.closedAt;
+  else damaged.closedAt = closedAt;
+  await store.insert([damaged, closed({ profitLoss: -3, closedAt: new Date('2026-11-30T02:00:00.000Z') })]);
+  const projection = await projectFromLocalLedger({ store, accountKey, scope: 'live', currency: 'USD', now: NOW, policy });
+  expect(projection).toMatchObject({ internallyConsistent: false, entryAuthorized: false,
+    unresolved: ['LOCAL_LEDGER_CLOSE_TIME_MISSING'] });
+});
+
+test('store query: epoch-ms close times are counted and old closes are left out', async () => {
+  const store = Datastore.create({ inMemoryOnly: true });
+  await store.insert([
+    closed({ profitLoss: -6, closedAt: Date.parse('2026-11-30T02:15:00.000Z') }),
+    closed({ profitLoss: -500, closedAt: Date.parse('2026-10-01T02:00:00.000Z') }),
+    closed({ profitLoss: -500, closedAt: new Date('2026-10-01T02:00:00.000Z') }),
+  ]);
+  const projection = await projectFromLocalLedger({ store, accountKey, scope: 'live', currency: 'USD', now: NOW, policy });
+  expect(projection).toMatchObject({ finalizedLifecycleLossUtcDay: 6, internallyConsistent: true });
+});
+
+test('evaluateEntry blocks local_ledger entries when a closed trade has no close time', async () => {
+  const stores = makeStores();
+  const damaged = closed({ profitLoss: -40 });
+  delete damaged.closedAt;
+  await stores.live.insert(damaged);
+  const result = await makeService(stores, { entryMode: 'local_ledger' })
+    .evaluateEntry({ scope: 'live', accountInfo: liveAccount, now: NOW });
+  expect(result).toMatchObject({ blocked: true, code: 'RISK_LOCAL_LEDGER_UNRESOLVED' });
+});
+
 describe('RiskAccountingService.evaluateEntry', () => {
   test('strict mode keeps blocking live entries exactly as before', async () => {
     const stores = makeStores();

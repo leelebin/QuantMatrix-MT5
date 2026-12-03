@@ -1,18 +1,11 @@
 const Nas100TrendPullbackContinuationV1 = require('../src/symbolCustom/logics/Nas100TrendPullbackContinuationV1');
-const Nas100IndexOpeningRangeMomentumV3 = require('../src/symbolCustom/logics/Nas100IndexOpeningRangeMomentumV3');
 const Nas100IndexOpeningRangeMomentumV4 = require('../src/symbolCustom/logics/Nas100IndexOpeningRangeMomentumV4');
-const { getSymbolCustomLogic, isSymbolCustomRegistered } = require('../src/symbolCustom/registry');
-const { DEFAULT_SYMBOL_CUSTOM_DRAFTS } = require('../src/config/defaultSymbolCustoms');
 
 const {
   NAS100_TREND_PULLBACK_CONTINUATION_V1,
   DEFAULTS,
   _internals,
 } = Nas100TrendPullbackContinuationV1;
-const {
-  NAS100_INDEX_OPENING_RANGE_MOMENTUM_V3,
-  PULLBACK_REWORK_DEFAULTS,
-} = Nas100IndexOpeningRangeMomentumV3;
 const {
   NAS100_INDEX_OPENING_RANGE_MOMENTUM_V4,
   MULTI_MODULE_PULLBACK_DEFAULTS,
@@ -555,113 +548,6 @@ describe('NAS100 trend pullback continuation SymbolCustom', () => {
 
     expect(evaluation.currentBar).toBe(scenario.entry[scenario.entry.length - 2]);
     expect(evaluation.entryCandles).not.toContain(scenario.entry[scenario.entry.length - 1]);
-  });
-
-  test('registry and source draft expose the strategy with live disabled', () => {
-    const logic = getSymbolCustomLogic(NAS100_TREND_PULLBACK_CONTINUATION_V1);
-    const draft = DEFAULT_SYMBOL_CUSTOM_DRAFTS.find(
-      (record) => record.symbolCustomName === NAS100_TREND_PULLBACK_CONTINUATION_V1
-    );
-
-    expect(logic).toBeInstanceOf(Nas100TrendPullbackContinuationV1);
-    expect(isSymbolCustomRegistered(NAS100_TREND_PULLBACK_CONTINUATION_V1)).toBe(true);
-    expect(draft).toEqual(expect.objectContaining({
-      symbol: 'NAS100',
-      status: 'draft',
-      paperEnabled: false,
-      liveEnabled: false,
-      allowLive: false,
-      isPrimaryLive: false,
-    }));
-  });
-
-  test('V3 defaults encode the V2-derived pullback rework instead of direct breakout chasing', () => {
-    const logic = new Nas100IndexOpeningRangeMomentumV3();
-    const defaults = logic.getDefaultParameters();
-
-    expect(PULLBACK_REWORK_DEFAULTS).toEqual(expect.objectContaining({
-      enabled: true,
-      allowedUtcHours: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 20, 21, 22, 23],
-      confirmOutsideBars: 2,
-      enableSecondaryTrendPullback: false,
-      cooldownBarsAfterAnyExit: 6,
-      cooldownBarsAfterSL: 24,
-      spreadAtrMaxRatio: 0.3,
-    }));
-    expect(defaults).toEqual(expect.objectContaining({
-      logicId: NAS100_INDEX_OPENING_RANGE_MOMENTUM_V3,
-      setupTimeframe: '15m',
-      entryTimeframe: '5m',
-      higherTimeframe: '1h',
-      minPullbackDepthAtr: 0.25,
-      maxPullbackDepthAtr: 1.6,
-      minEntryExtensionAtr: 0.85,
-      maxEntryExtensionAtr: 1.1,
-    }));
-    expect(logic.name).toBe(NAS100_INDEX_OPENING_RANGE_MOMENTUM_V3);
-  });
-
-  test('V3 waits through the breakout and enters only after a closed M5 pullback turn', () => {
-    const logic = new Nas100IndexOpeningRangeMomentumV3();
-    const scenario = buildScenario('BUY');
-    const earlyEntry = scenario.entry.slice(0, -4);
-    const sharedParameters = {
-      ...scenario.context.parameters,
-      allowedUtcHours: [],
-      useSpreadFilter: false,
-      blockNewsWindow: false,
-    };
-    const earlyResult = logic.analyze({
-      ...scenario.context,
-      candles: {
-        ...scenario.context.candles,
-        entry: earlyEntry,
-      },
-      currentBar: earlyEntry[earlyEntry.length - 1],
-      currentIndex: earlyEntry.length - 1,
-      parameters: sharedParameters,
-    });
-    const pullbackResult = logic.analyze({
-      ...scenario.context,
-      parameters: sharedParameters,
-    });
-
-    expect(earlyResult.signal).toBe('NONE');
-    expect(earlyResult.metadata).toEqual(expect.objectContaining({
-      requiresPullbackBeforeEntry: true,
-      entryModel: 'CONFIRMED_BREAKOUT_PULLBACK_RECLAIM',
-    }));
-    expect(pullbackResult).toEqual(expect.objectContaining({
-      signal: 'BUY',
-      reasonCode: 'NAS100_INDEX_OPENING_RANGE_MOMENTUM_V3_PULLBACK_BUY',
-      symbolCustomName: NAS100_INDEX_OPENING_RANGE_MOMENTUM_V3,
-    }));
-    expect(pullbackResult.metadata).toEqual(expect.objectContaining({
-      symbolCustomName: NAS100_INDEX_OPENING_RANGE_MOMENTUM_V3,
-      logicName: NAS100_INDEX_OPENING_RANGE_MOMENTUM_V3,
-      setupType: 'nas100_index_opening_range_momentum_v3_pullback',
-      module: 'NAS100_INDEX_OPENING_RANGE_MOMENTUM_V3_PULLBACK',
-      requiresPullbackBeforeEntry: true,
-      entryModule: 'BREAKOUT_PULLBACK',
-    }));
-  });
-
-  test('registry and source draft expose V3 as paper testing with live disabled', () => {
-    const logic = getSymbolCustomLogic(NAS100_INDEX_OPENING_RANGE_MOMENTUM_V3);
-    const draft = DEFAULT_SYMBOL_CUSTOM_DRAFTS.find(
-      (record) => record.symbolCustomName === NAS100_INDEX_OPENING_RANGE_MOMENTUM_V3
-    );
-
-    expect(logic).toBeInstanceOf(Nas100IndexOpeningRangeMomentumV3);
-    expect(isSymbolCustomRegistered(NAS100_INDEX_OPENING_RANGE_MOMENTUM_V3)).toBe(true);
-    expect(draft).toEqual(expect.objectContaining({
-      symbol: 'NAS100',
-      status: 'paper_testing',
-      paperEnabled: true,
-      liveEnabled: false,
-      allowLive: false,
-      isPrimaryLive: false,
-    }));
   });
 
   test('V4 defaults add the secondary pullback module while excluding weak late UTC windows', () => {

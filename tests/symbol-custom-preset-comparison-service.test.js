@@ -106,7 +106,7 @@ function loadService({ symbolCustom } = {}) {
   jest.doMock('../src/services/symbolCustomEvaluationService', () => symbolCustomEvaluationService);
   jest.doMock('../src/services/tradeExecutor', () => tradeExecutor);
   jest.doMock('../src/services/paperTradingService', () => paperTradingService);
-  jest.doMock('../src/services/backtestEngine', () => backtestEngine);
+  jest.doMock('../src/services/backtestEngine', () => backtestEngine, { virtual: true });
 
   return {
     service: require('../src/services/symbolCustomPresetComparisonService'),

@@ -1,9 +1,8 @@
 const crypto = require('crypto');
 const path = require('path');
 
-const EMA50_LOGIC = 'XAUUSD_EMA50_PULLBACK_TREND_V1';
-const XAUUSD_LIQUIDITY_LOGIC = 'XAUUSD_LIQUIDITY_PROBABILITY_SCALP_V1';
-const NAS100_V2_LOGIC = 'NAS100_INDEX_OPENING_RANGE_MOMENTUM_V2';
+// The EMA50 logic was archived 2026-11-30; the generic promotion fixture now uses the kept US30 logic.
+const EMA50_LOGIC = 'US30_PROBABILITY_RANGE_SCALPER_V1';
 const { sha256, stableStringify } = require('../src/services/backtestDataQualityService');
 const {
   PROMOTION_EVIDENCE_MANIFEST_VERSION,
@@ -23,7 +22,7 @@ const TEST_APPROVAL_KEYS = crypto.generateKeyPairSync('ed25519');
 function buildRecord(overrides = {}) {
   return {
     _id: 'sc-ema50',
-    symbol: 'XAUUSD',
+    symbol: 'US30',
     symbolCustomName: EMA50_LOGIC,
     logicName: EMA50_LOGIC,
     status: 'paper_testing',
@@ -46,7 +45,7 @@ function buildValidationReport(overrides = {}) {
     symbolCustomId: 'sc-ema50',
     symbolCustomName: EMA50_LOGIC,
     logicName: EMA50_LOGIC,
-    symbol: 'XAUUSD',
+    symbol: 'US30',
     results: [
       {
         label: 'full_window',
@@ -77,118 +76,9 @@ function buildValidationReport(overrides = {}) {
   };
 }
 
-function buildNas100V2Record(overrides = {}) {
-  return buildRecord({
-    _id: 'sc-nas100-v2',
-    symbol: 'NAS100',
-    symbolCustomName: NAS100_V2_LOGIC,
-    logicName: NAS100_V2_LOGIC,
-    status: 'paper_testing',
-    paperEnabled: true,
-    liveEnabled: true,
-    allowLive: false,
-    isPrimaryLive: false,
-    parameters: {
-      enabled: true,
-      cooldownBarsAfterAnyExit: 16,
-      cooldownBarsAfterSL: 96,
-    },
-    ...overrides,
-  });
-}
 
-function buildNas100V2ValidationReport(overrides = {}) {
-  return buildValidationReport({
-    symbolCustomId: 'sc-nas100-v2',
-    symbolCustomName: NAS100_V2_LOGIC,
-    logicName: NAS100_V2_LOGIC,
-    symbol: 'NAS100',
-    results: [
-      {
-        label: 'full_window',
-        summary: {
-          trades: 392,
-          netPnl: 121.8295,
-          profitFactor: 1.6018,
-          maxDrawdown: 9.6212,
-          maxConsecutiveLosses: 4,
-          equityCurveHasBalance: true,
-          equityCurveHasEquity: true,
-        },
-      },
-      {
-        label: 'recent_window',
-        summary: {
-          trades: 135,
-          netPnl: 48.0148,
-          profitFactor: 1.7409,
-          maxDrawdown: 7.3981,
-          maxConsecutiveLosses: 4,
-          equityCurveHasBalance: true,
-          equityCurveHasEquity: true,
-        },
-      },
-    ],
-    ...overrides,
-  });
-}
 
-function buildXauusdLiquidityRecord(overrides = {}) {
-  return buildRecord({
-    _id: 'sc-xauusd-liquidity',
-    symbol: 'XAUUSD',
-    symbolCustomName: XAUUSD_LIQUIDITY_LOGIC,
-    logicName: XAUUSD_LIQUIDITY_LOGIC,
-    status: 'paper_testing',
-    paperEnabled: true,
-    liveEnabled: true,
-    allowLive: false,
-    isPrimaryLive: false,
-    parameters: {
-      enabled: true,
-      tpUsd: 3,
-      slUsd: 2.5,
-      entryMaxAtrToTpRatio: 1.4,
-    },
-    ...overrides,
-  });
-}
 
-function buildXauusdLiquidityValidationReport(overrides = {}) {
-  return buildValidationReport({
-    symbolCustomId: 'sc-xauusd-liquidity',
-    symbolCustomName: XAUUSD_LIQUIDITY_LOGIC,
-    logicName: XAUUSD_LIQUIDITY_LOGIC,
-    symbol: 'XAUUSD',
-    results: [
-      {
-        label: 'full_window',
-        summary: {
-          trades: 439,
-          netPnl: 249.372,
-          profitFactor: 1.5208,
-          maxDrawdown: 19.124,
-          maxConsecutiveLosses: 4,
-          equityCurveHasBalance: true,
-          equityCurveHasEquity: true,
-        },
-      },
-      {
-        label: 'recent_window',
-        summary: {
-          trades: 120,
-          netPnl: 60.25,
-          profitFactor: 1.55,
-          maxDrawdown: 10.5,
-          maxConsecutiveLosses: 4,
-          equityCurveHasBalance: true,
-          equityCurveHasEquity: true,
-        },
-      },
-    ],
-    ...overrides,
-  });
-}
 
 function buildPromotionEvidence(service, record, validationReport) {
   const binding = service.buildCurrentPromotionBinding(record);
@@ -451,81 +341,6 @@ describe('symbolCustomLivePromotionService', () => {
       allowLive: true,
       isPrimaryLive: true,
     });
-  });
-
-  test('dry-run passes NAS100 V2 after manual liveEnabled flag and strict evidence', async () => {
-    const record = buildNas100V2Record();
-    const { service, SymbolCustom } = loadService({ record });
-    const validationReport = buildNas100V2ValidationReport();
-
-    const result = await service.evaluateSymbolCustomLivePromotion({
-      symbolCustomId: 'sc-nas100-v2',
-      validationReport,
-      evidenceManifest: buildPromotionEvidence(service, record, validationReport),
-      evidenceLedgerVerifier: verifyTestLedger,
-      approvalPublicKey: TEST_APPROVAL_KEYS.publicKey,
-      now: new Date('2026-06-21T14:30:00.000Z'),
-    });
-
-    expect(result).toEqual(expect.objectContaining({
-      success: true,
-      mode: 'dry_run',
-      eligible: true,
-      decision: 'PASS',
-      plannedPatch: {
-        status: 'live_ready',
-        allowLive: true,
-        isPrimaryLive: true,
-      },
-      flagsBefore: expect.objectContaining({
-        paperEnabled: true,
-        liveEnabled: true,
-        allowLive: false,
-        isPrimaryLive: false,
-        status: 'paper_testing',
-      }),
-    }));
-    expect(result.checks).toEqual(expect.arrayContaining([
-      expect.objectContaining({
-        name: 'logic is live promotion allowed',
-        status: 'PASS',
-      }),
-    ]));
-    expect(SymbolCustom.update).not.toHaveBeenCalled();
-  });
-
-  test('dry-run passes XAUUSD liquidity probability scalp after manual liveEnabled flag and strict evidence', async () => {
-    const record = buildXauusdLiquidityRecord();
-    const { service, SymbolCustom } = loadService({ record });
-    const validationReport = buildXauusdLiquidityValidationReport();
-
-    const result = await service.evaluateSymbolCustomLivePromotion({
-      symbolCustomId: 'sc-xauusd-liquidity',
-      validationReport,
-      evidenceManifest: buildPromotionEvidence(service, record, validationReport),
-      evidenceLedgerVerifier: verifyTestLedger,
-      approvalPublicKey: TEST_APPROVAL_KEYS.publicKey,
-      now: new Date('2026-07-09T06:30:00.000Z'),
-    });
-
-    expect(result).toEqual(expect.objectContaining({
-      success: true,
-      mode: 'dry_run',
-      eligible: true,
-      decision: 'PASS',
-      plannedPatch: {
-        status: 'live_ready',
-        allowLive: true,
-        isPrimaryLive: true,
-      },
-    }));
-    expect(result.checks).toEqual(expect.arrayContaining([
-      expect.objectContaining({
-        name: 'logic is live promotion allowed',
-        status: 'PASS',
-      }),
-    ]));
-    expect(SymbolCustom.update).not.toHaveBeenCalled();
   });
 
   test('paper-disabled records are not eligible and are not updated', async () => {

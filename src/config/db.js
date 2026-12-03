@@ -89,7 +89,7 @@ function createLazyCursor(loadDatastore, method, args) {
   return cursor;
 }
 
-function createLazyDatastore(datastorePath) {
+function createLazyDatastore(datastorePath, options = {}) {
   const pendingIndexes = [];
   let datastore = null;
   let loadPromise = null;
@@ -99,6 +99,11 @@ function createLazyDatastore(datastorePath) {
 
     if (!loadPromise) {
       loadPromise = Promise.resolve().then(async () => {
+        // Optional one-time step before NeDB reads the whole file into memory
+        // (decision_audit.db uses it to drop records past the retention window).
+        if (typeof options.beforeLoad === 'function') {
+          await options.beforeLoad(datastorePath);
+        }
         const created = Datastore.create({
           filename: datastorePath,
           autoload: true,
@@ -155,7 +160,7 @@ function createDatastore(filename, group = 'config', options = {}) {
   migrateLegacyDataFile(filename, datastorePath);
 
   if (options.lazy) {
-    return createLazyDatastore(datastorePath);
+    return createLazyDatastore(datastorePath, options);
   }
 
   return Datastore.create({
@@ -195,7 +200,10 @@ const riskStateDb = createDatastore('risk_state.db', 'config');
 const riskProfilesDb = createDatastore('risk_profiles.db', 'config');
 const executionAuditDb = createDatastore('execution_audit.db', 'history');
 const batchBacktestJobsDb = createDatastore('batch_backtest_jobs.db', 'history');
-const decisionAuditDb = createDatastore('decision_audit.db', 'history', { lazy: true });
+const decisionAuditDb = createDatastore('decision_audit.db', 'history', {
+  lazy: true,
+  beforeLoad: (filePath) => require('../services/decisionAuditFileTrim').trimBeforeLoad(filePath),
+});
 const optimizerRunsDb = createDatastore('optimizer_runs.db', 'history');
 const researchRunsDb = createDatastore('research_runs.db', 'history', { lazy: true });
 const parityAuditsDb = createDatastore('parity_audits.db', 'history', { lazy: true });

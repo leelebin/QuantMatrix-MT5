@@ -12,12 +12,6 @@ jest.mock('../src/controllers/paperTradingController', () => new Proxy({}, {
 jest.mock('../src/controllers/riskSettingsController', () => new Proxy({}, {
   get: (_target, action) => (_req, res) => res.json({ action }),
 }));
-jest.mock('../src/controllers/strategyInstanceController', () => new Proxy({}, {
-  get: (_target, action) => (_req, res) => res.json({ action }),
-}));
-jest.mock('../src/controllers/strategyController', () => new Proxy({}, {
-  get: (_target, action) => (_req, res) => res.json({ action }),
-}));
 jest.mock('../src/controllers/symbolCustomController', () => new Proxy({}, {
   get: (_target, action) => (_req, res) => res.json({ action }),
 }));
@@ -37,8 +31,6 @@ app.use(router);
 app.use('/positions', require('../src/routes/positionRoutes'));
 app.use('/paper-trading', require('../src/routes/paperTradingRoutes'));
 app.use('/risk-settings', require('../src/routes/riskSettingsRoutes'));
-app.use('/strategy-instances', require('../src/routes/strategyInstanceRoutes'));
-app.use('/strategies', require('../src/routes/strategyRoutes'));
 app.use('/symbol-customs', require('../src/routes/symbolCustomRoutes'));
 app.use('/trades', require('../src/routes/tradeRoutes'));
 app.use('/maintenance', require('../src/routes/maintenanceRoutes'));
@@ -102,12 +94,6 @@ describe('trading operator route authorization', () => {
     ['delete', '/risk-settings/profiles/fixture-id', 'deleteRiskProfile'],
     ['post', '/risk-settings/profiles/fixture-id/activate', 'activateRiskProfile'],
     ['post', '/risk-settings/strategy-daily-stops/reset', 'resetStrategyDailyStop'],
-    ['put', '/strategy-instances/runtime-matrix', 'updateRuntimeMatrix'],
-    ['put', '/strategy-instances/fixture-id/fixture-id', 'upsertStrategyInstance'],
-    ['put', '/strategies/assignments', 'updateAssignments'],
-    ['post', '/strategies/assignments/reset', 'resetAssignments'],
-    ['put', '/strategies/fixture-id', 'updateStrategy'],
-    ['put', '/strategies/fixture-id/toggle', 'toggleStrategy'],
     ['post', '/symbol-customs', 'create'],
     ['post', '/symbol-customs/defaults/ensure', 'ensureDefaults'],
     ['post', '/symbol-customs/paper-runtime/scan-once', 'scanPaperRuntimeOnce'],

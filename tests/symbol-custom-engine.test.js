@@ -112,7 +112,7 @@ describe('symbolCustomEngine', () => {
     expect(getCandlesFn).not.toHaveBeenCalled();
   });
 
-  test('live scope can run analysis only after explicit live readiness flags pass', async () => {
+  test('live scope can run analysis only when runMode is live and status is live-ready', async () => {
     const { engine } = loadEngine();
     const getCandlesFn = jest.fn(async () => ({
       entry: [{ close: 2000 }],
@@ -124,8 +124,7 @@ describe('symbolCustomEngine', () => {
       symbolCustomName: 'PLACEHOLDER_SYMBOL_CUSTOM',
       logicName: 'PLACEHOLDER_SYMBOL_CUSTOM',
       status: 'live_ready',
-      liveEnabled: true,
-      allowLive: true,
+      runMode: 'live',
       parameters: { enabled: true },
       timeframes: { setupTimeframe: '30m', entryTimeframe: '30m', higherTimeframe: '30m' },
     }, getCandlesFn, { scope: 'live' });
@@ -273,7 +272,7 @@ describe('symbolCustomEngine', () => {
       timestamp: new Date('2026-05-14T00:00:00.000Z'),
     });
 
-    expect(SymbolCustom.findAll).toHaveBeenCalledWith({ paperEnabled: true });
+    expect(SymbolCustom.findAll).toHaveBeenCalledWith({});
     expect(signals).toHaveLength(1);
     expect(signals[0]).toEqual(expect.objectContaining({
       source: 'symbolCustom',

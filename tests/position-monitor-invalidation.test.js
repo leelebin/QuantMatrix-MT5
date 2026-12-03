@@ -70,10 +70,6 @@ jest.mock('../src/services/auditService', () => ({
   },
 }));
 
-jest.mock('../src/services/strategyInstanceService', () => ({
-  getStrategyInstance: jest.fn(),
-}));
-
 jest.mock('../src/config/instruments', () => ({
   INSTRUMENT_CATEGORIES: { CRYPTO: 'crypto' },
   getInstrument: jest.fn(),
@@ -85,10 +81,6 @@ jest.mock('../src/models/RiskProfile', () => ({
 
 jest.mock('../src/services/indicatorService', () => ({
   ema: jest.fn(),
-}));
-
-jest.mock('../src/services/strategyEngine', () => ({
-  analyzeSymbol: jest.fn(),
 }));
 
 jest.mock('../src/services/tradeManagementService', () => ({
@@ -103,7 +95,7 @@ jest.mock('../src/config/strategyExecution', () => ({
   getStrategyExecutionConfig: jest.fn(),
 }));
 
-jest.mock('../src/services/assignmentRuntimeService', () => ({
+jest.mock('../src/services/runtimeCadence', () => ({
   getPositionCadenceProfile: jest.fn(() => ({ lightCadenceMs: 15000, heavyCadenceMs: 60000 })),
   getScanReason: jest.fn(() => 'scheduled'),
   resolveCategoryContext: jest.fn(() => ({ category: 'forex', rawCategory: 'forex', categoryFallback: false })),
@@ -113,11 +105,9 @@ jest.mock('../src/services/assignmentRuntimeService', () => ({
 const mt5Service = require('../src/services/mt5Service');
 const trailingStopService = require('../src/services/trailingStopService');
 const { positionsDb } = require('../src/config/db');
-const { getStrategyInstance } = require('../src/services/strategyInstanceService');
 const { getInstrument } = require('../src/config/instruments');
 const RiskProfile = require('../src/models/RiskProfile');
 const indicatorService = require('../src/services/indicatorService');
-const strategyEngine = require('../src/services/strategyEngine');
 const tradeManagementService = require('../src/services/tradeManagementService');
 const { getStrategyExecutionConfig } = require('../src/config/strategyExecution');
 const positionMonitor = require('../src/services/positionMonitor');
@@ -144,11 +134,6 @@ describe('positionMonitor heavy invalidation probe', () => {
     });
     mt5Service.getPrice.mockResolvedValue({ bid: 1.095, ask: 1.096, last: 1.0955 });
     mt5Service.getCandles.mockResolvedValue(createCandles());
-    getStrategyInstance.mockResolvedValue({
-      enabled: true,
-      parameters: { ema_fast: 20 },
-      source: 'instance',
-    });
     getInstrument.mockReturnValue({ symbol: 'EURUSD', category: 'forex', pipSize: 0.0001 });
     RiskProfile.getActive.mockResolvedValue(null);
     indicatorService.ema.mockReturnValue(new Array(251).fill(1.102));
@@ -161,15 +146,9 @@ describe('positionMonitor heavy invalidation probe', () => {
     });
   });
 
-  test('passes strategy-derived opposingSignal into trade management invalidation context', async () => {
+  test('heavy scan passes indicators and no opposing signal into the invalidation context', async () => {
     const candles = createCandles();
     mt5Service.getCandles.mockResolvedValue(candles);
-    strategyEngine.analyzeSymbol.mockReturnValue({
-      signal: 'SELL',
-      setupActive: false,
-      status: 'TRIGGERED',
-      reason: 'opposite setup',
-    });
 
     const position = {
       _id: 'pos-1',
@@ -199,25 +178,10 @@ describe('positionMonitor heavy invalidation probe', () => {
       new Date('2026-04-28T00:00:00.000Z')
     );
 
-    expect(strategyEngine.analyzeSymbol).toHaveBeenCalledWith(
-      'EURUSD',
-      'TrendFollowing',
-      candles,
-      null,
-      null,
-      expect.objectContaining({
-        recordSignal: false,
-        scanMode: 'monitor',
-        scanReason: 'invalidation_probe',
-      })
-    );
     expect(tradeManagementService.evaluatePosition).toHaveBeenCalledWith(expect.objectContaining({
       invalidationContext: expect.objectContaining({
-        opposingSignal: true,
-        opposingSignalDetails: expect.objectContaining({
-          signal: 'SELL',
-          status: 'TRIGGERED',
-        }),
+        opposingSignal: false,
+        opposingSignalDetails: null,
         indicators: expect.objectContaining({
           ema50: expect.any(Array),
         }),
@@ -626,7 +590,6 @@ describe('positionMonitor heavy invalidation probe', () => {
       dueHeavy: false,
       scanReason: 'reconciliation_pending',
     })]);
-    expect(getStrategyInstance).not.toHaveBeenCalled();
     expect(getInstrument).not.toHaveBeenCalled();
     expect(mt5Service.getPrice).not.toHaveBeenCalled();
     expect(mt5Service.getCandles).not.toHaveBeenCalled();

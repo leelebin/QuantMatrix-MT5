@@ -1,10 +1,7 @@
-const backtestEngine = require('./backtestEngine');
 const backtestSnapshotService = require('./backtestSnapshotService');
 const dataQualityService = require('./backtestDataQualityService');
 const historicalExecutionKernel = require('./historicalExecutionKernel');
-const optimizerService = require('./optimizerService');
 const researchIdentityService = require('./researchIdentityService');
-const trialLedgerService = require('./researchTrialLedgerService');
 const {
   buildHoldoutEvidenceReceipt,
 } = require('./symbolCustomPromotionEvidenceAssemblerService');
@@ -223,135 +220,6 @@ function resolveFrozenCandidate(run = {}, selectedAt = new Date().toISOString())
   };
 }
 
-async function runCoreDiscovery(params = {}) {
-  const runStartedAt = Date.now();
-  const split = buildAnchoredFolds(params.tradeStartTime, params.tradeEndTime);
-  const coverage = validateFoldCoverage(params.candles, split, params.minimumFoldCandles);
-  const trialRows = [];
-  const validationRows = [];
-  const foldResults = [];
-
-  for (let foldIndex = 0; foldIndex < split.folds.length; foldIndex += 1) {
-    const fold = split.folds[foldIndex];
-    const stages = [];
-    for (const [stageIndex, stageName] of ['train', 'validation'].entries()) {
-      params.signal?.throwIfAborted();
-      const range = fold[stageName];
-      const stageNumber = foldIndex * 2 + stageIndex;
-      const result = await optimizerService.run({
-        ...params,
-        tradeStartTime: range.start,
-        tradeEndTime: range.end,
-        parallelWorkers: params.parallelWorkers || 1,
-        onProgress: typeof params.onProgress === 'function'
-          ? (progress) => {
-            const current = stageNumber * progress.total + progress.current;
-            const total = split.folds.length * 2 * progress.total;
-            params.onProgress({ ...progress, current, total, percent: total ? Math.round(current / total * 1000) / 10 : 0,
-              foldId: fold.id, stage: stageName, foldIndex });
-          }
-          : null,
-      });
-      params.signal?.throwIfAborted();
-      if (result.stopped) throw Object.assign(new Error('Optimizer stopped'), { code: 'OPTIMIZER_STOPPED' });
-      const taggedTrials = (result.trialLedgerRows || []).map((row) => ({ ...row, foldId: fold.id, stage: stageName }));
-      trialRows.push(...taggedTrials);
-      if (stageName === 'validation') {
-        validationRows.push(...(result.allResults || []).map((row) => ({ ...row, foldId: fold.id })));
-      }
-      stages.push({ stage: stageName, period: range, processedCombinations: result.processedCombinations, validResults: result.validResults });
-    }
-    foldResults.push({ id: fold.id, train: fold.train, validation: fold.validation, stages });
-  }
-
-  params.onFinalizing?.();
-  const candidates = buildCandidates(validationRows);
-  const identity = researchIdentityService.buildResearchIdentity({
-    source: 'core',
-    strategyType: params.strategyType,
-    parameters: { parameterGrid: params.paramRanges || null },
-    dataSnapshot: params.dataSnapshot,
-    timeframes: { primary: params.timeframe },
-    costContract: params.costModel || null,
-    instrumentContract: { symbol: params.symbol },
-    simulationContract: { version: params.simulationContractVersion || historicalExecutionKernel.SIMULATION_CONTRACT_VERSION },
-    timeContract: params.timeContract,
-  }).researchIdentity;
-  const run = await ResearchRun.create({
-    source: 'core',
-    symbol: params.symbol,
-    strategy: params.strategyType,
-    timeframe: params.timeframe,
-    period: { start: params.tradeStartTime, end: params.tradeEndTime },
-    initialBalance: params.initialBalance,
-    paramRanges: params.paramRanges || null,
-    minimumTrades: params.minimumTrades,
-    validationMode: VALIDATION_MODE,
-    folds: foldResults,
-    foldCoverage: coverage,
-    candidates: candidates.eligible,
-    rejectedCandidateCount: candidates.all.length - candidates.eligible.length,
-    researchIdentity: identity,
-    dataSnapshot: params.dataSnapshot,
-    validity: params.validity,
-    simulationContract: { version: params.simulationContractVersion || historicalExecutionKernel.SIMULATION_CONTRACT_VERSION },
-    timeContract: params.timeContract,
-    costContract: params.costModel || null,
-    executionContext: {
-      storedStrategyParameters: params.storedStrategyParameters || null,
-      breakevenConfig: params.breakevenConfig || null,
-      executionPolicy: params.executionPolicy || null,
-      executionConfigOverride: params.executionConfigOverride || null,
-    },
-    baselines: { noTrade: { trades: 0, returnPercent: 0 } },
-    holdout: { status: 'sealed', period: split.holdout, exposedAt: null, results: null, applicable: false },
-    status: candidates.eligible.length ? 'validation_complete' : 'no_eligible_candidate',
-    performance: {
-      ...(params.performance || {}),
-      simulationMs: Date.now() - runStartedAt,
-      totalMs: Date.now() - runStartedAt,
-      candleCount: (params.candles?.length || 0)
-        + (params.higherTfCandles?.length || 0)
-        + (params.lowerTfCandles?.length || 0),
-      workerCount: params.parallelWorkers || 1,
-      peakMemoryEstimateBytes: process.memoryUsage().heapUsed,
-    },
-  });
-  const trialLedger = await trialLedgerService.writeLedger(run._id, trialRows);
-  const saved = await ResearchRun.update(run._id, { trialLedger });
-  return {
-    researchRun: saved,
-    optimizerResult: {
-      symbol: params.symbol,
-      strategy: params.strategyType,
-      timeframe: params.timeframe,
-      initialBalance: params.initialBalance,
-      minimumTrades: params.minimumTrades,
-      costModelUsed: params.costModel || null,
-      workerCount: saved.performance?.workerCount || 1,
-      optimizeFor: 'medianRobustScore',
-      validationMode: VALIDATION_MODE,
-      status: saved.status,
-      totalCombinations: trialRows.length,
-      processedCombinations: trialRows.length,
-      validResults: candidates.eligible.length,
-      bestResult: candidates.eligible[0] || null,
-      top10: candidates.eligible,
-      allResults: candidates.all,
-      folds: foldResults,
-      holdout: saved.holdout,
-      researchRunId: saved._id,
-      researchIdentity: identity,
-      validity: params.validity,
-      dataSnapshot: params.dataSnapshot,
-      simulationContract: saved.simulationContract,
-      timeContract: params.timeContract,
-      performance: saved.performance || null,
-      completedAt: new Date().toISOString(),
-    },
-  };
-}
-
 async function loadSnapshotCandles(snapshotId, options = {}) {
   await backtestSnapshotService.assertSnapshotExecutable(snapshotId, options);
   const roles = {};
@@ -378,9 +246,16 @@ async function runHoldout(runId) {
     error.statusCode = 409;
     throw error;
   }
+  if (run.source !== 'symbolCustom') {
+    // Holdout replays for legacy classic-strategy (core) runs were removed with
+    // the classic backtest engine.
+    const error = new Error('Holdout replay is only available for SymbolCustom research runs');
+    error.statusCode = 410;
+    throw error;
+  }
   let symbolCustom = null;
   let symbolCustomLogic = null;
-  if (run.source === 'symbolCustom') {
+  {
     const SymbolCustom = require('../models/SymbolCustom');
     const { getSymbolCustomLogic } = require('../symbolCustom/registry');
     symbolCustom = await SymbolCustom.findById(run.symbolCustomId);
@@ -449,56 +324,32 @@ async function runHoldout(runId) {
     for (const scenarioName of ['baseline', 'stress', 'severe']) {
       const scenario = historicalExecutionKernel.buildScenarioCostModel(run.costContract || {}, scenarioName);
       let simulation;
-      if (run.source === 'symbolCustom') {
-        const runner = require('./symbolCustomBacktestRunnerService');
-        const normalize = require('./symbolCustomOptimizerService').normalizeResearchSummary;
-        const through = (series = []) => series.filter((candle) => toMs(candle.time) < toMs(run.holdout.period.end));
-        simulation = await runner.runSymbolCustomBacktestSimulation({
-          symbolCustom,
-          logic: symbolCustomLogic,
-          logicName: run.logicName,
-          candles: {
-            entry: through(candles.entry || candles.primary),
-            setup: through(candles.setup || candles.entry || candles.primary),
-            higher: through(candles.higher || candles.entry || candles.primary),
-          },
-          parameters: candidate.parameters,
-          costModel: run.costContract || null,
-          initialBalance: run.initialBalance,
-          options: {
-            ...(run.executionContext?.valuationOptions || {}),
-            tradeStartTime: run.holdout.period.start,
-            tradeEndTime: run.holdout.period.end,
-            costScenario: scenarioName,
-            entryDelayBars: scenario.entryDelayBars,
-            simulationContractVersion: run.simulationContract.version,
-            strategyDailyStop: run.riskContract?.strategyDailyStop || undefined,
-          },
-        });
-        simulation.summary = normalize(simulation.summary, run.initialBalance);
-      } else {
-        simulation = await backtestEngine.simulate({
-          symbol: run.symbol,
-          strategyType: run.strategy,
-          timeframe: run.timeframe,
-          candles: candles.primary,
-          higherTfCandles: candles.higher || null,
-          lowerTfCandles: candles.entry || null,
-          initialBalance: run.initialBalance,
-          costModel: run.costContract || null,
+      const runner = require('./symbolCustomBacktestRunnerService');
+      const normalize = require('./symbolCustomOptimizerService').normalizeResearchSummary;
+      const through = (series = []) => series.filter((candle) => toMs(candle.time) < toMs(run.holdout.period.end));
+      simulation = await runner.runSymbolCustomBacktestSimulation({
+        symbolCustom,
+        logic: symbolCustomLogic,
+        logicName: run.logicName,
+        candles: {
+          entry: through(candles.entry || candles.primary),
+          setup: through(candles.setup || candles.entry || candles.primary),
+          higher: through(candles.higher || candles.entry || candles.primary),
+        },
+        parameters: candidate.parameters,
+        costModel: run.costContract || null,
+        initialBalance: run.initialBalance,
+        options: {
+          ...(run.executionContext?.valuationOptions || {}),
           tradeStartTime: run.holdout.period.start,
           tradeEndTime: run.holdout.period.end,
-          strategyParams: candidate.parameters,
-          ...(run.executionContext || {}),
-          validity: run.validity,
-          dataSnapshot: run.dataSnapshot,
-          simulationContractVersion: run.simulationContract.version,
-          timeContract: run.timeContract,
           costScenario: scenarioName,
           entryDelayBars: scenario.entryDelayBars,
-          includeCostScenarios: false,
-        });
-      }
+          simulationContractVersion: run.simulationContract.version,
+          strategyDailyStop: run.riskContract?.strategyDailyStop || undefined,
+        },
+      });
+      simulation.summary = normalize(simulation.summary, run.initialBalance);
       scenarios.push({ name: scenarioName, summary: simulation.summary, trades: simulation.trades, researchIdentity: simulation.researchIdentity || run.researchIdentity });
     }
     holdoutBaselineTrades = scenarios.find((scenario) => scenario.name === 'baseline')?.trades || [];
@@ -560,7 +411,6 @@ module.exports = {
   median,
   parameterKey,
   resolveFrozenCandidate,
-  runCoreDiscovery,
   runHoldout,
   summarizeValidationRows,
   validateFoldCoverage,

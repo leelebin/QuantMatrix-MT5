@@ -116,7 +116,7 @@ describe('SymbolCustom persistent backtest queue frontend contract', () => {
 
   test('completion merges the newest history page and does not clear the current chart', () => {
     const runStart = html.indexOf('async function runSymbolCustomBacktestFromBacktestPage()');
-    const runEnd = html.indexOf('\nfunction renderAllStrategiesResult', runStart);
+    const runEnd = html.slice(runStart + 1).search(/\n(async )?function /) + runStart + 1;
     const runSource = html.slice(runStart, runEnd);
     expect(html).toContain('function refreshSymbolCustomBacktestHistoryFirstPage()');
     expect(html).toContain("body.insertAdjacentHTML('afterbegin', buildBacktestHistoryRowHtml(row))");

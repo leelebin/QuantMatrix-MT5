@@ -1,5 +1,4 @@
 const mt5Service = require('../services/mt5Service');
-const strategyEngine = require('../services/strategyEngine');
 const tradeExecutor = require('../services/tradeExecutor');
 const positionMonitor = require('../services/positionMonitor');
 const riskManager = require('../services/riskManager');
@@ -7,13 +6,6 @@ const strategyDailyStopService = require('../services/strategyDailyStopService')
 const indicatorService = require('../services/indicatorService');
 const websocketService = require('../services/websocketService');
 const notificationHubService = require('../services/notificationHubService');
-const Strategy = require('../models/Strategy');
-const {
-  CadenceScheduler,
-  buildAssignmentStats,
-  buildSignalScanBucketStatus,
-  listActiveAssignments,
-} = require('../services/assignmentRuntimeService');
 const { getAllSymbols, getInstrument, instruments, INSTRUMENT_CATEGORIES } = require('../config/instruments');
 const symbolResolver = require('../services/symbolResolver');
 const liveTradingPermissionService = require('../services/liveTradingPermissionService');
@@ -21,7 +13,11 @@ const symbolCustomLiveRuntimeService = require('../services/symbolCustomLiveRunt
 const symbolCustomPaperCandleProviderService = require('../services/symbolCustomPaperCandleProviderService');
 const { resolveEntryMode } = require('../services/riskLocalLedgerProjection');
 
-let tradingScheduler = null;
+// Live trading state. The legacy classic-strategy scan loop was removed; live
+// entries come only from the SymbolCustom live runtime.
+function isLiveTradingRunning() {
+  return process.env.TRADING_ENABLED === 'true';
+}
 
 function getPricePrecision(instrument) {
   const pipSize = String(instrument?.pipSize || '0.01');
@@ -135,11 +131,6 @@ async function buildProtectedTestSignal(symbol, direction, priceData, broker) {
   };
 }
 
-async function getLiveAssignments(activeProfile = null) {
-  await Strategy.initDefaults(strategyEngine.getStrategiesInfo());
-  return listActiveAssignments({ activeProfile, scope: 'live' });
-}
-
 async function getLiveAccountInfo({ reconnectOnMismatch = false } = {}) {
   if (typeof mt5Service.reloadConnectionEnvFromFile === 'function') {
     mt5Service.reloadConnectionEnvFromFile();
@@ -184,7 +175,7 @@ function buildLiveRuntimeStatus(runtimeIdentity = null) {
   return {
     scope: 'live',
     connected: Boolean(runtimeIdentity?.connected),
-    running: Boolean(tradingScheduler && tradingScheduler.isRunning()),
+    running: isLiveTradingRunning(),
     mt5Path: runtimeIdentity?.mt5Path || null,
     account,
     validation: runtimeIdentity?.validation || buildDefaultValidation(),
@@ -276,44 +267,6 @@ function buildLiveTradingStartFailure(error) {
   };
 }
 
-function getTradingScheduler() {
-  if (!tradingScheduler) {
-    tradingScheduler = new CadenceScheduler({
-      name: 'live-trading',
-      buildAssignments: async (bucket) => {
-        const assignments = await getLiveAssignments();
-        return assignments
-          .filter((assignment) => assignment.cadenceMs === bucket.cadenceMs)
-          .map((assignment) => ({
-            symbol: assignment.symbol,
-            strategyType: assignment.strategyType,
-            strategyInstance: assignment.strategyInstance,
-            category: assignment.category,
-            categoryFallback: assignment.categoryFallback,
-            scanMode: 'signal',
-            scanReason: 'cadence',
-          }));
-      },
-      runAssignments: async (analysisTasks) => {
-        await strategyEngine.analyzeAll(
-          async (symbol, timeframe, count) => await mt5Service.getCandles(symbol, timeframe, null, count),
-          async (signal) => {
-            await tradeExecutor.executeTrade(signal);
-          },
-          null,
-          { scope: 'live', mode: 'live', analysisTasks }
-        );
-        await positionMonitor.syncNow('forced_sync');
-      },
-      onError: (error, bucket) => {
-        console.error(`[Trading Loop ${bucket.timeframe}] Error:`, error.message);
-      },
-    });
-  }
-
-  return tradingScheduler;
-}
-
 function startSymbolCustomLiveRuntime() {
   return symbolCustomLiveRuntimeService.start({
     getCandlesFn: symbolCustomPaperCandleProviderService.getSymbolCustomLiveCandles,
@@ -347,13 +300,11 @@ exports.startTrading = async (req, res) => {
     mt5Service.ensureLiveTradingAllowed(accountInfo);
 
     process.env.TRADING_ENABLED = 'true';
-    const assignments = await getLiveAssignments();
-    const assignmentStats = buildAssignmentStats(assignments);
+    const assignmentStats = { activeAssignments: 0, activeSymbols: 0 };
     positionMonitor.start();
-    getTradingScheduler().start();
     const symbolCustomLiveRuntime = startSymbolCustomLiveRuntime();
 
-    const signalScanBuckets = buildSignalScanBucketStatus(assignments, getTradingScheduler().getBucketStates());
+    const signalScanBuckets = [];
     queueLiveTradingSystemNotification('start', {
       accountInfo,
       assignmentStats,
@@ -395,16 +346,22 @@ exports.startTrading = async (req, res) => {
   }
 };
 
+// Used by the Telegram /stop command: blocks new live entries (same switch as
+// the Stop button) but keeps the position monitor running so open positions
+// are still tracked and their close is still reported.
+exports.pauseLiveEntries = function pauseLiveEntries(source = 'telegram') {
+  const wasEnabled = process.env.TRADING_ENABLED === 'true';
+  process.env.TRADING_ENABLED = 'false';
+  const symbolCustomLiveRuntime = stopSymbolCustomLiveRuntime();
+  queueLiveTradingSystemNotification('stop', { source });
+  return { wasEnabled, symbolCustomLiveRuntime };
+};
+
 // @desc    Stop automated trading
 // @route   POST /api/trading/stop
 exports.stopTrading = async (req, res) => {
   try {
     process.env.TRADING_ENABLED = 'false';
-
-    if (tradingScheduler) {
-      tradingScheduler.stop();
-      tradingScheduler = null;
-    }
 
     positionMonitor.stop();
     const symbolCustomLiveRuntime = stopSymbolCustomLiveRuntime();
@@ -426,34 +383,32 @@ function queueLiveTradingSystemNotification(event, details = {}) {
   const started = event === 'start';
   const failed = event === 'start_failed';
   const account = details.accountInfo || {};
-  const assignmentStats = details.assignmentStats || {};
   const lines = failed
-    ? ['<b>System: START FAILED</b>', '', 'Live Trading did not start',
-      `Reason: ${escapeNotification(String(details.errorMessage || 'unknown error').slice(0, 500))}`]
+    ? ['\u{274C} <b>实盘启动失败</b>',
+      `原因: ${escapeNotification(String(details.errorMessage || 'unknown error').slice(0, 500))}`]
     : [
-      `<b>System: ${started ? 'START' : 'STOP'}</b>`,
-      '',
-      `Live Trading ${started ? 'started' : 'stopped'}`,
+      started
+        ? '\u{25B6}\u{FE0F} <b>实盘交易已开启</b> (允许自动开仓)'
+        : `\u{23F8}\u{FE0F} <b>实盘交易已停止</b> (不再自动开仓)${details.source === 'telegram' ? ' - 来自 Telegram /stop' : ''}`,
     ];
 
   if (started) {
-    lines.push(`Account: ${escapeNotification(account.login || '--')}`);
-    lines.push(`Server: ${escapeNotification(account.server || '--')}`);
+    lines.push(`账户 #${escapeNotification(account.login || '--')} | ${escapeNotification(account.server || '--')}`);
     if (account.balance !== undefined) {
-      lines.push(`Balance: ${formatNotificationNumber(account.balance)} ${escapeNotification(account.currency || '')}`.trim());
+      lines.push(`余额 ${formatNotificationNumber(account.balance)} ${escapeNotification(account.currency || '')}`.trim());
     }
-    lines.push(`Active assignments: ${Number(assignmentStats.activeAssignments || 0)}`);
-    lines.push(`Active symbols: ${Number(assignmentStats.activeSymbols || 0)}`);
     if (details.symbolCustomLiveRuntime) {
-      lines.push(`SymbolCustom live runtime: ${details.symbolCustomLiveRuntime.running ? 'running' : 'stopped'}`);
+      lines.push(`SymbolCustom 实盘运行器: ${details.symbolCustomLiveRuntime.running ? '运行中' : '未运行'}`);
     }
     if (details.reconnected) {
-      lines.push('MT5: reconnected to configured live account');
+      lines.push('MT5 已重新连接到配置的实盘账户');
     }
-    lines.push(`Risk accounting entry mode: ${escapeNotification(resolveEntryMode())}`);
+    lines.push(`风控记账模式: ${escapeNotification(resolveEntryMode())}`);
+  } else if (!failed) {
+    lines.push('已有持仓不受影响, 止损止盈照常生效');
   }
 
-  lines.push(`Time: ${new Date().toISOString().replace('T', ' ').slice(0, 19)}`);
+  lines.push(require('../services/telegramFormat').mt5TimeLine(new Date()));
 
   try {
     notificationHubService.enqueueTelegram({
@@ -494,8 +449,7 @@ exports.getStatus = async (req, res) => {
     let riskStatus = null;
     let account = null;
     let liveConnection = buildLiveConnectionStatus();
-    const assignments = await getLiveAssignments();
-    const assignmentStats = buildAssignmentStats(assignments);
+    const assignmentStats = { activeAssignments: 0, activeSymbols: 0 };
     if (connected) {
       const { accountInfo, accountConfigMatch } = await getLiveAccountInfo({ reconnectOnMismatch: false });
       liveConnection = buildLiveConnectionStatus(accountInfo, accountConfigMatch);
@@ -545,18 +499,18 @@ exports.getStatus = async (req, res) => {
         wsClients: websocketService.getClientCount(),
         tradingEnabled,
         liveTradingAllowed: liveTradingPermissionService.isAllowLiveTradingEnabled(),
-        tradingLoopActive: Boolean(tradingScheduler && tradingScheduler.isRunning()),
+        tradingLoopActive: isLiveTradingRunning(),
         activeAssignments: assignmentStats.activeAssignments,
         activeSymbols: assignmentStats.activeSymbols,
-        signalScanBuckets: buildSignalScanBucketStatus(assignments, tradingScheduler ? tradingScheduler.getBucketStates() : new Map()),
-        scanBuckets: buildSignalScanBucketStatus(assignments, tradingScheduler ? tradingScheduler.getBucketStates() : new Map()),
+        signalScanBuckets: [],
+        scanBuckets: [],
         positionMonitor: monitorStatus,
         monitor: monitorStatus,
         risk: riskStatus,
         strategyDailyStop: strategyDailyStopStatus,
         todayStoppedStrategiesCount: strategyDailyStopStatus?.todayStoppedStrategiesCount || 0,
         blockedEntriesTodayByStrategyDailyStop: strategyDailyStopStatus?.blockedEntriesTodayByStrategyDailyStop || 0,
-        recentSignals: strategyEngine.getRecentSignals(null, 10),
+        recentSignals: [],
       },
     });
   } catch (err) {

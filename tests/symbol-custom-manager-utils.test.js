@@ -82,8 +82,8 @@ describe('symbolCustomManager utils', () => {
     expect(shouldShowLiveWarning({ liveEnabled: true })).toBe(true);
     expect(shouldShowLiveWarning({ allowLive: true })).toBe(true);
     expect(shouldShowLiveWarning({ liveEnabled: false })).toBe(false);
-    expect(PHASE_1_LIVE_WARNING).toContain('live runtime is enabled');
-    expect(PHASE_1_LIVE_WARNING).toContain('allowLive=true');
+    expect(PHASE_1_LIVE_WARNING).toContain('Start Trading');
+    expect(PHASE_1_LIVE_WARNING).toContain('validated or live_ready');
   });
 
   test('serializeBacktestPayload sends historical date range payload', () => {

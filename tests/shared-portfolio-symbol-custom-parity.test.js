@@ -1,6 +1,6 @@
-jest.mock('../src/services/backtestEngine', () => ({}));
+jest.mock('../src/services/backtestEngine', () => ({}), { virtual: true });
 jest.mock('../src/config/strategyExecution', () => ({}));
-jest.mock('../src/config/strategyParameters', () => ({}));
+jest.mock('../src/config/strategyParameters', () => ({}), { virtual: true });
 jest.mock('../src/config/instruments', () => ({ getInstrument: () => ({
   symbol: 'US30', pipSize: 1, point: 0.1, tickSize: 1, tickValue: 1,
   contractSize: 1, minLot: 0.1, lotStep: 0.1, maxLot: 100, historicalPriceBasis: 'bid',

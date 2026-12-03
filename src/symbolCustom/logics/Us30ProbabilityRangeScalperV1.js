@@ -443,8 +443,45 @@ const DEFAULT_PARAMETER_SCHEMA = Object.freeze([
   { key: 'debugSignal', label: 'Debug Signal', type: 'boolean', defaultValue: true },
 ]);
 
+// Backtests call analyze() once per bar with the same parameter object. Normalizing
+// it (and re-serializing it for every NO_SIGNAL result) dominated simulation time, so
+// both are cached per parameter object. Results are unchanged: callers still receive
+// a fresh deep copy from cloneValue().
+const normalizedParameterCache = new WeakMap();
+const serializedValueCache = new WeakMap();
+const cachedTargetRuleArrays = new WeakSet();
+
 function cloneValue(value) {
-  return value === undefined ? undefined : JSON.parse(JSON.stringify(value));
+  if (value === undefined) return undefined;
+  if (value !== null && typeof value === 'object') {
+    const serialized = serializedValueCache.get(value);
+    if (serialized !== undefined) return JSON.parse(serialized);
+  }
+  return JSON.parse(JSON.stringify(value));
+}
+
+function isSameShallowSnapshot(source, snapshot) {
+  const keys = Object.keys(source);
+  if (keys.length !== snapshot.size) return false;
+  for (const key of keys) {
+    if (!snapshot.has(key) || snapshot.get(key) !== source[key]) return false;
+  }
+  return true;
+}
+
+function normalizeParametersCached(rawParameters) {
+  if (!rawParameters || typeof rawParameters !== 'object') return normalizeParameters(rawParameters);
+  const cached = normalizedParameterCache.get(rawParameters);
+  // Guard against callers mutating the same parameter object between calls.
+  if (cached && isSameShallowSnapshot(rawParameters, cached.snapshot)) return cached.normalized;
+  const normalized = normalizeParameters(rawParameters);
+  serializedValueCache.set(normalized, JSON.stringify(normalized));
+  if (Array.isArray(normalized.targetBucketRules)) cachedTargetRuleArrays.add(normalized.targetBucketRules);
+  normalizedParameterCache.set(rawParameters, {
+    normalized,
+    snapshot: new Map(Object.keys(rawParameters).map((key) => [key, rawParameters[key]])),
+  });
+  return normalized;
 }
 
 function toNumber(value, fallback = null) {
@@ -1172,7 +1209,20 @@ function bucketMomentum6Atr(momentum6Atr) {
   return 'm6x';
 }
 
+const targetRuleRankMapCache = new WeakMap();
+
 function buildTargetRuleRankMap(rules = []) {
+  if (cachedTargetRuleArrays.has(rules)) {
+    const cached = targetRuleRankMapCache.get(rules);
+    if (cached) return cached;
+    const built = buildTargetRuleRankMapUncached(rules);
+    targetRuleRankMapCache.set(rules, built);
+    return built;
+  }
+  return buildTargetRuleRankMapUncached(rules);
+}
+
+function buildTargetRuleRankMapUncached(rules = []) {
   const map = new Map();
   (Array.isArray(rules) ? rules : []).forEach((rule, index) => {
     const key = normalizeTargetBucketRuleKey(rule);
@@ -1478,7 +1528,7 @@ class Us30ProbabilityRangeScalperV1 extends BaseSymbolCustom {
   }
 
   normalizeParameters(rawParameters = {}) {
-    return normalizeParameters(rawParameters);
+    return normalizeParametersCached(rawParameters);
   }
 
   analyze(context = {}) {

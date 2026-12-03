@@ -56,6 +56,7 @@ describe('runtimeHeartbeatService', () => {
     process.env.TELEGRAM_HEARTBEAT_SUMMARY_INTERVAL_MINUTES = '360';
     process.env.TELEGRAM_ALERT_MEMORY_MB = '800';
     process.env.TELEGRAM_ALERT_NO_SCAN_MINUTES = '30';
+    process.env.TELEGRAM_ALERT_CONFIRM_MINUTES = '0';
     process.env.TRADING_ENABLED = 'false';
     process.env.PAPER_TRADING_ENABLED = 'false';
     process.env.SYMBOL_CUSTOM_PAPER_ENABLED = 'false';
@@ -85,6 +86,8 @@ describe('runtimeHeartbeatService', () => {
     delete process.env.TELEGRAM_HEARTBEAT_SUMMARY_INTERVAL_MINUTES;
     delete process.env.TELEGRAM_ALERT_MEMORY_MB;
     delete process.env.TELEGRAM_ALERT_NO_SCAN_MINUTES;
+    delete process.env.TELEGRAM_ALERT_CONFIRM_MINUTES;
+    delete process.env.ALLOW_LIVE_TRADING;
     delete process.env.TRADING_ENABLED;
     delete process.env.PAPER_TRADING_ENABLED;
     delete process.env.SYMBOL_CUSTOM_PAPER_ENABLED;
@@ -100,7 +103,14 @@ describe('runtimeHeartbeatService', () => {
     expect(notificationHubService.enqueueTelegram).not.toHaveBeenCalled();
   });
 
+  test('live MT5 disconnect is ignored while live trading is off', async () => {
+    mt5Service.__mockLive.isConnected.mockReturnValue(false);
+    await runtimeHeartbeatService.checkNow();
+    expect(notificationHubService.enqueueTelegram).not.toHaveBeenCalled();
+  });
+
   test('state change sends alert', async () => {
+    process.env.TRADING_ENABLED = 'true';
     mt5Service.__mockLive.isConnected.mockReturnValue(false);
 
     await runtimeHeartbeatService.checkNow();
@@ -114,6 +124,7 @@ describe('runtimeHeartbeatService', () => {
   });
 
   test('repeated same alert is deduped', async () => {
+    process.env.TRADING_ENABLED = 'true';
     mt5Service.__mockLive.isConnected.mockReturnValue(false);
 
     await runtimeHeartbeatService.checkNow();
@@ -123,6 +134,7 @@ describe('runtimeHeartbeatService', () => {
   });
 
   test('recovery sends resolved message', async () => {
+    process.env.TRADING_ENABLED = 'true';
     mt5Service.__mockLive.isConnected.mockReturnValue(false);
     await runtimeHeartbeatService.checkNow();
 
@@ -132,7 +144,7 @@ describe('runtimeHeartbeatService', () => {
     expect(notificationHubService.enqueueTelegram).toHaveBeenCalledTimes(2);
     expect(notificationHubService.enqueueTelegram).toHaveBeenLastCalledWith(expect.objectContaining({
       type: 'heartbeat_resolved',
-      message: expect.stringContaining('RESOLVED'),
+      message: expect.stringContaining('已恢复'),
     }));
   });
 
@@ -191,5 +203,58 @@ describe('runtimeHeartbeatService', () => {
       title: 'No signal scan activity',
       message: expect.stringContaining('NO_SIGNAL_SCAN_ACTIVITY'),
     }));
+  });
+
+  test('alerts wait for the confirm window and short blips stay silent', async () => {
+    process.env.TRADING_ENABLED = 'true';
+    process.env.TELEGRAM_ALERT_CONFIRM_MINUTES = '5';
+    mt5Service.__mockLive.isConnected.mockReturnValue(false);
+
+    runtimeHeartbeatService._setNowForTests('2026-05-19T00:00:00.000Z');
+    await runtimeHeartbeatService.checkNow();
+    expect(notificationHubService.enqueueTelegram).not.toHaveBeenCalled();
+
+    // Reconnected before 5 minutes: nothing sent, not even a resolved message.
+    mt5Service.__mockLive.isConnected.mockReturnValue(true);
+    runtimeHeartbeatService._setNowForTests('2026-05-19T00:03:00.000Z');
+    await runtimeHeartbeatService.checkNow();
+    expect(notificationHubService.enqueueTelegram).not.toHaveBeenCalled();
+
+    // Down again and still down 5 minutes later: one alert, then one resolved.
+    mt5Service.__mockLive.isConnected.mockReturnValue(false);
+    runtimeHeartbeatService._setNowForTests('2026-05-19T00:10:00.000Z');
+    await runtimeHeartbeatService.checkNow();
+    runtimeHeartbeatService._setNowForTests('2026-05-19T00:15:00.000Z');
+    await runtimeHeartbeatService.checkNow();
+    expect(notificationHubService.enqueueTelegram).toHaveBeenCalledTimes(1);
+    expect(notificationHubService.enqueueTelegram.mock.calls[0][0].message).toContain('实盘 MT5 未连接');
+
+    mt5Service.__mockLive.isConnected.mockReturnValue(true);
+    runtimeHeartbeatService._setNowForTests('2026-05-19T00:20:00.000Z');
+    await runtimeHeartbeatService.checkNow();
+    expect(notificationHubService.enqueueTelegram).toHaveBeenCalledTimes(2);
+    expect(notificationHubService.enqueueTelegram.mock.calls[1][0].message).toContain('已恢复');
+  });
+
+  test('periodic summary is off by default', async () => {
+    delete process.env.TELEGRAM_HEARTBEAT_SUMMARY_INTERVAL_MINUTES;
+    await runtimeHeartbeatService.checkNow();
+    runtimeHeartbeatService._setNowForTests('2026-05-20T00:00:00.000Z');
+    const result = await runtimeHeartbeatService.checkNow();
+    expect(result.summarySent).toBe(false);
+    expect(notificationHubService.enqueueTelegram).not.toHaveBeenCalled();
+  });
+
+  test('startup message is one Chinese summary with live entry state', async () => {
+    process.env.TRADING_ENABLED = 'false';
+    process.env.ALLOW_LIVE_TRADING = 'true';
+    mt5Service.__mockPaper.isConnected.mockReturnValue(false);
+    await runtimeHeartbeatService.notifyServerStarted();
+    expect(notificationHubService.enqueueTelegram).toHaveBeenCalledTimes(1);
+    const message = notificationHubService.enqueueTelegram.mock.calls[0][0].message;
+    expect(message).toContain('系统已启动');
+    expect(message).toContain('实盘开仓: 未开启');
+    expect(message).toContain('待处理: 模拟 MT5 未连接');
+    expect(message).toContain('MT5时间 05-19 03:00');
   });
 });

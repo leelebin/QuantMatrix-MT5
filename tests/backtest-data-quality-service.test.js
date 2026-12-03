@@ -176,6 +176,36 @@ describe('backtestDataQualityService', () => {
       .toBeGreaterThanOrEqual(3);
   });
 
+  test('treats a US index July 3 early close as a calendar exception only when July 4 is Tue-Fri', () => {
+    const earlyClose = (start, day) => sessionCandles(start, 20).filter((row) => !(
+      row.time.slice(0, 10) === day && new Date(row.time).getUTCHours() >= 18
+    ));
+    // 2025-07-04 is a Friday: Thursday July 3 closes early.
+    const report = qualityService.inspectCandles({
+      candles: earlyClose('2025-06-15T00:00:00.000Z', '2025-07-03'),
+      symbol: 'US30',
+      timeframe: '1h',
+    });
+    expect(report.abnormalGaps).toEqual([]);
+    expect(report.calendarExceptionGaps).toEqual(expect.arrayContaining([
+      expect.objectContaining({
+        from: '2025-07-03T18:00:00.000Z',
+        marketCalendarException: expect.objectContaining({ matchedDates: expect.arrayContaining(['2025-07-03']) }),
+      }),
+    ]));
+
+    // 2027-07-04 is a Sunday: July 3 is a Saturday and Monday July 5 is the observed holiday,
+    // so an early close on Thursday July 1 is not excused.
+    const ordinary = qualityService.inspectCandles({
+      candles: earlyClose('2027-06-13T00:00:00.000Z', '2027-07-01'),
+      symbol: 'US30',
+      timeframe: '1h',
+    });
+    expect(ordinary.abnormalGaps).toEqual(expect.arrayContaining([
+      expect.objectContaining({ from: '2027-07-01T18:00:00.000Z' }),
+    ]));
+  });
+
   test('allows clustered intraday gaps from a fragmented US index Black Friday session', () => {
     const missingRanges = [
       ['2025-11-28T04:45:00.000Z', '2025-11-28T06:00:00.000Z'],
@@ -598,6 +628,22 @@ describe('backtestDataQualityService', () => {
           marketCalendarException: expect.objectContaining({ matchedDates: ['2026-11-27'] }),
         }),
       ]);
+    });
+
+    test('accepts a precious-metal Black Friday early close at the requested end', () => {
+      const candles = weekdayCandles('2026-09-06T00:00:00.000Z', 12, 30)
+        .filter((row) => row.time < '2026-11-27T22:00:00.000Z');
+      const report = qualityService.inspectCandles({
+        candles,
+        symbol: 'XAUUSD',
+        timeframe: '30m',
+        requestedRange: { from: candles[0].time, to: '2026-11-28T00:00:00.000Z' },
+        now: '2026-12-15T00:00:00.000Z',
+      });
+
+      expect(report.calendar.verified).toBe(true);
+      expect(report.abnormalExternalGaps).toEqual([]);
+      expect(report.valid).toBe(true);
     });
 
     test('keeps an uncovered ordinary Friday afternoon plus weekend failing', () => {

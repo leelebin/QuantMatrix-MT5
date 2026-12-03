@@ -20,7 +20,7 @@ const fail = (code) => { throw Object.assign(new Error(code), { code }); };
 
 const IDENTITY_FIELDS = ['_id', 'accountKey', 'mt5PositionId', 'brokerSymbol', 'resolvedBrokerSymbol', 'symbol', 'type',
     'lotSize', 'brokerMagic', 'executionIntentToken', 'mt5Comment', 'actualFilledVolume', 'fillVolumeSource',
-    'fillVolumeReceipt', 'mt5OrderId', 'mt5EntryDealId', 'openedAt',
+    'fillVolumeReceipt', 'scope', 'entryBindingVerified', 'mt5OrderId', 'mt5EntryDealId', 'openedAt',
     'strategy', 'setupTimeframe', 'timeframe', 'plannedRiskAmount'];
 function frozenPosition(position) {
   return clone(Object.fromEntries(IDENTITY_FIELDS.filter((key) => position[key] !== undefined).map((key) => [key, position[key]])));

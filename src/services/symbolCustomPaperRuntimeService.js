@@ -1,49 +1,7 @@
 const symbolCustomEngine = require('./symbolCustomEngine');
 const { PLACEHOLDER_SYMBOL_CUSTOM } = require('../symbolCustom/logics/PlaceholderSymbolCustom');
-const {
-  USDJPY_JPY_MACRO_REVERSAL_V1,
-} = require('../symbolCustom/logics/UsdjpyJpyMacroReversalV1');
-const {
-  XAUUSD_VOLUME_FLOW_BREAKOUT_NY_V1,
-} = require('../symbolCustom/logics/XauusdVolumeFlowBreakoutNyV1');
-const {
-  XAUUSD_MICROSTRUCTURE_SCALP_V1,
-} = require('../symbolCustom/logics/XauusdMicrostructureScalpV1');
-const {
-  XAUUSD_EMA50_PULLBACK_TREND_V1,
-} = require('../symbolCustom/logics/XauusdEma50PullbackTrendV1');
-const {
-  XAUUSD_VOLUME_PROFILE_STRATEGY_V1,
-} = require('../symbolCustom/logics/XauusdVolumeProfileStrategyV1');
-const {
-  XAUUSD_ASIA_RANGE_BREAKOUT_LN_NY_V1,
-} = require('../symbolCustom/logics/XauusdAsiaRangeBreakoutLnNyV1');
-const {
-  XAUUSD_LIQUIDITY_PROBABILITY_SCALP_V1,
-} = require('../symbolCustom/logics/XauusdLiquidityProbabilityScalpV1');
-const {
-  XTIUSD_OIL_BREAKOUT_RETEST_V1,
-} = require('../symbolCustom/logics/XtiusdOilBreakoutRetestV1');
-const {
-  XBRUSD_OIL_LONG_RETEST_SESSION_V2,
-} = require('../symbolCustom/logics/XbrusdOilLongRetestSessionV2');
-const {
-  XAGUSD_VOL_TARGET_TREND_V1,
-} = require('../symbolCustom/logics/XagusdVolTargetTrendV1');
-const {
-  XAGUSD_TREND_PULLBACK_CONTINUATION_V1,
-} = require('../symbolCustom/logics/XagusdTrendPullbackContinuationV1');
-const {
-  US30_INDEX_OPENING_RANGE_MOMENTUM_V1,
-} = require('../symbolCustom/logics/Us30IndexOpeningRangeMomentumV1');
-const {
-  US30_M15_TREND_PULLBACK_V1,
-} = require('../symbolCustom/logics/Us30M15TrendPullbackV1');
-const {
-  NAS100_INDEX_OPENING_RANGE_MOMENTUM_V1,
-} = require('../symbolCustom/logics/Nas100IndexOpeningRangeMomentumV1');
-const { NAS100_INDEX_OPENING_RANGE_MOMENTUM_V2 } = require('../symbolCustom/logics/Nas100IndexOpeningRangeMomentumV2');
-const { NAS100_TREND_PULLBACK_CONTINUATION_V1 } = require('../symbolCustom/logics/Nas100TrendPullbackContinuationV1');
+const symbolCustomRunMode = require('./symbolCustomRunMode');
+const { getSymbolCustomLogic } = require('../symbolCustom/registry');
 
 const SYMBOL_CUSTOM_PAPER_ENABLED_ENV = 'SYMBOL_CUSTOM_PAPER_ENABLED';
 const SYMBOL_CUSTOM_PAPER_RUNTIME_DISABLED = 'SYMBOL_CUSTOM_PAPER_RUNTIME_DISABLED';
@@ -51,25 +9,13 @@ const SYMBOL_CUSTOM_PAPER_SIGNAL_HANDLER_NOT_AVAILABLE = 'SYMBOL_CUSTOM_PAPER_SI
 const SYMBOL_CUSTOM_CANDLE_PROVIDER_REQUIRED = 'SYMBOL_CUSTOM_CANDLE_PROVIDER_REQUIRED';
 const SYMBOL_CUSTOM_PAPER_LOGIC_NOT_ALLOWED = 'SYMBOL_CUSTOM_PAPER_LOGIC_NOT_ALLOWED';
 const DEFAULT_SCAN_INTERVAL_MS = 60 * 1000;
+// Logics that manage their own exits on paper: they receive the open paper
+// position as context.openPosition, may emit CLOSE, and never stack a second
+// position for the same config (matches the SymbolCustom backtest runner).
+const POSITION_AWARE_PAPER_LOGICS = new Set(['METALS_SQUEEZE_BREAKOUT_V1', 'INDEX_RSI2_PULLBACK_V1', 'RSI2_REVERSION_BOTH_V1', 'INDEX_OPEN_DRIVE_V1', 'MONDAY_GAP_FADE_V1', 'SQUEEZE_BREAKOUT_D1_V1']);
+const OPEN_PAPER_POSITION_STATUSES = ['OPEN', 'RECONCILIATION_PENDING'];
 const MAX_LAST_SIGNALS = 20;
-const PAPER_ALLOWED_LOGICS = Object.freeze([
-  NAS100_INDEX_OPENING_RANGE_MOMENTUM_V2,
-  NAS100_TREND_PULLBACK_CONTINUATION_V1,
-  USDJPY_JPY_MACRO_REVERSAL_V1,
-  XAUUSD_VOLUME_FLOW_BREAKOUT_NY_V1,
-  XAUUSD_MICROSTRUCTURE_SCALP_V1,
-  XAUUSD_EMA50_PULLBACK_TREND_V1,
-  XAUUSD_VOLUME_PROFILE_STRATEGY_V1,
-  XAUUSD_ASIA_RANGE_BREAKOUT_LN_NY_V1,
-  XAUUSD_LIQUIDITY_PROBABILITY_SCALP_V1,
-  XTIUSD_OIL_BREAKOUT_RETEST_V1,
-  XBRUSD_OIL_LONG_RETEST_SESSION_V2,
-  XAGUSD_VOL_TARGET_TREND_V1,
-  XAGUSD_TREND_PULLBACK_CONTINUATION_V1,
-  US30_INDEX_OPENING_RANGE_MOMENTUM_V1,
-  US30_M15_TREND_PULLBACK_V1,
-  NAS100_INDEX_OPENING_RANGE_MOMENTUM_V1,
-]);
+// Any registered logic may run on paper; there is no separate allow-list.
 
 let running = false;
 let timer = null;
@@ -81,8 +27,10 @@ let activePaperCustoms = 0;
 let lastSignalCount = 0;
 let lastSignals = [];
 
+// The paper runtime always runs. Which configs it scans is decided only by
+// each config's runMode (paper or live). SYMBOL_CUSTOM_PAPER_ENABLED is ignored.
 function isEnabled() {
-  return process.env[SYMBOL_CUSTOM_PAPER_ENABLED_ENV] === 'true';
+  return true;
 }
 
 function cloneValue(value) {
@@ -95,6 +43,37 @@ function buildHttpError(message, statusCode, details = []) {
   error.statusCode = statusCode;
   error.details = details;
   return error;
+}
+
+function isPositionAwareLogic(logicName) {
+  return POSITION_AWARE_PAPER_LOGICS.has(String(logicName || '').trim());
+}
+
+async function findOpenPaperPosition({ symbol, symbolCustomName }, options = {}) {
+  const db = options.paperPositionsDb || require('../config/db').paperPositionsDb;
+  if (!db || !symbolCustomName) return null;
+  const rows = await db.find({ status: { $in: OPEN_PAPER_POSITION_STATUSES }, strategy: symbolCustomName });
+  return (Array.isArray(rows) ? rows : []).find((row) => !symbol || row.symbol === symbol) || null;
+}
+
+async function resolvePaperContext(symbolCustom = {}, options = {}) {
+  if (!isPositionAwareLogic(getLogicName(symbolCustom))) return null;
+  const position = await findOpenPaperPosition({
+    symbol: symbolCustom.symbol,
+    symbolCustomName: symbolCustom.symbolCustomName,
+  }, options);
+  if (!position) return { openPosition: null };
+  return {
+    openPosition: {
+      _id: position._id,
+      type: position.type,
+      entryPrice: position.entryPrice ?? null,
+      entryTime: position.openedAt || position.createdAt || null,
+      openedAt: position.openedAt || null,
+      sl: position.currentSl ?? position.sl ?? null,
+      status: position.status,
+    },
+  };
 }
 
 function isPaperTradeSignal(signal = {}) {
@@ -134,19 +113,19 @@ function buildIgnoredPaperSignal(symbolCustom = {}, reasonCode, reason) {
 
 function getPaperRuntimeGate(symbolCustom = {}) {
   const logicName = getLogicName(symbolCustom);
-  if (symbolCustom.paperEnabled !== true) {
+  if (!symbolCustomRunMode.runsPaper(symbolCustom)) {
     return {
       allowed: false,
       reasonCode: 'SYMBOL_CUSTOM_PAPER_NOT_ENABLED',
-      reason: 'SymbolCustom paperEnabled is not true',
+      reason: `SymbolCustom run mode is "${symbolCustomRunMode.getRunMode(symbolCustom)}"`,
     };
   }
 
-  if (!PAPER_ALLOWED_LOGICS.includes(logicName)) {
+  if (isPlaceholderSymbolCustom(symbolCustom) || !getSymbolCustomLogic(logicName)) {
     return {
       allowed: false,
       reasonCode: SYMBOL_CUSTOM_PAPER_LOGIC_NOT_ALLOWED,
-      reason: `SymbolCustom logic is not paper-trial allowed: ${logicName || 'UNKNOWN'}`,
+      reason: `SymbolCustom logic is not registered: ${logicName || 'UNKNOWN'}`,
     };
   }
 
@@ -267,6 +246,28 @@ async function handleSymbolCustomPaperSignal(signal, options = {}) {
   }
 
   const paperTradingService = options.paperTradingService || getDefaultPaperTradingService();
+
+  if (isPositionAwareLogic(payload.logicName)) {
+    const openPosition = await findOpenPaperPosition(payload, options);
+    if (payload.signal === 'CLOSE') {
+      if (!openPosition || openPosition.status !== 'OPEN') {
+        return { success: true, action: 'ignored', reasonCode: 'NO_OPEN_PAPER_POSITION', signal: payload };
+      }
+      if (typeof paperTradingService.closePosition !== 'function') {
+        throw buildHttpError(SYMBOL_CUSTOM_PAPER_SIGNAL_HANDLER_NOT_AVAILABLE, 500);
+      }
+      const reason = payload.exitReason || payload.reasonCode || 'STRATEGY_EXIT';
+      console.log(`[SymbolCustom] Paper strategy exit symbolCustomName=${payload.symbolCustomName} positionId=${openPosition._id} reason=${reason}`);
+      const closeResult = await paperTradingService.closePosition(openPosition._id, reason);
+      return { ...(closeResult || {}), success: closeResult?.success === true, action: 'paper_closed', signal: payload };
+    }
+    if (openPosition) {
+      return { success: true, action: 'open_position_skipped', positionId: openPosition._id, signal: payload };
+    }
+  } else if (payload.signal === 'CLOSE') {
+    return { success: true, action: 'ignored', reasonCode: 'CLOSE_NOT_SUPPORTED_FOR_LOGIC', signal: payload };
+  }
+
   const { handler, context, methodName } = resolvePaperSignalHandler(paperTradingService, options);
   if (!handler) {
     throw buildHttpError(SYMBOL_CUSTOM_PAPER_SIGNAL_HANDLER_NOT_AVAILABLE, 500);
@@ -342,6 +343,7 @@ async function runPaperScan({ getCandlesFn, activeProfile, force = false } = {})
         scope: 'paper',
         activeProfile: activeProfile || runtimeActiveProfile,
         symbolCustoms: gated.allowed,
+        resolveContext: (symbolCustom) => resolvePaperContext(symbolCustom),
       }
     );
     const signals = [...gated.ignoredSignals, ...analyzedSignals];
@@ -462,7 +464,9 @@ module.exports = {
   SYMBOL_CUSTOM_PAPER_SIGNAL_HANDLER_NOT_AVAILABLE,
   SYMBOL_CUSTOM_CANDLE_PROVIDER_REQUIRED,
   SYMBOL_CUSTOM_PAPER_LOGIC_NOT_ALLOWED,
+  POSITION_AWARE_PAPER_LOGICS,
   isEnabled,
+  resolvePaperContext,
   runPaperScan,
   handleSymbolCustomPaperSignal,
   start,

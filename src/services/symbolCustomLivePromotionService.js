@@ -14,15 +14,9 @@ const {
   resolvePromotionEvidenceManifest,
   verifyPromotionEvidenceManifest,
 } = require('./symbolCustomPromotionEvidenceService');
-const {
-  XAUUSD_EMA50_PULLBACK_TREND_V1,
-} = require('../symbolCustom/logics/XauusdEma50PullbackTrendV1');
-const {
-  XAUUSD_LIQUIDITY_PROBABILITY_SCALP_V1,
-} = require('../symbolCustom/logics/XauusdLiquidityProbabilityScalpV1');
-const {
-  NAS100_INDEX_OPENING_RANGE_MOMENTUM_V2,
-} = require('../symbolCustom/logics/Nas100IndexOpeningRangeMomentumV2');
+const XAUUSD_EMA50_PULLBACK_TREND_V1 = 'XAUUSD_EMA50_PULLBACK_TREND_V1'; // logic archived 2026-11-30
+const XAUUSD_LIQUIDITY_PROBABILITY_SCALP_V1 = 'XAUUSD_LIQUIDITY_PROBABILITY_SCALP_V1'; // logic archived 2026-11-30
+const NAS100_INDEX_OPENING_RANGE_MOMENTUM_V2 = 'NAS100_INDEX_OPENING_RANGE_MOMENTUM_V2'; // logic archived 2026-11-30
 const {
   US30_PROBABILITY_RANGE_SCALPER_V1,
 } = require('../symbolCustom/logics/Us30ProbabilityRangeScalperV1');
@@ -421,7 +415,7 @@ async function evaluateSymbolCustomLivePromotion(options = {}) {
       preservesPaperEnabled: true,
       preservesLiveEnabled: true,
       doesNotStartLiveRuntime: true,
-      liveExecutionStillRequiresEnv: 'SYMBOL_CUSTOM_LIVE_EXECUTION_ENABLED=true',
+      liveExecutionStillRequiresEnv: 'runMode=live and Start Trading (TRADING_ENABLED=true)',
     },
     summary,
     checks,

@@ -107,8 +107,8 @@ describe('symbolCustomManager schema sync UI helpers', () => {
       isPrimaryLive: false,
       liveReadySwitches: false,
     }));
-    expect(readiness.note).toContain('Paper uses paperEnabled');
-    expect(readiness.note).toContain('Live uses liveEnabled, allowLive, isPrimaryLive');
+    expect(readiness.note).toContain('run mode off / paper / live');
+    expect(readiness.note).toContain('paper shadow');
   });
 
   test('builds XAUUSD EMA50 pullback strategy profile for UI display', () => {

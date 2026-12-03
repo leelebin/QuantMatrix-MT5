@@ -114,7 +114,19 @@ function broadcastSafe(record) {
   } catch (_) {}
 }
 
+// Routine "nothing happened" stages stay in the decision-audit database (the
+// dashboard and heartbeat read them) but are not written to the log files:
+// they were ~80% of signal_audit.log.
+const FILE_LOG_SKIPPED_STAGES = new Set(['SCAN', 'NO_SETUP', 'DUPLICATE']);
+
+function alertSafe(record) {
+  try {
+    require('./criticalAlertService').onDecisionAudit(record);
+  } catch (_) {}
+}
+
 function fileLogSafe(record) {
+  if (record && FILE_LOG_SKIPPED_STAGES.has(record.stage)) return;
   try {
     const executionStages = new Set([
       'PREFLIGHT_REJECTED',
@@ -136,6 +148,7 @@ async function record(event) {
     const created = await DecisionAudit.create(event);
     fileLogSafe(created);
     broadcastSafe(created);
+    alertSafe(created);
     return created;
   } catch (err) {
     try {

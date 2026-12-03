@@ -1,6 +1,7 @@
 const os = require('os');
 
 const notificationHubService = require('./notificationHubService');
+const tgFormat = require('./telegramFormat');
 
 const DEFAULT_MERGE_WINDOW_MS = 10000;
 const MAX_REASON_LENGTH = 120;
@@ -15,6 +16,9 @@ class TradeNotificationService {
     const normalized = normalizeOpenEvent(event);
     if (!normalized) {
       return { queued: false, reason: 'invalid_open_event' };
+    }
+    if (normalized.scope === 'paper' && !isPaperOpenEnabled()) {
+      return { queued: false, reason: 'paper_open_disabled' };
     }
 
     if (shouldSendOpenImmediately(options)) {
@@ -82,6 +86,10 @@ class TradeNotificationService {
       immediate: true,
     });
 
+    if (normalized.scope === 'live') {
+      require('./dailyLossAlertService').onLiveTradeClosed(event).catch(() => {});
+    }
+
     return {
       queued: result.queued > 0,
       message,
@@ -93,6 +101,9 @@ class TradeNotificationService {
     const normalized = normalizeStopMoveEvent(event);
     if (!normalized) {
       return { queued: false, reason: 'invalid_stop_move_event' };
+    }
+    if (normalized.scope === 'paper' && !isPaperStopMoveEnabled()) {
+      return { queued: false, reason: 'paper_stop_move_disabled' };
     }
 
     const message = buildStopMoveMessage(normalized);
@@ -117,6 +128,12 @@ class TradeNotificationService {
   }
 
   async notifyDataSyncResult(result = {}) {
+    // Successful backups are routine; only failures/warnings go to Telegram
+    // unless TELEGRAM_DATA_SYNC_SUCCESS_ENABLED=true.
+    const success = Boolean(result.success) && !result.uploadSkipped;
+    if (success && !tgFormat.parseBooleanEnv('TELEGRAM_DATA_SYNC_SUCCESS_ENABLED', false)) {
+      return { sent: false, skipped: 'success_notifications_disabled', message: buildDataSyncMessage(result) };
+    }
     const message = buildDataSyncMessage(result);
     const delivery = await this.sendTelegram(message, {
       type: 'data_sync',
@@ -277,7 +294,7 @@ function normalizeCloseEvent(event = {}) {
     profitPips: event.profitPips,
     realizedRMultiple: event.realizedRMultiple,
     exitReason: normalizeCloseReason(rawExitReason, event),
-    holdingTime: event.holdingTime || formatDuration(event.holdingTimeMs, openedAt, closedAt),
+    holdingTime: formatDuration(event.holdingTimeMs, openedAt, closedAt) || event.holdingTime,
     symbolCustomName: cleanText(event.symbolCustomName || ''),
     logicName: cleanText(event.logicName || ''),
     candidatePreset: compactValue(event.candidatePreset),
@@ -367,20 +384,37 @@ function findMergeKey(pendingOpenEvents, event) {
   return null;
 }
 
+// Paper opens and paper stop moves are off by default (paper sends closes only).
+function isPaperOpenEnabled() {
+  return tgFormat.parseBooleanEnv('TELEGRAM_PAPER_OPEN_ENABLED', false);
+}
+
+function isPaperStopMoveEnabled() {
+  return tgFormat.parseBooleanEnv('TELEGRAM_PAPER_STOP_MOVE_ENABLED', false);
+}
+
 function buildOpenMessage(events = {}) {
   const paper = events.paper || null;
   const live = events.live || null;
   const source = live || paper;
   if (!source) return null;
 
-  const label = getOpenScopeLabel({ live, paper });
+  const label = live ? '实盘开仓' : '模拟开仓';
+  const icon = source.side === 'BUY' ? '\u{1F7E2}' : '\u{1F534}';
   const lines = [
-    `[${label} OPEN]`,
+    `${icon} <b>${label}</b> | ${escapeHtml(source.symbol)} ${escapeHtml(source.side)}`,
+    `策略 ${escapeHtml(source.strategy)}`,
     joinCompact([
-      `${escapeHtml(source.symbol)} ${escapeHtml(source.side)}`,
-      escapeHtml(source.strategy),
+      source.entryPrice !== undefined ? `入场 ${formatPriceValue(source.entryPrice)}` : null,
+      source.volume !== undefined ? `手数 ${escapeHtml(formatNumber(source.volume))}` : null,
     ], ' | '),
-    `Time ${formatMessageTime(source.timestamp)}`,
+    joinCompact([
+      source.stopLoss !== undefined ? `止损 ${formatPriceValue(source.stopLoss)}` : null,
+      source.takeProfit !== undefined ? `止盈 ${formatPriceValue(source.takeProfit)}` : null,
+    ], ' | '),
+    formatRiskPercent(source.riskPercent),
+    live && paper ? '(模拟盘同步开仓)' : null,
+    tgFormat.mt5TimeLine(source.timestamp),
   ];
 
   return truncateMessage(lines.filter(Boolean).join('\n'), MAX_OPEN_MESSAGE_LENGTH);
@@ -390,26 +424,34 @@ function buildCloseMessage(event = {}) {
   const trade = normalizeCloseEvent(event);
   if (!trade.symbol || (trade.side !== 'BUY' && trade.side !== 'SELL')) return null;
 
+  const pnl = Number(trade.profitLoss);
+  const hasPnl = trade.profitLoss !== undefined && Number.isFinite(pnl);
+  const icon = !hasPnl ? '\u{26AA}' : pnl > 0 ? '\u{2705}' : pnl < 0 ? '\u{274C}' : '\u{26AA}';
+  const label = `${tgFormat.scopeLabel(trade.scope)}平仓`;
+  const resultText = hasPnl ? `${pnl >= 0 ? '盈利' : '亏损'} ${tgFormat.formatMoney(pnl)}` : '盈亏未知';
+
   const lines = [
-    `[${getScopeLabel(trade)} CLOSE]`,
+    `${icon} <b>${label}</b> | ${escapeHtml(trade.symbol)} ${escapeHtml(trade.side)} | <b>${resultText}</b>`,
+    `策略 ${escapeHtml(trade.strategy)}`,
     joinCompact([
-      `${escapeHtml(trade.symbol)} ${escapeHtml(trade.side)}`,
-      escapeHtml(trade.strategy),
+      buildPriceRangeLine(trade),
+      formatPips(trade.profitPips),
+      formatRMultiple(trade.realizedRMultiple),
     ], ' | '),
+    trade.exitReason ? `原因 ${escapeHtml(tgFormat.exitReasonLabel(trade.exitReason))}` : null,
     buildTimeRangeLine(trade),
-    buildPriceRangeLine(trade),
-    trade.exitReason ? `Reason ${escapeHtml(trade.exitReason)}` : null,
   ];
 
   return lines.filter(Boolean).join('\n');
 }
 
 function buildStopMoveMessage(event = {}) {
-  const label = event.phase === 'breakeven' ? 'BE MOVE' : 'SL MOVE';
+  const label = event.phase === 'breakeven' ? '移到保本' : event.phase === 'trailing' ? '移动止损' : '调整止损';
   return [
-    `[${getScopeLabel(event)} ${label}]`,
-    joinCompact([escapeHtml(event.symbol), escapeHtml(event.strategy)], ' | '),
-    `SL ${escapeHtml(formatNumber(event.oldSl))} -> ${escapeHtml(formatNumber(event.newSl))}`,
+    `\u{1F512} <b>${tgFormat.scopeLabel(event.scope)}${label}</b> | ${escapeHtml(event.symbol)}`,
+    `策略 ${escapeHtml(event.strategy)}`,
+    `止损 ${escapeHtml(formatNumber(event.oldSl))} → ${escapeHtml(formatNumber(event.newSl))}`,
+    tgFormat.mt5TimeLine(new Date()),
   ].filter(Boolean).join('\n');
 }
 
@@ -442,27 +484,24 @@ function resolveDisplayStrategy(event = {}) {
 }
 
 function buildTimeRangeLine(trade = {}) {
-  const opened = formatMessageTime(trade.openedAt);
-  const closed = formatMessageTime(trade.closedAt);
+  const opened = tgFormat.formatMt5Time(trade.openedAt);
+  const closed = tgFormat.formatMt5Time(trade.closedAt);
   const duration = cleanText(trade.holdingTime || '');
   if (opened && closed) {
-    const closePart = opened.slice(0, 10) === closed.slice(0, 10) ? closed.slice(11) : closed;
-    return joinCompact([
-      `Time ${opened} -> ${closePart}`,
-      duration,
-    ], ' | ');
+    const closePart = opened.slice(0, 5) === closed.slice(0, 5) ? closed.slice(6) : closed;
+    return `MT5时间 ${opened} → ${closePart}${duration ? ` (${escapeHtml(duration)})` : ''}`;
   }
   if (closed) {
-    return joinCompact([`Time ${closed}`, duration], ' | ');
+    return `MT5时间 ${closed}${duration ? ` (${escapeHtml(duration)})` : ''}`;
   }
-  return duration ? `Time ${escapeHtml(duration)}` : null;
+  return duration ? `持仓 ${escapeHtml(duration)}` : null;
 }
 
 function buildPriceRangeLine(trade = {}) {
   const entry = formatPriceValue(trade.entryPrice);
   const exit = formatPriceValue(trade.exitPrice);
   if (!entry && !exit) return null;
-  return `Price ${entry || '--'} -> ${exit || '--'}`;
+  return `价格 ${entry || '--'} → ${exit || '--'}`;
 }
 
 function normalizeCloseReason(rawReason, event = {}) {
@@ -640,11 +679,11 @@ function formatRiskPercent(value) {
   if (value === undefined || value === null || value === '') return null;
   const numeric = Number(value);
   if (!Number.isFinite(numeric)) {
-    return `Risk ${escapeHtml(String(value))}`;
+    return `风险 ${escapeHtml(String(value))}`;
   }
 
   const percent = Math.abs(numeric) <= 0.05 ? numeric * 100 : numeric;
-  return `Risk ${trimTrailingZeros(percent.toFixed(2))}%`;
+  return `风险 ${trimTrailingZeros(percent.toFixed(2))}%`;
 }
 
 function formatQuality(event) {
@@ -677,8 +716,8 @@ function formatProfitLoss(value) {
 function formatPips(value) {
   if (value === undefined || value === null || value === '') return null;
   const numeric = Number(value);
-  if (!Number.isFinite(numeric)) return `Pips ${escapeHtml(String(value))}`;
-  return `Pips ${numeric >= 0 ? '+' : ''}${trimTrailingZeros(numeric.toFixed(1))}`;
+  if (!Number.isFinite(numeric)) return `点数 ${escapeHtml(String(value))}`;
+  return `点数 ${numeric >= 0 ? '+' : ''}${trimTrailingZeros(numeric.toFixed(1))}`;
 }
 
 function formatRMultiple(value) {
@@ -708,19 +747,12 @@ function formatMessageTime(value) {
 
 function formatDuration(holdingTimeMs, openedAt, closedAt) {
   const explicit = Number(holdingTimeMs);
-  const ms = Number.isFinite(explicit)
+  const ms = holdingTimeMs !== undefined && holdingTimeMs !== null && Number.isFinite(explicit)
     ? explicit
     : openedAt && closedAt
       ? closedAt.getTime() - openedAt.getTime()
       : null;
-  if (!Number.isFinite(ms) || ms < 0) return '';
-  const minutes = Math.floor(ms / 60000);
-  if (minutes < 60) return `${minutes}m`;
-  const hours = Math.floor(minutes / 60);
-  const remainingMinutes = minutes % 60;
-  if (hours < 24) return `${hours}h ${remainingMinutes}m`;
-  const days = Math.floor(hours / 24);
-  return `${days}d ${hours % 24}h`;
+  return tgFormat.formatDurationZh(ms);
 }
 
 function trimTrailingZeros(value) {
@@ -767,6 +799,8 @@ module.exports._internals = {
   formatRemotePath,
   formatRiskPercent,
   getMergeWindowMs,
+  isPaperOpenEnabled,
+  isPaperStopMoveEnabled,
   normalizeCloseEvent,
   normalizeDataSyncFailureCode,
   normalizeOpenEvent,

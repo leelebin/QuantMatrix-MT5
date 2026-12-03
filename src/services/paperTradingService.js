@@ -12,7 +12,6 @@ const { getPositionCloseCoordinator } = require('./positionCloseCoordinator');
 const mt5Service = typeof mt5Module.getScopedService === 'function'
   ? mt5Module.getScopedService('paper')
   : mt5Module;
-const strategyEngine = require('./strategyEngine');
 const riskManager = require('./riskManager');
 const websocketService = require('./websocketService');
 const notificationHubService = require('./notificationHubService');
@@ -28,7 +27,6 @@ const ExecutionAudit = require('../models/ExecutionAudit');
 const RiskProfile = require('../models/RiskProfile');
 const { paperPositionsDb, tradeLogDb } = require('../config/db');
 const { getInstrument, INSTRUMENT_CATEGORIES } = require('../config/instruments');
-const Strategy = require('../models/Strategy');
 const { buildClosedTradeSnapshot, validateBrokerSettlement } = require('../utils/mt5Reconciliation');
 const { buildBrokerComment, buildTradeComment, parseStrategyFromBrokerComment } = require('../utils/tradeComment');
 const {
@@ -49,17 +47,12 @@ const strategyDailyStopService = require('./strategyDailyStopService');
 const riskAccountingService = require('./riskAccountingService');
 const { containConfirmedProtectionBreach } = require('./protectiveOrderService');
 const { deriveExitCandleTime } = require('./symbolCustomExecutionEligibilityService');
-const { getStrategyInstance } = require('./strategyInstanceService');
 const {
-  buildSignalScanBucketStatus,
-  CadenceScheduler,
-  buildAssignmentStats,
   getPositionCadenceProfile,
   getScanReason,
-  listActiveAssignments,
   resolveCategoryContext,
   toIsoOrNull,
-} = require('./assignmentRuntimeService');
+} = require('./runtimeCadence');
 const {
   markCaptureAttempt,
   mergeCandlesIntoCapture,
@@ -69,6 +62,8 @@ const {
 const BASE_MONITOR_TICK_MS = 15 * 1000;
 const JUST_OPENED_WINDOW_MS = 5 * 60 * 1000;
 const PAPER_OPEN_SYNC_GRACE_MS = 2 * 60 * 1000;
+// One log line per position+reason per hour while a broker close cannot settle.
+const CLOSE_RECON_LOG_INTERVAL_MS = 60 * 60 * 1000;
 const MARKET_STOP_STALE_TICK_MS = 30 * 60 * 1000;
 const MARKET_STOP_UNTRADEABLE_MODES = new Set(['DISABLED', 'CLOSEONLY']);
 const POST_BE_CANDLE_FETCH_COUNT = Object.freeze({
@@ -371,7 +366,6 @@ class PaperTradingService {
     this.closeRequests = new Map();
     this.activeEntryIntents = new Set();
     this.running = false;
-    this.scheduler = null;
     this.monitorInterval = null;
     this.monitorIntervalMs = BASE_MONITOR_TICK_MS;
     this.monitorBaseTickMs = BASE_MONITOR_TICK_MS;
@@ -426,6 +420,23 @@ class PaperTradingService {
     return { success: true, idempotent: true, brokerEvidenceVerified: closed.brokerEvidenceVerified === true };
   }
 
+  _logCloseReconciliationPending(position, code, error = null) {
+    if (!this._closeReconLog) this._closeReconLog = new Map();
+    const key = `${position?._id}:${code}`;
+    const nowMs = Date.now();
+    const seen = this._closeReconLog.get(key);
+    if (seen && nowMs - seen.lastAt < CLOSE_RECON_LOG_INTERVAL_MS) {
+      seen.suppressed += 1;
+      return false;
+    }
+    this._closeReconLog.set(key, { lastAt: nowMs, suppressed: 0 });
+    const repeated = seen?.suppressed ? ` | repeated ${seen.suppressed}x in the last hour` : '';
+    const detail = !seen && error?.message && error.message !== code ? ` | ${error.message}` : '';
+    console.error(`[PaperTrading] Close reconciliation pending: ${code} | ${position?.symbol} ${position?.type}`
+      + ` position #${position?.mt5PositionId} (${position?._id})${repeated}${detail}`);
+    return true;
+  }
+
   async _pendingPaperClose(position, code) {
     await paperPositionsDb.update({ _id: position._id, status: { $ne: 'CLOSED' }, $or: [
       { canonicalCloseObservedAt: { $exists: false } }, { canonicalCloseObservedAt: null },
@@ -478,11 +489,6 @@ class PaperTradingService {
       codeName: extra.codeName || null,
       scope: 'paper',
     });
-  }
-
-  async _getActiveAssignments(activeProfile = null) {
-    await Strategy.initDefaults(strategyEngine.getStrategiesInfo());
-    return listActiveAssignments({ activeProfile, scope: 'paper' });
   }
 
   _buildEmptyMonitorStatus() {
@@ -980,20 +986,11 @@ class PaperTradingService {
 
   async _buildPositionContexts(positions, now, forcedSyncReason = null) {
     const contexts = [];
-    const strategyInstanceCache = new Map();
     let ensuredCalendar = false;
 
-    const getCachedStrategyInstance = async (position) => {
-      const strategyName = position?.strategy;
-      if (!strategyName) return null;
-      const cacheKey = `${position.symbol}:${strategyName}`;
-      if (!strategyInstanceCache.has(cacheKey)) {
-        strategyInstanceCache.set(cacheKey, getStrategyInstance(position.symbol, strategyName, {
-          scope: 'paper',
-        }).catch(() => null));
-      }
-      return strategyInstanceCache.get(cacheKey);
-    };
+    // Legacy classic-strategy instances were removed; SymbolCustom paper
+    // positions never resolved to one, so this keeps the previous behaviour.
+    const getCachedStrategyInstance = async () => null;
 
     for (const position of positions) {
       const key = this._getPositionKey(position);
@@ -1177,37 +1174,6 @@ class PaperTradingService {
     return metadata;
   }
 
-  _getScheduler() {
-    if (!this.scheduler) {
-      this.scheduler = new CadenceScheduler({
-        name: 'paper-trading',
-        buildAssignments: async (bucket) => {
-          const assignments = await this._getActiveAssignments();
-          return assignments
-            .filter((assignment) => assignment.cadenceMs === bucket.cadenceMs)
-            .map((assignment) => ({
-              symbol: assignment.symbol,
-              strategyType: assignment.strategyType,
-              strategyInstance: assignment.strategyInstance,
-              category: assignment.category,
-              categoryFallback: assignment.categoryFallback,
-              scanMode: 'signal',
-              scanReason: 'cadence',
-            }));
-        },
-        runAssignments: async (analysisTasks) => {
-          await this._runAnalysisCycle(analysisTasks);
-          await this.syncMonitorNow('forced_sync');
-        },
-        onError: (error, bucket) => {
-          console.error(`[PaperTrading ${bucket.timeframe}] Trading loop error:`, error.message);
-        },
-      });
-    }
-
-    return this.scheduler;
-  }
-
   /**
    * Start paper trading mode
    * Connects to MT5 demo account and begins the analysis/execution loop
@@ -1243,9 +1209,6 @@ class PaperTradingService {
       console.log(`[PaperTrading] Connected to account: ${accountInfo.login} | Server: ${accountInfo.server}`);
       console.log(`[PaperTrading] Balance: ${accountInfo.balance} ${accountInfo.currency} | Leverage: 1:${accountInfo.leverage}`);
 
-      // Initialize strategy configs in DB
-      await Strategy.initDefaults(strategyEngine.getStrategiesInfo());
-
       // Enable trading flag for risk manager
       process.env.PAPER_TRADING_ENABLED = 'true';
 
@@ -1253,7 +1216,6 @@ class PaperTradingService {
       this.running = true;
       this.startedAt = new Date();
       this._startPositionMonitor();
-      this._startTradingLoop();
 
       // Notify via Telegram
       await notificationHubService.enqueueTelegram({
@@ -1385,11 +1347,6 @@ class PaperTradingService {
 
     process.env.PAPER_TRADING_ENABLED = 'false';
 
-    if (this.scheduler) {
-      this.scheduler.stop();
-      this.scheduler = null;
-    }
-
     if (this.monitorInterval) {
       clearInterval(this.monitorInterval);
       this.monitorInterval = null;
@@ -1418,56 +1375,6 @@ class PaperTradingService {
 
     console.log(`[PaperTrading] Stopped (runtime: ${runtime})`);
     return { success: true, message: 'Paper trading stopped', runtime };
-  }
-
-  /**
-   * Start the strategy analysis and trade execution loop
-   */
-  _startTradingLoop() {
-    this._getScheduler().start();
-    console.log('[PaperTrading] Multi-cadence trading loop started');
-  }
-
-  /**
-   * Run one full analysis cycle across all enabled symbols
-   */
-  async _runAnalysisCycle(analysisTasks = null) {
-    if (!mt5Service.isConnected()) return;
-
-    const resolvedTasks = Array.isArray(analysisTasks) ? analysisTasks : await this._getActiveAssignments();
-    const activeAssignments = Array.isArray(resolvedTasks) ? resolvedTasks.length : 0;
-
-    if (activeAssignments === 0) {
-      console.log('[PaperTrading] No enabled strategy assignments to analyze');
-      return;
-    }
-
-    // Run strategy engine analysis
-    await strategyEngine.analyzeAll(
-      // Candle data fetcher — request the latest `count` bars (no startTime)
-      async (symbol, timeframe, count) => {
-        const candles = await mt5Service.getCandles(symbol, timeframe, null, count);
-        if (candles && candles.length > 0) {
-          console.log(
-            `[PaperTrading] Candles fetched: ${symbol} ${timeframe} `
-            + `| requested=${count} received=${candles.length} `
-            + `| first=${candles[0].time} last=${candles[candles.length - 1].time}`
-          );
-        } else {
-          console.log(
-            `[PaperTrading] Candles fetched: ${symbol} ${timeframe} `
-            + `| requested=${count} received=0`
-          );
-        }
-        return candles;
-      },
-      // Signal handler — execute paper trade
-      async (signal) => {
-        await this._executePaperTrade(signal);
-      },
-      null,
-      { scope: 'paper', mode: 'paper', analysisTasks: resolvedTasks }
-    );
   }
 
   /**
@@ -1538,6 +1445,13 @@ class PaperTradingService {
       const priceData = await mt5Service.getPrice(signal.symbol);
       const quotedEntryPrice = signal.signal === 'BUY' ? priceData.ask : priceData.bid;
       signal.entryPrice = quotedEntryPrice;
+      if (typeof mt5Service.normalizeProtectivePrices === 'function') {
+        const protective = await mt5Service.normalizeProtectivePrices(signal.symbol, signal.sl, signal.tp);
+        if (protective?.normalized) {
+          signal.sl = protective.sl;
+          signal.tp = protective.tp;
+        }
+      }
 
       // Validate through risk manager (uses paper positions DB)
       let riskCheck = capRequestedVolume(await this._validatePaperTrade(signal, accountInfo), requestedVolume);
@@ -1648,7 +1562,7 @@ class PaperTradingService {
         }
       }
       const activeProfile = await RiskProfile.getActive();
-      const strategyRecord = signal.strategy ? await Strategy.findByName(signal.strategy) : null;
+      const strategyRecord = null; // legacy Strategy records removed; SymbolCustom names never matched one
       const breakevenConfig = signal.effectiveBreakeven || signal.effectiveTradeManagement?.breakeven
         || breakevenService.resolveEffectiveBreakeven(activeProfile, strategyRecord);
       const exitPlan = signal.effectiveExitPlan
@@ -1856,7 +1770,15 @@ class PaperTradingService {
       protection = await mt5Service.verifyEntryProtection(entry.positionId, entry.entryVolume, authorization, accountInfo);
     } catch (error) {
       if (error.code !== 'ENTRY_POSITION_UNVERIFIED') return null;
-      const orderProtectionMatches = finality.sl === authorization.request.sl && finality.tp === authorization.request.tp;
+      // The broker stores stops on its price grid; an older intent may hold the
+      // unrounded approved value, so compare against the grid-rounded one too.
+      const grid = typeof mt5Service.normalizeProtectivePrices === 'function'
+        ? await mt5Service.normalizeProtectivePrices(intent.symbol, authorization.request.sl, authorization.request.tp)
+        : null;
+      const sameStop = (actual, approved, rounded) => actual === approved
+        || (grid?.normalized === true && Number.isFinite(actual) && Number.isFinite(rounded) && Math.abs(actual - rounded) <= 1e-8);
+      const orderProtectionMatches = sameStop(finality.sl, authorization.request.sl, grid?.sl)
+        && sameStop(finality.tp, authorization.request.tp, grid?.tp);
       if (!orderProtectionMatches && !intent.entryContainmentState) return null;
       const lifecycle = await mt5Service.getPositionDealSummary(entry.positionId);
       const expectedIds = entry.summary.entryDeals.map(deal => deal.id).sort();
@@ -2246,9 +2168,12 @@ class PaperTradingService {
           const closed = await this._handlePaperClose(localPos);
           if (closed?.reconciliationPending) this.settlementPendingPositionIds.add(localPos._id);
         } catch (error) {
+          const code = error.code || 'CLOSE_RECONCILIATION_FAILED';
           this.settlementPendingPositionIds.add(localPos._id);
-          this.riskAccountingDelivery = { pending: true, code: error.code || 'CLOSE_RECONCILIATION_FAILED', checkedAt: now };
-          console.error('[PaperTrading] Close reconciliation pending:', this.riskAccountingDelivery.code);
+          this.riskAccountingDelivery = { pending: true, code, checkedAt: now };
+          // Show the row as pending settlement instead of a live OPEN position.
+          try { await this._pendingPaperClose(localPos, code); } catch (_) { /* retried next sync */ }
+          this._logCloseReconciliationPending(localPos, code, error);
         }
       }
     }
@@ -2398,10 +2323,7 @@ class PaperTradingService {
     const directionUpdates = await directionControlRuntimeService.evaluateRuntimeDirectionControl({
       positions: effectivePositions.filter((position) => !stoppedPositionIds.has(String(position.mt5PositionId))),
       scope: 'paper',
-      getStrategyInstanceFn: async (position) => {
-        if (!position?.strategy) return null;
-        return getStrategyInstance(position.symbol, position.strategy, { scope: 'paper' }).catch(() => null);
-      },
+      getStrategyInstanceFn: async () => null,
       getPriceFn: async (symbol) => mt5Service.getPrice(symbol),
       getCandlesFn: async (symbol, timeframe) => mt5Service.getCandles(symbol, timeframe, null, 251),
       updatePositionFn: async (localId, patch) => {
@@ -2790,12 +2712,11 @@ class PaperTradingService {
     const baseline = await this.getBaseline();
     const todayTrades = (await TradeLog.findToday())
       .filter((trade) => PaperTradingState.isRecordOnOrAfterBaseline(trade, baseline, 'openedAt'));
-    const assignments = await this._getActiveAssignments();
-    const assignmentStats = buildAssignmentStats(assignments);
-    const signalScanBuckets = buildSignalScanBucketStatus(
-      assignments,
-      this.scheduler ? this.scheduler.getBucketStates() : new Map()
-    );
+    // The legacy classic-strategy paper scanner was removed; SymbolCustom paper
+    // signals arrive through submitSymbolCustomSignal and are reported by the
+    // SymbolCustom paper runtime status instead.
+    const assignmentStats = { activeAssignments: 0, activeSymbols: 0 };
+    const signalScanBuckets = [];
     let runtimeIdentity = typeof mt5Service.buildRuntimeIdentityStatus === 'function'
       ? mt5Service.buildRuntimeIdentityStatus()
       : null;

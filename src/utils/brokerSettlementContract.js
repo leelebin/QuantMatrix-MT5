@@ -151,6 +151,15 @@ function validateBrokerPositionLifecycle(dealSummary, position = null, options =
     if (position.fillVolumeSource === 'EXACT_POSITION_ENTRY_DEALS') {
       anchors.push({ source: 'EXACT_POSITION_ENTRY_DEALS', volume: position.actualFilledVolume });
     }
+    // Paper entries record the filled volume from the broker's own entry deals
+    // of the bound order (direct receipt or order-deal recovery) and label it
+    // EXACT_ENTRY_DEALS. Accept it only for a verified paper binding with a
+    // concrete entry deal id; the order/deal identity checks above already tie
+    // it to this lifecycle and the volume check below still compares it.
+    if (position.fillVolumeSource === 'EXACT_ENTRY_DEALS' && position.scope === 'paper'
+      && position.entryBindingVerified === true && ticket(position.mt5EntryDealId)) {
+      anchors.push({ source: 'PAPER_EXACT_ENTRY_DEALS', volume: position.actualFilledVolume });
+    }
     const receipt = position.fillVolumeReceipt;
     const exactReceipt = receipt?.matched === true
       && receipt.source === 'EXACT_POSITION_ENTRY_DEALS_VS_OPEN_POSITION';

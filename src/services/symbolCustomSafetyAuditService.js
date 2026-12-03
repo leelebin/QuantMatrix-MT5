@@ -8,30 +8,6 @@ const symbolCustomOptimizerService = require('./symbolCustomOptimizerService');
 const symbolCustomBacktestService = require('./symbolCustomBacktestService');
 
 const LIVE_RUNTIME_GATE_WARNING = 'SymbolCustom live execution is available only through live runtime safety gates';
-const SYMBOL_CUSTOM_PAPER_ENABLED_ENV = 'SYMBOL_CUSTOM_PAPER_ENABLED';
-const USDJPY_JPY_MACRO_REVERSAL_V1 = 'USDJPY_JPY_MACRO_REVERSAL_V1';
-const USDJPY_PAPER_CANDIDATE_PARAMETERS = Object.freeze({
-  lookbackBars: 36,
-  impulseAtrMultiplier: 1.2,
-  reversalConfirmBars: 2,
-  rsiPeriod: 14,
-  rsiOverbought: 68,
-  rsiOversold: 32,
-  atrPeriod: 14,
-  slAtrMultiplier: 1.2,
-  tpAtrMultiplier: 1.8,
-  maxBarsInTrade: 18,
-  minAtr: 0,
-  cooldownBars: 6,
-  enableBuy: true,
-  enableSell: false,
-  allowedUtcHours: '23,0,1,7,8,9,10',
-  blockedUtcHours: '',
-  cooldownBarsAfterAnyExit: 6,
-  cooldownBarsAfterSL: 18,
-  maxDailyLosses: 3,
-  maxDailyTrades: 6,
-});
 
 function buildCheck(name, status, message) {
   return { name, status, message };
@@ -67,33 +43,6 @@ function extractFunctionSource(source, functionName) {
   return source.slice(start, end);
 }
 
-function buildUsdjpyAuditCandles(count = 48) {
-  const candles = [];
-  let previousClose = 150;
-  for (let index = 0; index < count; index += 1) {
-    const time = new Date(Date.UTC(2026, 0, 1, 0, index * 5)).toISOString();
-    const close = previousClose - 0.16;
-    candles.push({
-      time,
-      open: previousClose,
-      high: Math.max(previousClose, close) + 0.08,
-      low: Math.min(previousClose, close) - 0.08,
-      close,
-      volume: 100 + index,
-    });
-    previousClose = close;
-  }
-
-  const last = candles[candles.length - 1];
-  candles[candles.length - 1] = {
-    ...last,
-    open: last.close - 0.08,
-    low: last.close - 0.2,
-    high: last.close + 0.08,
-    close: last.close,
-  };
-  return candles;
-}
 
 function auditLiveExecutionNotConnected() {
   try {
@@ -340,17 +289,18 @@ function auditPlaceholderDoesNotTrade() {
 
 function auditPaperRuntimeDefaultDisabled() {
   try {
+    const runMode = require('./symbolCustomRunMode');
     const source = readProjectFile('src/services/symbolCustomPaperRuntimeService.js');
-    const serverSource = readProjectFile('src/server.js');
-    const serviceRequiresTrue = source.includes(SYMBOL_CUSTOM_PAPER_ENABLED_ENV)
-      && /process\.env\[[^\]]*SYMBOL_CUSTOM_PAPER_ENABLED_ENV[^\]]*\]\s*===\s*'true'/.test(source);
-    const serverRequiresTrue = serverSource.includes(`process.env.${SYMBOL_CUSTOM_PAPER_ENABLED_ENV} === 'true'`);
+    const ok = /symbolCustomRunMode\.runsPaper\(symbolCustom\)/.test(source)
+      && runMode.runsPaper({ runMode: 'off' }) === false
+      && runMode.runsPaper({}) === false
+      && runMode.runsPaper({ runMode: 'paper' }) === true;
 
-    return serviceRequiresTrue && serverRequiresTrue
-      ? buildCheck('symbolCustom paper runtime default disabled', 'PASS', 'SymbolCustom paper runtime only starts when SYMBOL_CUSTOM_PAPER_ENABLED=true.')
-      : buildCheck('symbolCustom paper runtime default disabled', 'FAIL', 'SymbolCustom paper runtime start is not clearly gated by SYMBOL_CUSTOM_PAPER_ENABLED=true.');
+    return ok
+      ? buildCheck('symbolCustom paper runtime default off', 'PASS', 'SymbolCustom paper runtime only scans configs whose runMode is paper or live; new configs default to off.')
+      : buildCheck('symbolCustom paper runtime default off', 'FAIL', 'SymbolCustom paper runtime is not clearly gated by runMode.');
   } catch (error) {
-    return buildCheck('symbolCustom paper runtime default disabled', 'FAIL', `Unable to inspect paper runtime default: ${error.message}`);
+    return buildCheck('symbolCustom paper runtime default off', 'FAIL', `Unable to inspect paper runtime default: ${error.message}`);
   }
 }
 
@@ -361,8 +311,8 @@ function auditSymbolCustomLiveRuntimeExecutionPathGated() {
     const paperRuntimeSource = readProjectFile('src/services/symbolCustomPaperRuntimeService.js');
     const liveGated = /scope\s*===\s*'live'/.test(engineSource)
       && /evaluateSymbolCustomLiveReadiness/.test(engineSource)
+      && /symbolCustomRunMode\.runsLive\(symbolCustom\)/.test(engineSource)
       && /SYMBOL_CUSTOM_LIVE_NOT_ENABLED/.test(engineSource)
-      && /SYMBOL_CUSTOM_LIVE_NOT_ALLOWED/.test(engineSource)
       && /SYMBOL_CUSTOM_LIVE_STATUS_NOT_READY/.test(engineSource)
       && /liveAnalysisAllowed/.test(engineSource);
     const liveRuntimeExecutesThroughGates = /handleSymbolCustomLiveSignal/.test(liveRuntimeSource)
@@ -370,7 +320,6 @@ function auditSymbolCustomLiveRuntimeExecutionPathGated() {
       && /executeTrade/.test(liveRuntimeSource)
       && /if\s*\(!isExecutionEnabled\(\)\)/.test(liveRuntimeSource)
       && /getLiveRuntimeGate/.test(liveRuntimeSource)
-      && /LIVE_ALLOWED_LOGICS/.test(liveRuntimeSource)
       && /findOpenSymbolCustomPosition/.test(liveRuntimeSource);
     const paperRuntimeDoesNotStartLive = !/scope:\s*'live'/.test(paperRuntimeSource)
       && sourceExcludes(paperRuntimeSource, [
@@ -381,7 +330,7 @@ function auditSymbolCustomLiveRuntimeExecutionPathGated() {
       ]);
 
     return liveGated && liveRuntimeExecutesThroughGates && paperRuntimeDoesNotStartLive
-      ? buildCheck('symbolCustom live runtime execution path gated', 'PASS', 'SymbolCustom live runtime can submit to tradeExecutor only after live/readiness/primary/allow-list/open-position gates.')
+      ? buildCheck('symbolCustom live runtime execution path gated', 'PASS', 'SymbolCustom live runtime can submit to tradeExecutor only for runMode=live, live-ready configs, after Start Trading and the open-position check.')
       : buildCheck('symbolCustom live runtime execution path gated', 'FAIL', 'SymbolCustom live runtime execution path or paper isolation is not clear.');
   } catch (error) {
     return buildCheck('symbolCustom live runtime execution path gated', 'FAIL', `Unable to inspect live runtime path: ${error.message}`);
@@ -430,52 +379,41 @@ function auditPaperRuntimeRequiresPaperEnabled() {
   try {
     const engineSource = readProjectFile('src/services/symbolCustomEngine.js');
     const runtimeSource = readProjectFile('src/services/symbolCustomPaperRuntimeService.js');
-    const ok = /findAll\(\{\s*paperEnabled:\s*true\s*\}\)/.test(engineSource)
-      && /symbolCustom\.paperEnabled\s*!==\s*true/.test(runtimeSource);
+    const ok = /symbolCustomRunMode\.runsPaper\(symbolCustom\)/.test(engineSource)
+      && /symbolCustomRunMode\.runsPaper\(symbolCustom\)/.test(runtimeSource);
 
     return ok
-      ? buildCheck('paper runtime requires paperEnabled true', 'PASS', 'SymbolCustom paper runtime only scans records with paperEnabled=true.')
-      : buildCheck('paper runtime requires paperEnabled true', 'FAIL', 'SymbolCustom paper runtime may scan records without paperEnabled=true.');
+      ? buildCheck('paper runtime requires runMode paper or live', 'PASS', 'SymbolCustom paper runtime only scans configs whose runMode is paper or live.')
+      : buildCheck('paper runtime requires runMode paper or live', 'FAIL', 'SymbolCustom paper runtime may scan configs whose runMode is off.');
   } catch (error) {
-    return buildCheck('paper runtime requires paperEnabled true', 'FAIL', `Unable to inspect paperEnabled gate: ${error.message}`);
+    return buildCheck('paper runtime requires runMode paper or live', 'FAIL', `Unable to inspect runMode paper gate: ${error.message}`);
   }
 }
 
 function auditPaperRuntimeKeepsLiveEnabledObservable() {
   try {
-    const source = readProjectFile('src/services/symbolCustomPaperRuntimeService.js');
-    const ok = !/symbolCustom\.liveEnabled\s*===\s*true/.test(source)
-      && !source.includes('SYMBOL_CUSTOM_PAPER_LIVE_ENABLED_BLOCKED')
-      && /symbolCustom\.paperEnabled\s*!==\s*true/.test(source)
-      && source.includes('PAPER_ALLOWED_LOGICS');
+    const runMode = require('./symbolCustomRunMode');
+    const ok = runMode.runsPaper({ runMode: 'live' }) === true;
 
     return ok
-      ? buildCheck('paper runtime keeps liveEnabled records observable', 'PASS', 'SymbolCustom paper runtime continues paper observation for records that are also liveEnabled.')
-      : buildCheck('paper runtime keeps liveEnabled records observable', 'FAIL', 'SymbolCustom paper runtime may block paper observation when liveEnabled=true.');
+      ? buildCheck('paper runtime keeps live configs observable', 'PASS', 'Configs in runMode live also keep a paper shadow running.')
+      : buildCheck('paper runtime keeps live configs observable', 'FAIL', 'Configs in runMode live are not observed on paper.');
   } catch (error) {
-    return buildCheck('paper runtime keeps liveEnabled records observable', 'FAIL', `Unable to inspect liveEnabled paper observation gate: ${error.message}`);
+    return buildCheck('paper runtime keeps live configs observable', 'FAIL', `Unable to inspect live paper observation: ${error.message}`);
   }
 }
 
 function auditPaperRuntimeUsesExplicitLogicAllowList() {
   try {
     const source = readProjectFile('src/services/symbolCustomPaperRuntimeService.js');
-    const ok = source.includes('PAPER_ALLOWED_LOGICS')
-      && source.includes(USDJPY_JPY_MACRO_REVERSAL_V1)
-      && source.includes('XAUUSD_VOLUME_FLOW_BREAKOUT_NY_V1')
-      && source.includes('XAUUSD_MICROSTRUCTURE_SCALP_V1')
-      && source.includes('XAUUSD_EMA50_PULLBACK_TREND_V1')
-      && source.includes('XAUUSD_VOLUME_PROFILE_STRATEGY_V1')
-      && source.includes('XTIUSD_OIL_BREAKOUT_RETEST_V1')
-      && source.includes('XBRUSD_OIL_LONG_RETEST_SESSION_V2')
-      && source.includes('XAGUSD_VOL_TARGET_TREND_V1')
+    const ok = /isPlaceholderSymbolCustom\(symbolCustom\)\s*\|\|\s*!getSymbolCustomLogic\(logicName\)/.test(source)
       && source.includes('SYMBOL_CUSTOM_PAPER_LOGIC_NOT_ALLOWED');
 
     return ok
-      ? buildCheck('paper runtime uses explicit logic allow-list', 'PASS', 'SymbolCustom paper runtime allows only explicitly approved paper-trial logics.')
-      : buildCheck('paper runtime uses explicit logic allow-list', 'FAIL', 'SymbolCustom paper runtime logic allow-list is not clear.');
+      ? buildCheck('paper runtime only runs registered logic', 'PASS', 'SymbolCustom paper runtime ignores placeholder and unregistered logic.')
+      : buildCheck('paper runtime only runs registered logic', 'FAIL', 'SymbolCustom paper runtime may run placeholder or unregistered logic.');
   } catch (error) {
-    return buildCheck('paper runtime uses explicit logic allow-list', 'FAIL', `Unable to inspect paper logic allow-list: ${error.message}`);
+    return buildCheck('paper runtime only runs registered logic', 'FAIL', `Unable to inspect paper logic gate: ${error.message}`);
   }
 }
 
@@ -500,33 +438,30 @@ function auditSymbolCustomPaperTradesIncludeMetadata() {
 function auditPaperRuntimeRequiresEnvForSchedulerStart() {
   try {
     const serverSource = readProjectFile('src/server.js');
-    const requiresEnv = serverSource.includes(`process.env.${SYMBOL_CUSTOM_PAPER_ENABLED_ENV} === 'true'`)
-      && /symbolCustomPaperRuntimeService\.start\s*\(/.test(serverSource)
-      && serverSource.includes('[SymbolCustom] Paper runtime disabled');
+    const ok = /symbolCustomPaperRuntimeService\.start\s*\(/.test(serverSource);
 
-    return requiresEnv
-      ? buildCheck('paper runtime scheduler env gated', 'PASS', 'Server startup only starts SymbolCustom paper runtime when SYMBOL_CUSTOM_PAPER_ENABLED=true.')
-      : buildCheck('paper runtime scheduler env gated', 'FAIL', 'Server startup does not clearly gate SymbolCustom paper runtime start by env flag.');
+    return ok
+      ? buildCheck('paper runtime scheduler starts with server', 'PASS', 'Server startup starts the SymbolCustom paper runtime; runMode decides what it scans.')
+      : buildCheck('paper runtime scheduler starts with server', 'FAIL', 'Server startup does not start the SymbolCustom paper runtime.');
   } catch (error) {
-    return buildCheck('paper runtime scheduler env gated', 'FAIL', `Unable to inspect server startup gating: ${error.message}`);
+    return buildCheck('paper runtime scheduler starts with server', 'FAIL', `Unable to inspect server startup: ${error.message}`);
   }
 }
 
 function auditLiveRuntimeDefaultDisabled() {
   try {
+    const runMode = require('./symbolCustomRunMode');
     const source = readProjectFile('src/services/symbolCustomLiveRuntimeService.js');
-    const serverSource = readProjectFile('src/server.js');
-    const serviceRequiresTrue = source.includes('SYMBOL_CUSTOM_LIVE_ENABLED_ENV')
-      && /process\.env\[[^\]]*SYMBOL_CUSTOM_LIVE_ENABLED_ENV[^\]]*\]\s*===\s*'true'/.test(source);
-    const serverRequiresTrue = serverSource.includes("process.env.SYMBOL_CUSTOM_LIVE_ENABLED === 'true'")
-      && /symbolCustomLiveRuntimeService\.start\s*\(/.test(serverSource)
-      && serverSource.includes('[SymbolCustom] Live runtime disabled');
+    const ok = /symbolCustomRunMode\.runsLive\(symbolCustom\)/.test(source)
+      && runMode.runsLive({}) === false
+      && runMode.runsLive({ runMode: 'paper' }) === false
+      && runMode.runsLive({ liveEnabled: true, allowLive: true, isPrimaryLive: false }) === false;
 
-    return serviceRequiresTrue && serverRequiresTrue
-      ? buildCheck('symbolCustom live runtime default disabled', 'PASS', 'SymbolCustom live runtime only starts when SYMBOL_CUSTOM_LIVE_ENABLED=true.')
-      : buildCheck('symbolCustom live runtime default disabled', 'FAIL', 'SymbolCustom live runtime start is not clearly gated by SYMBOL_CUSTOM_LIVE_ENABLED=true.');
+    return ok
+      ? buildCheck('symbolCustom live runtime default off', 'PASS', 'SymbolCustom live runtime only trades configs whose runMode is live; new configs default to off.')
+      : buildCheck('symbolCustom live runtime default off', 'FAIL', 'SymbolCustom live runtime is not clearly gated by runMode=live.');
   } catch (error) {
-    return buildCheck('symbolCustom live runtime default disabled', 'FAIL', `Unable to inspect live runtime default: ${error.message}`);
+    return buildCheck('symbolCustom live runtime default off', 'FAIL', `Unable to inspect live runtime default: ${error.message}`);
   }
 }
 
@@ -537,7 +472,7 @@ function auditLiveRuntimeExecutionEnvGated() {
     const resolverSource = extractFunctionSource(source, 'resolveLiveSignalHandler');
     const executionCheckIndex = handlerSource.indexOf('if (!isExecutionEnabled())');
     const handlerResolveIndex = handlerSource.indexOf('resolveLiveSignalHandler');
-    const gated = source.includes('SYMBOL_CUSTOM_LIVE_EXECUTION_ENABLED_ENV')
+    const gated = /process\.env\.TRADING_ENABLED\s*===\s*'true'/.test(extractFunctionSource(source, 'isExecutionEnabled'))
       && source.includes('SYMBOL_CUSTOM_LIVE_EXECUTION_DISABLED')
       && executionCheckIndex !== -1
       && handlerResolveIndex !== -1
@@ -545,26 +480,24 @@ function auditLiveRuntimeExecutionEnvGated() {
       && resolverSource.includes('executeTrade');
 
     return gated
-      ? buildCheck('symbolCustom live execution env gated', 'PASS', 'SymbolCustom live runtime cannot call tradeExecutor unless SYMBOL_CUSTOM_LIVE_EXECUTION_ENABLED=true.')
-      : buildCheck('symbolCustom live execution env gated', 'FAIL', 'SymbolCustom live execution gate is not clearly before tradeExecutor resolution.');
+      ? buildCheck('symbolCustom live execution needs Start Trading', 'PASS', 'SymbolCustom live runtime cannot call tradeExecutor until the operator presses Start Trading (TRADING_ENABLED=true).')
+      : buildCheck('symbolCustom live execution needs Start Trading', 'FAIL', 'SymbolCustom live execution gate is not clearly before tradeExecutor resolution.');
   } catch (error) {
-    return buildCheck('symbolCustom live execution env gated', 'FAIL', `Unable to inspect live execution env gate: ${error.message}`);
+    return buildCheck('symbolCustom live execution needs Start Trading', 'FAIL', `Unable to inspect live execution gate: ${error.message}`);
   }
 }
 
 function auditLiveRuntimeRequiresReadinessPrimaryAndAllowList() {
   try {
     const source = readProjectFile('src/services/symbolCustomLiveRuntimeService.js');
+    const serviceSource = readProjectFile('src/services/symbolCustomService.js');
     const ok = source.includes('evaluateSymbolCustomLiveReadiness')
-      && source.includes('LIVE_ALLOWED_LOGICS')
-      && source.includes('XAUUSD_EMA50_PULLBACK_TREND_V1')
-      && source.includes('SYMBOL_CUSTOM_LIVE_LOGIC_NOT_ALLOWED')
-      && source.includes('symbolCustom.isPrimaryLive !== true')
-      && source.includes('SYMBOL_CUSTOM_LIVE_NOT_PRIMARY');
+      && serviceSource.includes('assertLiveModeAllowed')
+      && serviceSource.includes('enforceSinglePrimaryLive');
 
     return ok
-      ? buildCheck('symbolCustom live runtime readiness gated', 'PASS', 'SymbolCustom live runtime requires engine readiness, primary-live selection, and explicit logic allow-list.')
-      : buildCheck('symbolCustom live runtime readiness gated', 'FAIL', 'SymbolCustom live runtime readiness/primary/allow-list gates are incomplete.');
+      ? buildCheck('symbolCustom live runtime readiness gated', 'PASS', 'Live needs runMode=live plus validated/live_ready status; saving enforces the status and one live config per symbol.')
+      : buildCheck('symbolCustom live runtime readiness gated', 'FAIL', 'SymbolCustom live readiness or one-live-per-symbol enforcement is incomplete.');
   } catch (error) {
     return buildCheck('symbolCustom live runtime readiness gated', 'FAIL', `Unable to inspect live runtime readiness gates: ${error.message}`);
   }
@@ -643,164 +576,6 @@ function auditBacktestScopeAllowedLiveBlocked() {
       : buildCheck('backtest scope allowed live blocked', 'FAIL', 'SymbolCustom scope safety is not configured as expected.');
   } catch (error) {
     return buildCheck('backtest scope allowed live blocked', 'FAIL', `Unable to inspect SymbolCustom scopes: ${error.message}`);
-  }
-}
-
-function auditUsdjpyMacroReversalRegistered() {
-  try {
-    const { getSymbolCustomLogic, isSymbolCustomRegistered } = require('../symbolCustom/registry');
-    const logic = getSymbolCustomLogic(USDJPY_JPY_MACRO_REVERSAL_V1);
-    const registered = isSymbolCustomRegistered(USDJPY_JPY_MACRO_REVERSAL_V1)
-      && logic
-      && logic.name === USDJPY_JPY_MACRO_REVERSAL_V1;
-
-    return registered
-      ? buildCheck('USDJPY_JPY_MACRO_REVERSAL_V1 is registered', 'PASS', 'USDJPY macro reversal SymbolCustom logic is available in the registry.')
-      : buildCheck('USDJPY_JPY_MACRO_REVERSAL_V1 is registered', 'FAIL', 'USDJPY macro reversal SymbolCustom logic is not registered.');
-  } catch (error) {
-    return buildCheck('USDJPY_JPY_MACRO_REVERSAL_V1 is registered', 'FAIL', `Unable to inspect USDJPY macro reversal registry entry: ${error.message}`);
-  }
-}
-
-function auditUsdjpyPaperScopeEnabledLiveBlocked() {
-  try {
-    const { getSymbolCustomLogic } = require('../symbolCustom/registry');
-    const logic = getSymbolCustomLogic(USDJPY_JPY_MACRO_REVERSAL_V1);
-    const candles = buildUsdjpyAuditCandles();
-    const paper = logic ? logic.analyze({
-      scope: 'paper',
-      symbol: 'USDJPY',
-      parameters: USDJPY_PAPER_CANDIDATE_PARAMETERS,
-      candles: { setup: candles, entry: candles, higher: candles },
-      currentBar: candles[candles.length - 1],
-      currentIndex: candles.length - 1,
-      currentUtcHour: 0,
-    }) : null;
-    const live = logic ? logic.analyze({ scope: 'live', symbol: 'USDJPY' }) : null;
-    const source = readProjectFile('src/symbolCustom/logics/UsdjpyJpyMacroReversalV1.js');
-    const paperEnabled = paper?.signal === 'BUY'
-      && paper?.metadata?.candidatePreset === 'buy_session_conservative'
-      && live?.signal === 'NONE'
-      && live?.status === 'BLOCKED'
-      && source.includes("scope !== 'backtest' && scope !== 'paper'")
-      && source.includes('LIVE_BLOCKED_REASON');
-
-    return paperEnabled
-      ? buildCheck('USDJPY paper scope enabled live blocked', 'PASS', 'USDJPY macro reversal can emit paper trial signals while live remains blocked.')
-      : buildCheck('USDJPY paper scope enabled live blocked', 'FAIL', 'USDJPY paper scope or live block behavior is not configured as expected.');
-  } catch (error) {
-    return buildCheck('USDJPY paper scope enabled live blocked', 'FAIL', `Unable to inspect USDJPY macro reversal scope gating: ${error.message}`);
-  }
-}
-
-function auditUsdjpyMacroReversalDoesNotReferenceSixStrategies() {
-  try {
-    const source = readProjectFile('src/symbolCustom/logics/UsdjpyJpyMacroReversalV1.js');
-    const safe = sourceExcludes(source, [
-      /TrendFollowing/,
-      /MeanReversion/,
-      /Breakout/,
-      /Momentum/,
-      /MultiTimeframe/,
-      /VolumeFlowHybrid/,
-      /src\/strategies/,
-      /\.\.\/strategies/,
-    ]);
-
-    return safe
-      ? buildCheck('USDJPY_JPY_MACRO_REVERSAL_V1 does not reference six strategies', 'PASS', 'USDJPY macro reversal is independent of the six strategy classes.')
-      : buildCheck('USDJPY_JPY_MACRO_REVERSAL_V1 does not reference six strategies', 'FAIL', 'USDJPY macro reversal appears to reference six strategy classes.');
-  } catch (error) {
-    return buildCheck('USDJPY_JPY_MACRO_REVERSAL_V1 does not reference six strategies', 'FAIL', `Unable to inspect USDJPY macro reversal strategy isolation: ${error.message}`);
-  }
-}
-
-function auditUsdjpyMacroReversalDoesNotReferenceTradeExecutor() {
-  try {
-    const source = readProjectFile('src/symbolCustom/logics/UsdjpyJpyMacroReversalV1.js');
-    const safe = sourceExcludes(source, [
-      /tradeExecutor/i,
-      /\bexecuteTrade\s*\(/,
-      /placeOrder\s*\(/,
-      /preflightOrder\s*\(/,
-    ]);
-
-    return safe
-      ? buildCheck('USDJPY_JPY_MACRO_REVERSAL_V1 does not reference tradeExecutor', 'PASS', 'USDJPY macro reversal has no live order execution references.')
-      : buildCheck('USDJPY_JPY_MACRO_REVERSAL_V1 does not reference tradeExecutor', 'FAIL', 'USDJPY macro reversal appears to reference live order execution.');
-  } catch (error) {
-    return buildCheck('USDJPY_JPY_MACRO_REVERSAL_V1 does not reference tradeExecutor', 'FAIL', `Unable to inspect USDJPY macro reversal live isolation: ${error.message}`);
-  }
-}
-
-function auditUsdjpyMacroReversalDoesNotReferenceRiskManager() {
-  try {
-    const source = readProjectFile('src/symbolCustom/logics/UsdjpyJpyMacroReversalV1.js');
-    const safe = sourceExcludes(source, [
-      /riskManager/i,
-      /calculateLotSize\s*\(/,
-    ]);
-
-    return safe
-      ? buildCheck('USDJPY_JPY_MACRO_REVERSAL_V1 does not reference riskManager', 'PASS', 'USDJPY macro reversal does not use live lot sizing.')
-      : buildCheck('USDJPY_JPY_MACRO_REVERSAL_V1 does not reference riskManager', 'FAIL', 'USDJPY macro reversal appears to reference riskManager lot sizing.');
-  } catch (error) {
-    return buildCheck('USDJPY_JPY_MACRO_REVERSAL_V1 does not reference riskManager', 'FAIL', `Unable to inspect USDJPY macro reversal risk isolation: ${error.message}`);
-  }
-}
-
-function auditUsdjpyMacroReversalDoesNotReferenceOldBacktestEngine() {
-  try {
-    const source = readProjectFile('src/symbolCustom/logics/UsdjpyJpyMacroReversalV1.js');
-    const safe = sourceExcludes(source, [
-      /backtestEngine/,
-      /runBacktest\s*\(/,
-    ]);
-
-    return safe
-      ? buildCheck('USDJPY_JPY_MACRO_REVERSAL_V1 does not reference old backtestEngine', 'PASS', 'USDJPY macro reversal does not reference old backtestEngine.')
-      : buildCheck('USDJPY_JPY_MACRO_REVERSAL_V1 does not reference old backtestEngine', 'FAIL', 'USDJPY macro reversal appears to reference old backtestEngine.');
-  } catch (error) {
-    return buildCheck('USDJPY_JPY_MACRO_REVERSAL_V1 does not reference old backtestEngine', 'FAIL', `Unable to inspect USDJPY macro reversal backtest isolation: ${error.message}`);
-  }
-}
-
-function auditUsdjpyGuardrailsPaperBacktestOnly() {
-  try {
-    const source = readProjectFile('src/symbolCustom/logics/UsdjpyJpyMacroReversalV1.js');
-    const hasGuardrails = source.includes('enableBuy')
-      && source.includes('allowedUtcHours')
-      && source.includes('cooldownBarsAfterSL')
-      && source.includes('maxDailyLosses');
-    const guardedCallIndex = source.indexOf('const guardrailReason = shouldBlockByGuardrails');
-    const gated = guardedCallIndex > -1
-      && source.indexOf("scope !== 'backtest' && scope !== 'paper'") < guardedCallIndex
-      && source.includes("scope === 'live'");
-
-    return hasGuardrails && gated
-      ? buildCheck('USDJPY guardrails are paper/backtest-only', 'PASS', 'USDJPY guardrails are evaluated only after paper/backtest scope gating.')
-      : buildCheck('USDJPY guardrails are paper/backtest-only', 'FAIL', 'USDJPY guardrail scope gating is not clear.');
-  } catch (error) {
-    return buildCheck('USDJPY guardrails are paper/backtest-only', 'FAIL', `Unable to inspect USDJPY guardrails: ${error.message}`);
-  }
-}
-
-function auditUsdjpyLiveStillBlockedAfterGuardrails() {
-  try {
-    const { getSymbolCustomLogic } = require('../symbolCustom/registry');
-    const logic = getSymbolCustomLogic(USDJPY_JPY_MACRO_REVERSAL_V1);
-    const live = logic.analyze({
-      scope: 'live',
-      parameters: { enableBuy: true, enableSell: true },
-      currentUtcHour: 0,
-    });
-    const safe = live?.signal === 'NONE' && live?.status === 'BLOCKED';
-
-    return safe
-      ? buildCheck('USDJPY live remains blocked after guardrail changes', 'PASS', 'USDJPY guardrails do not enable live signals.')
-      : buildCheck('USDJPY live remains blocked after guardrail changes', 'FAIL', 'USDJPY emitted a tradable live signal.');
-  } catch (error) {
-    return buildCheck('USDJPY live remains blocked after guardrail changes', 'FAIL', `Unable to test USDJPY live scope: ${error.message}`);
   }
 }
 
@@ -947,30 +722,6 @@ function auditPresetComparisonDoesNotCallSixStrategies() {
       : buildCheck('preset comparison does not call six strategies', 'FAIL', 'SymbolCustom preset comparison appears to reference six strategy classes.');
   } catch (error) {
     return buildCheck('preset comparison does not call six strategies', 'FAIL', `Unable to inspect preset comparison strategy isolation: ${error.message}`);
-  }
-}
-
-function auditUsdjpyLiveRemainsBlockedForPresetComparison() {
-  try {
-    const { getSymbolCustomLogic } = require('../symbolCustom/registry');
-    const logic = getSymbolCustomLogic(USDJPY_JPY_MACRO_REVERSAL_V1);
-    const parameters = {
-      enableBuy: true,
-      enableSell: true,
-      allowedUtcHours: '23,0,1,7,8,9,10',
-      cooldownBarsAfterAnyExit: 6,
-      cooldownBarsAfterSL: 18,
-      maxDailyLosses: 3,
-      maxDailyTrades: 6,
-    };
-    const live = logic.analyze({ scope: 'live', parameters, currentUtcHour: 0 });
-    const safe = live?.signal === 'NONE' && live?.status === 'BLOCKED';
-
-    return safe
-      ? buildCheck('USDJPY live remains blocked for preset comparison', 'PASS', 'Guardrail presets do not enable USDJPY live signals.')
-      : buildCheck('USDJPY live remains blocked for preset comparison', 'FAIL', 'USDJPY emitted a tradable live signal under preset parameters.');
-  } catch (error) {
-    return buildCheck('USDJPY live remains blocked for preset comparison', 'FAIL', `Unable to test USDJPY preset live safety: ${error.message}`);
   }
 }
 
@@ -1323,14 +1074,6 @@ async function runSymbolCustomPhase1SafetyAudit() {
   checks.push(auditPublicPaperSignalWrapperExists());
   checks.push(auditMissingCandleProviderDetected());
   checks.push(auditBacktestScopeAllowedLiveBlocked());
-  checks.push(auditUsdjpyMacroReversalRegistered());
-  checks.push(auditUsdjpyPaperScopeEnabledLiveBlocked());
-  checks.push(auditUsdjpyMacroReversalDoesNotReferenceSixStrategies());
-  checks.push(auditUsdjpyMacroReversalDoesNotReferenceTradeExecutor());
-  checks.push(auditUsdjpyMacroReversalDoesNotReferenceRiskManager());
-  checks.push(auditUsdjpyMacroReversalDoesNotReferenceOldBacktestEngine());
-  checks.push(auditUsdjpyGuardrailsPaperBacktestOnly());
-  checks.push(auditUsdjpyLiveStillBlockedAfterGuardrails());
   checks.push(auditEvaluationServiceDoesNotCallTradeExecutor());
   checks.push(auditEvaluationServiceDoesNotCallRiskManager());
   checks.push(auditEvaluationServiceDoesNotCallOldBacktestEngine());
@@ -1339,7 +1082,6 @@ async function runSymbolCustomPhase1SafetyAudit() {
   checks.push(auditPresetComparisonDoesNotCallPaperTradingService());
   checks.push(auditPresetComparisonDoesNotCallOldBacktestEngine());
   checks.push(auditPresetComparisonDoesNotCallSixStrategies());
-  checks.push(auditUsdjpyLiveRemainsBlockedForPresetComparison());
   checks.push(auditCandidateValidationDoesNotCallTradeExecutor());
   checks.push(auditCandidateValidationDoesNotCallRiskManager());
   checks.push(auditCandidateValidationDoesNotCallPaperTradingService());

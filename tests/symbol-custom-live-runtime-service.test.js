@@ -1,6 +1,4 @@
-const ORIGINAL_SYMBOL_CUSTOM_LIVE_ENABLED = process.env.SYMBOL_CUSTOM_LIVE_ENABLED;
-const ORIGINAL_SYMBOL_CUSTOM_LIVE_EXECUTION_ENABLED = process.env.SYMBOL_CUSTOM_LIVE_EXECUTION_ENABLED;
-const ORIGINAL_SYMBOL_CUSTOM_LIVE_ALLOWED_LOGICS = process.env.SYMBOL_CUSTOM_LIVE_ALLOWED_LOGICS;
+const ORIGINAL_TRADING_ENABLED = process.env.TRADING_ENABLED;
 const EMA50_LOGIC = 'XAUUSD_EMA50_PULLBACK_TREND_V1';
 const XAUUSD_LIQUIDITY_LOGIC = 'XAUUSD_LIQUIDITY_PROBABILITY_SCALP_V1';
 const US30_PROBABILITY_LOGIC = 'US30_PROBABILITY_RANGE_SCALPER_V1';
@@ -37,17 +35,12 @@ function buildEngineSignal(symbolCustom = {}, rawResult = {}, context = {}) {
 }
 
 function evaluateReadiness(symbolCustom = {}) {
-  if (symbolCustom.liveEnabled !== true) {
-    return { allowed: false, reasonCode: 'SYMBOL_CUSTOM_LIVE_NOT_ENABLED', reason: 'liveEnabled required' };
-  }
-  if (symbolCustom.allowLive !== true) {
-    return { allowed: false, reasonCode: 'SYMBOL_CUSTOM_LIVE_NOT_ALLOWED', reason: 'allowLive required' };
+  const { runsLive } = jest.requireActual('../src/services/symbolCustomRunMode');
+  if (!runsLive(symbolCustom)) {
+    return { allowed: false, reasonCode: 'SYMBOL_CUSTOM_LIVE_NOT_ENABLED', reason: 'runMode live required' };
   }
   if (!['validated', 'live_ready'].includes(symbolCustom.status)) {
     return { allowed: false, reasonCode: 'SYMBOL_CUSTOM_LIVE_STATUS_NOT_READY', reason: 'live-ready status required' };
-  }
-  if (symbolCustom.parameters?.enabled === false) {
-    return { allowed: false, reasonCode: 'SYMBOL_CUSTOM_LIVE_PARAMETERS_DISABLED', reason: 'parameters disabled' };
   }
   return { allowed: true, reasonCode: null, reason: null };
 }
@@ -188,7 +181,6 @@ describe('symbolCustomLiveRuntimeService', () => {
   let consoleLogSpy;
 
   beforeEach(() => {
-    delete process.env.SYMBOL_CUSTOM_LIVE_ALLOWED_LOGICS;
     consoleLogSpy = jest.spyOn(console, 'log').mockImplementation(() => {});
   });
 
@@ -199,12 +191,10 @@ describe('symbolCustomLiveRuntimeService', () => {
 
   afterEach(() => {
     if (consoleLogSpy) consoleLogSpy.mockRestore();
-    process.env.SYMBOL_CUSTOM_LIVE_ENABLED = ORIGINAL_SYMBOL_CUSTOM_LIVE_ENABLED;
-    process.env.SYMBOL_CUSTOM_LIVE_EXECUTION_ENABLED = ORIGINAL_SYMBOL_CUSTOM_LIVE_EXECUTION_ENABLED;
-    if (ORIGINAL_SYMBOL_CUSTOM_LIVE_ALLOWED_LOGICS === undefined) {
-      delete process.env.SYMBOL_CUSTOM_LIVE_ALLOWED_LOGICS;
+    if (ORIGINAL_TRADING_ENABLED === undefined) {
+      delete process.env.TRADING_ENABLED;
     } else {
-      process.env.SYMBOL_CUSTOM_LIVE_ALLOWED_LOGICS = ORIGINAL_SYMBOL_CUSTOM_LIVE_ALLOWED_LOGICS;
+      process.env.TRADING_ENABLED = ORIGINAL_TRADING_ENABLED;
     }
     jest.dontMock('../src/models/SymbolCustom');
     jest.dontMock('../src/models/Position');
@@ -213,30 +203,29 @@ describe('symbolCustomLiveRuntimeService', () => {
     jest.dontMock('../src/services/parityAuditService');
   });
 
-  test('runtime is disabled by default and does not query SymbolCustom records', async () => {
-    delete process.env.SYMBOL_CUSTOM_LIVE_ENABLED;
-    delete process.env.SYMBOL_CUSTOM_LIVE_EXECUTION_ENABLED;
+  test('runtime scans only runMode=live records and sends nothing until Start Trading is pressed', async () => {
+    delete process.env.TRADING_ENABLED;
     const { runtime, SymbolCustom, tradeExecutor } = loadRuntime({
-      symbolCustoms: [{ _id: 'sc-ema50', liveEnabled: true }],
+      symbolCustoms: [
+        { _id: 'sc-paper', symbol: 'XAUUSD', symbolCustomName: EMA50_LOGIC, logicName: EMA50_LOGIC, status: 'live_ready', runMode: 'paper' },
+        { _id: 'sc-off', symbol: 'XAUUSD', symbolCustomName: EMA50_LOGIC, logicName: EMA50_LOGIC, status: 'live_ready', runMode: 'off' },
+      ],
     });
 
     const result = await runtime.runLiveScan({
       getCandlesFn: jest.fn(async () => ({ entry: [] })),
     });
 
-    expect(result).toEqual(expect.objectContaining({
-      success: false,
-      enabled: false,
-      reasonCode: runtime.SYMBOL_CUSTOM_LIVE_RUNTIME_DISABLED,
-      submitted: 0,
-    }));
-    expect(SymbolCustom.findAll).not.toHaveBeenCalled();
+    expect(runtime.isEnabled()).toBe(true);
+    expect(runtime.isExecutionEnabled()).toBe(false);
+    expect(SymbolCustom.findAll).toHaveBeenCalled();
+    expect(result.activeLiveCustoms === undefined || result.activeLiveCustoms === 0).toBe(true);
+    expect(result.submitted || 0).toBe(0);
     expect(tradeExecutor.executeTrade).not.toHaveBeenCalled();
   });
 
   test('live-ready primary EMA50 signal is analyzed but not executed when execution env is off', async () => {
-    process.env.SYMBOL_CUSTOM_LIVE_ENABLED = 'true';
-    delete process.env.SYMBOL_CUSTOM_LIVE_EXECUTION_ENABLED;
+    delete process.env.TRADING_ENABLED;
     const getCandlesFn = jest.fn(async () => ({ entry: [{ close: 2350 }] }));
     const { runtime, engine, tradeExecutor } = loadRuntime({
       symbolCustoms: [{
@@ -270,8 +259,7 @@ describe('symbolCustomLiveRuntimeService', () => {
   });
 
   test('live-ready primary XAUUSD liquidity probability scalp is live-runtime allowed', async () => {
-    process.env.SYMBOL_CUSTOM_LIVE_ENABLED = 'true';
-    delete process.env.SYMBOL_CUSTOM_LIVE_EXECUTION_ENABLED;
+    delete process.env.TRADING_ENABLED;
     const getCandlesFn = jest.fn(async () => ({ entry: [{ close: 2350 }] }));
     const { runtime, engine, tradeExecutor } = loadRuntime({
       symbolCustoms: [{
@@ -306,8 +294,7 @@ describe('symbolCustomLiveRuntimeService', () => {
   });
 
   test('live-ready primary US30 probability range scalper is live-runtime allowed', async () => {
-    process.env.SYMBOL_CUSTOM_LIVE_ENABLED = 'true';
-    delete process.env.SYMBOL_CUSTOM_LIVE_EXECUTION_ENABLED;
+    delete process.env.TRADING_ENABLED;
     const getCandlesFn = jest.fn(async () => ({ entry: [{ close: 39000 }] }));
     const { runtime, engine, tradeExecutor } = loadRuntime({
       symbolCustoms: [{
@@ -342,8 +329,7 @@ describe('symbolCustomLiveRuntimeService', () => {
   });
 
   test('tradeExecutor is called only when live runtime and live execution env are both enabled', async () => {
-    process.env.SYMBOL_CUSTOM_LIVE_ENABLED = 'true';
-    process.env.SYMBOL_CUSTOM_LIVE_EXECUTION_ENABLED = 'true';
+    process.env.TRADING_ENABLED = 'true';
     const { runtime, engine, tradeExecutor } = loadRuntime({
       symbolCustoms: [{
         _id: 'sc-ema50',
@@ -395,8 +381,7 @@ describe('symbolCustomLiveRuntimeService', () => {
   });
 
   test('status exposes the latest live scan summary for diagnostics', async () => {
-    process.env.SYMBOL_CUSTOM_LIVE_ENABLED = 'true';
-    process.env.SYMBOL_CUSTOM_LIVE_EXECUTION_ENABLED = 'true';
+    process.env.TRADING_ENABLED = 'true';
     const { runtime } = loadRuntime({
       symbolCustoms: [{
         _id: 'sc-ema50',
@@ -434,8 +419,7 @@ describe('symbolCustomLiveRuntimeService', () => {
   });
 
   test('live runtime submits one trade signal per SymbolCustom candle bucket', async () => {
-    process.env.SYMBOL_CUSTOM_LIVE_ENABLED = 'true';
-    process.env.SYMBOL_CUSTOM_LIVE_EXECUTION_ENABLED = 'true';
+    process.env.TRADING_ENABLED = 'true';
     const { runtime, engine, tradeExecutor } = loadRuntime({
       symbolCustoms: [{
         _id: 'sc-ema50',
@@ -477,8 +461,7 @@ describe('symbolCustomLiveRuntimeService', () => {
   });
 
   test('coalesces overlapping scans and carries one scanId through execution diagnostics', async () => {
-    process.env.SYMBOL_CUSTOM_LIVE_ENABLED = 'true';
-    process.env.SYMBOL_CUSTOM_LIVE_EXECUTION_ENABLED = 'true';
+    process.env.TRADING_ENABLED = 'true';
     const symbolCustom = {
       _id: 'sc-ema50',
       symbol: 'XAUUSD',
@@ -527,8 +510,7 @@ describe('symbolCustomLiveRuntimeService', () => {
   });
 
   test('does not report or permanently dedupe an explicitly failed execution', async () => {
-    process.env.SYMBOL_CUSTOM_LIVE_ENABLED = 'true';
-    process.env.SYMBOL_CUSTOM_LIVE_EXECUTION_ENABLED = 'true';
+    process.env.TRADING_ENABLED = 'true';
     const { runtime, tradeExecutor, parityAuditService } = loadRuntime({
       symbolCustoms: [{
         _id: 'sc-ema50',
@@ -578,8 +560,7 @@ describe('symbolCustomLiveRuntimeService', () => {
   });
 
   test('durable submitted claim prevents the same source candle after stop and module restart', async () => {
-    process.env.SYMBOL_CUSTOM_LIVE_ENABLED = 'true';
-    process.env.SYMBOL_CUSTOM_LIVE_EXECUTION_ENABLED = 'true';
+    process.env.TRADING_ENABLED = 'true';
     const claimStore = new Map();
     const symbolCustom = {
       _id: 'sc-ema50-restart', symbol: 'XAUUSD', symbolCustomName: EMA50_LOGIC,
@@ -614,8 +595,7 @@ describe('symbolCustomLiveRuntimeService', () => {
   });
 
   test('ambiguous executor outcome keeps the durable claim blocked and never retries the candle', async () => {
-    process.env.SYMBOL_CUSTOM_LIVE_ENABLED = 'true';
-    process.env.SYMBOL_CUSTOM_LIVE_EXECUTION_ENABLED = 'true';
+    process.env.TRADING_ENABLED = 'true';
     const { runtime, tradeExecutor, claimStore } = loadRuntime({
       symbolCustoms: [{
         _id: 'sc-ema50-ambiguous', symbol: 'XAUUSD', symbolCustomName: EMA50_LOGIC,
@@ -658,8 +638,7 @@ describe('symbolCustomLiveRuntimeService', () => {
   });
 
   test('persists the unique claim and broker-comment token before invoking the executor', async () => {
-    process.env.SYMBOL_CUSTOM_LIVE_ENABLED = 'true';
-    process.env.SYMBOL_CUSTOM_LIVE_EXECUTION_ENABLED = 'true';
+    process.env.TRADING_ENABLED = 'true';
     const loaded = loadRuntime({
       symbolCustoms: [{
         _id: 'sc-ema50-intent', symbol: 'XAUUSD', symbolCustomName: EMA50_LOGIC,
@@ -690,8 +669,7 @@ describe('symbolCustomLiveRuntimeService', () => {
   });
 
   test('fails closed instead of submitting an Aug-3-style signal one full entry bar late', async () => {
-    process.env.SYMBOL_CUSTOM_LIVE_ENABLED = 'true';
-    process.env.SYMBOL_CUSTOM_LIVE_EXECUTION_ENABLED = 'true';
+    process.env.TRADING_ENABLED = 'true';
     const { runtime, engine, tradeExecutor } = loadRuntime({
       symbolCustoms: [{
         _id: 'sc-us30-probability',
@@ -742,8 +720,7 @@ describe('symbolCustomLiveRuntimeService', () => {
   });
 
   test('does not compare a broker-label candle against canonical UTC wall time', async () => {
-    process.env.SYMBOL_CUSTOM_LIVE_ENABLED = 'true';
-    process.env.SYMBOL_CUSTOM_LIVE_EXECUTION_ENABLED = 'true';
+    process.env.TRADING_ENABLED = 'true';
     const symbolCustom = {
       _id: 'sc-us30-probability',
       symbol: 'US30',
@@ -781,8 +758,7 @@ describe('symbolCustomLiveRuntimeService', () => {
   });
 
   test('fails closed when an actionable US30 signal omits its own source candle', async () => {
-    process.env.SYMBOL_CUSTOM_LIVE_ENABLED = 'true';
-    process.env.SYMBOL_CUSTOM_LIVE_EXECUTION_ENABLED = 'true';
+    process.env.TRADING_ENABLED = 'true';
     const symbolCustom = {
       _id: 'sc-us30-missing-source',
       symbol: 'US30',
@@ -821,8 +797,7 @@ describe('symbolCustomLiveRuntimeService', () => {
   });
 
   test('rejects an unchanged candle bundle when analysis crosses an entry-bar boundary', async () => {
-    process.env.SYMBOL_CUSTOM_LIVE_ENABLED = 'true';
-    process.env.SYMBOL_CUSTOM_LIVE_EXECUTION_ENABLED = 'true';
+    process.env.TRADING_ENABLED = 'true';
     const symbolCustom = {
       _id: 'sc-us30-stalled-pipeline',
       symbol: 'US30',
@@ -869,8 +844,7 @@ describe('symbolCustomLiveRuntimeService', () => {
   });
 
   test('live runtime skips execution when the same SymbolCustom already has an open position', async () => {
-    process.env.SYMBOL_CUSTOM_LIVE_ENABLED = 'true';
-    process.env.SYMBOL_CUSTOM_LIVE_EXECUTION_ENABLED = 'true';
+    process.env.TRADING_ENABLED = 'true';
     const { runtime, Position, tradeExecutor } = loadRuntime({
       symbolCustoms: [{
         _id: 'sc-ema50',
@@ -918,9 +892,8 @@ describe('symbolCustomLiveRuntimeService', () => {
     expect(tradeExecutor.executeTrade).not.toHaveBeenCalled();
   });
 
-  test('non-primary live records are ignored before candle fetch and execution', async () => {
-    process.env.SYMBOL_CUSTOM_LIVE_ENABLED = 'true';
-    process.env.SYMBOL_CUSTOM_LIVE_EXECUTION_ENABLED = 'true';
+  test('live records whose status is not validated/live_ready are ignored before candle fetch', async () => {
+    process.env.TRADING_ENABLED = 'true';
     const getCandlesFn = jest.fn(async () => ({ entry: [{ close: 2350 }] }));
     const { runtime, engine, tradeExecutor } = loadRuntime({
       symbolCustoms: [{
@@ -928,10 +901,8 @@ describe('symbolCustomLiveRuntimeService', () => {
         symbol: 'XAUUSD',
         symbolCustomName: EMA50_LOGIC,
         logicName: EMA50_LOGIC,
-        status: 'live_ready',
-        liveEnabled: true,
-        allowLive: true,
-        isPrimaryLive: false,
+        status: 'paper_testing',
+        runMode: 'live',
         parameters: { enabled: true },
       }],
     });
@@ -941,44 +912,39 @@ describe('symbolCustomLiveRuntimeService', () => {
     expect(result.ignored).toBe(1);
     expect(result.signals[0]).toEqual(expect.objectContaining({
       status: 'IGNORED',
-      reasonCode: runtime.SYMBOL_CUSTOM_LIVE_NOT_PRIMARY,
+      reasonCode: 'SYMBOL_CUSTOM_LIVE_STATUS_NOT_READY',
     }));
     expect(engine.analyzeSymbolCustom).not.toHaveBeenCalled();
     expect(getCandlesFn).not.toHaveBeenCalled();
     expect(tradeExecutor.executeTrade).not.toHaveBeenCalled();
   });
 
-  test('live runtime uses an explicit logic allow-list', async () => {
-    process.env.SYMBOL_CUSTOM_LIVE_ENABLED = 'true';
+  test('legacy records without runMode count as live only when all three old live flags are true', async () => {
+    process.env.TRADING_ENABLED = 'true';
+    const getCandlesFn = jest.fn(async () => ({ entry: [{ close: 2350 }] }));
     const { runtime, tradeExecutor } = loadRuntime({
       symbolCustoms: [{
-        _id: 'sc-other',
+        _id: 'sc-ema50',
         symbol: 'XAUUSD',
-        symbolCustomName: VOLUME_PROFILE_LOGIC,
-        logicName: VOLUME_PROFILE_LOGIC,
+        symbolCustomName: EMA50_LOGIC,
+        logicName: EMA50_LOGIC,
         status: 'live_ready',
         liveEnabled: true,
         allowLive: true,
-        isPrimaryLive: true,
-        parameters: { enabled: true },
+        isPrimaryLive: false,
       }],
     });
 
-    const result = await runtime.runLiveScan({
-      getCandlesFn: jest.fn(async () => ({ entry: [{ close: 2350 }] })),
-    });
-
-    expect(result.ignored).toBe(1);
-    expect(result.signals[0]).toEqual(expect.objectContaining({
-      reasonCode: runtime.SYMBOL_CUSTOM_LIVE_LOGIC_NOT_ALLOWED,
-    }));
+    const listed = await runtime.listActiveLiveSymbolCustoms();
+    expect(listed).toHaveLength(0);
+    await runtime.runLiveScan({ getCandlesFn });
+    expect(getCandlesFn).not.toHaveBeenCalled();
     expect(tradeExecutor.executeTrade).not.toHaveBeenCalled();
   });
 
-  test('live runtime allow-list can be extended from env', async () => {
-    process.env.SYMBOL_CUSTOM_LIVE_ENABLED = 'true';
-    process.env.SYMBOL_CUSTOM_LIVE_EXECUTION_ENABLED = 'true';
-    process.env.SYMBOL_CUSTOM_LIVE_ALLOWED_LOGICS = VOLUME_PROFILE_LOGIC;
+  test('live runtime has no logic allow-list: any live_ready runMode=live logic can trade', async () => {
+    process.env.TRADING_ENABLED = 'true';
+    process.env.SYMBOL_CUSTOM_LIVE_ALLOWED_LOGICS = EMA50_LOGIC;
     const { runtime, tradeExecutor } = loadRuntime({
       symbolCustoms: [{
         _id: 'sc-volume-profile',
@@ -986,9 +952,7 @@ describe('symbolCustomLiveRuntimeService', () => {
         symbolCustomName: VOLUME_PROFILE_LOGIC,
         logicName: VOLUME_PROFILE_LOGIC,
         status: 'live_ready',
-        liveEnabled: true,
-        allowLive: true,
-        isPrimaryLive: true,
+        runMode: 'live',
         parameters: { enabled: true },
       }],
     });
@@ -996,8 +960,9 @@ describe('symbolCustomLiveRuntimeService', () => {
     const result = await runtime.runLiveScan({
       getCandlesFn: jest.fn(async () => ({ entry: [{ close: 2350 }] })),
     });
+    delete process.env.SYMBOL_CUSTOM_LIVE_ALLOWED_LOGICS;
 
-    expect(runtime.getLiveAllowedLogics()).toEqual([VOLUME_PROFILE_LOGIC]);
+    expect(runtime.getLiveAllowedLogics).toBeUndefined();
     expect(result.submitted).toBe(1);
     expect(tradeExecutor.executeTrade).toHaveBeenCalledWith(expect.objectContaining({
       symbolCustomName: VOLUME_PROFILE_LOGIC,
@@ -1007,7 +972,6 @@ describe('symbolCustomLiveRuntimeService', () => {
   });
 
   test('allowed live records require a candle provider', async () => {
-    process.env.SYMBOL_CUSTOM_LIVE_ENABLED = 'true';
     const { runtime } = loadRuntime({
       symbolCustoms: [{
         _id: 'sc-ema50',

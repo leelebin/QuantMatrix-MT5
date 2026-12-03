@@ -7,7 +7,7 @@ jest.mock('../src/config/db', () => ({
   paperPositionsDb: { findOne: jest.fn(), find: jest.fn(), update: jest.fn(), remove: jest.fn() },
   tradeLogDb: { findOne: jest.fn(), update: jest.fn() },
 }));
-jest.mock('../src/services/strategyEngine', () => ({}));
+jest.mock('../src/services/strategyEngine', () => ({}), { virtual: true });
 jest.mock('../src/services/riskManager', () => ({ reconcileClosedTradeRisk: jest.fn(), recordLoss: jest.fn() }));
 jest.mock('../src/services/websocketService', () => ({ broadcast: jest.fn() }));
 jest.mock('../src/services/notificationHubService', () => ({}));
@@ -20,13 +20,13 @@ jest.mock('../src/services/economicCalendarService', () => ({}));
 jest.mock('../src/models/PaperTradingState', () => ({}));
 jest.mock('../src/models/ExecutionAudit', () => ({}));
 jest.mock('../src/models/RiskProfile', () => ({}));
-jest.mock('../src/models/Strategy', () => ({}));
+jest.mock('../src/models/Strategy', () => ({}), { virtual: true });
 jest.mock('../src/services/auditService', () => ({ orderClosed: jest.fn() }));
 jest.mock('../src/services/strategyDailyStopService', () => ({ recordTradeOutcome: jest.fn() }));
 jest.mock('../src/services/protectiveOrderService', () => ({}));
 jest.mock('../src/services/symbolCustomExecutionEligibilityService', () => ({ deriveExitCandleTime: jest.fn() }));
-jest.mock('../src/services/strategyInstanceService', () => ({}));
-jest.mock('../src/services/assignmentRuntimeService', () => ({}));
+jest.mock('../src/services/strategyInstanceService', () => ({}), { virtual: true });
+jest.mock('../src/services/assignmentRuntimeService', () => ({}), { virtual: true });
 jest.mock('../src/services/fileLogger', () => ({ install: jest.fn(), executionAudit: jest.fn() }));
 
 const paper = require('../src/services/paperTradingService');
@@ -290,3 +290,42 @@ test('stale external snapshots and pending writes preserve the first close obser
   expect(ledger.canonicalCloseObservedAt).toEqual(first);
 });
 jest.mock('../src/services/riskAccountingService', () => require('./helpers/riskAccountingRuntimeMock').createRuntimeMock());
+
+// 2026-12-03: paper entries store EXACT_ENTRY_DEALS; a broker-side close must
+// settle through the real risk journal instead of looping forever.
+test('paper EXACT_ENTRY_DEALS position closed at the broker settles through the real journal', async () => {
+  const s = await require('./helpers/riskAccountingIntegrationFixture').accountingIntegrationFixture('paper');
+  Object.assign(s.position, { fillVolumeSource: 'EXACT_ENTRY_DEALS', scope: 'paper', entryBindingVerified: true, status: 'OPEN' });
+  position = s.position;
+  tradeLogDb.findOne.mockImplementation((q) => s.sourceStore.findOne(q));
+  mockBroker.getPositionDealSummary.mockResolvedValue(s.summary);
+  const accounting = require('../src/services/riskAccountingService');
+  accounting.commitClosed.mockImplementationOnce((args) => s.service.commitClosed(args));
+  accounting.drain.mockImplementationOnce(() => s.service.drain());
+  expect(await paper._handlePaperClose(s.position)).toMatchObject({ success: true, brokerEvidenceVerified: true, profitLoss: -1.4 });
+  expect((await s.journalStore.findOne({})).revision).toBe(1);
+  expect((await s.sourceStore.findOne({})).status).toBe('CLOSED');
+  expect(paperPositionsDb.remove).toHaveBeenCalledTimes(1);
+});
+
+test('a close that cannot settle is marked pending and logged once per hour, not every sync', async () => {
+  const account = { login: 10101, server: 'Fixture-Demo', tradeMode: 0, currency: 'USD' };
+  const fields = require('../src/utils/tradeAccountIdentity').buildTradeAccountFields(account, { scope: 'paper' });
+  mockBroker.getAccountInfo.mockResolvedValue(account);
+  position = { ...position, ...fields, _id: 'paper-stuck', mt5PositionId: '124203943' };
+  mockBroker.getPositions.mockResolvedValue([]);
+  jest.spyOn(paper, '_handlePaperClose').mockRejectedValue(Object.assign(Error('fixture'), { code: 'BROKER_ENTRY_VOLUME_ANCHOR_UNAVAILABLE' }));
+  const errors = jest.spyOn(console, 'error').mockImplementation(() => {});
+  paper._closeReconLog = new Map();
+  for (let i = 0; i < 5; i += 1) await paper._syncPaperPositions({ broadcast: false });
+  const lines = errors.mock.calls.map((args) => args.join(' ')).filter((line) => line.includes('Close reconciliation pending'));
+  expect(lines).toHaveLength(1);
+  expect(lines[0]).toContain('BROKER_ENTRY_VOLUME_ANCHOR_UNAVAILABLE');
+  expect(lines[0]).toContain('#124203943');
+  expect(position).toMatchObject({ status: 'RECONCILIATION_PENDING', reconciliationCode: 'BROKER_ENTRY_VOLUME_ANCHOR_UNAVAILABLE' });
+  paper._closeReconLog.get('paper-stuck:BROKER_ENTRY_VOLUME_ANCHOR_UNAVAILABLE').lastAt -= 61 * 60 * 1000;
+  await paper._syncPaperPositions({ broadcast: false });
+  const after = errors.mock.calls.map((args) => args.join(' ')).filter((line) => line.includes('Close reconciliation pending'));
+  expect(after).toHaveLength(2);
+  expect(after[1]).toContain('repeated 4x');
+});

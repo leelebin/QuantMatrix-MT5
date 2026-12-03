@@ -85,46 +85,37 @@ describe('symbolCustomPaperRuntimeService', () => {
     jest.dontMock('../src/symbolCustom/registry');
   });
 
-  test('env SYMBOL_CUSTOM_PAPER_ENABLED=false keeps runtime stopped', () => {
+  test('SYMBOL_CUSTOM_PAPER_ENABLED is ignored: runtime always starts, runMode picks what it scans', () => {
     process.env.SYMBOL_CUSTOM_PAPER_ENABLED = 'false';
     const { runtime } = loadRuntime();
 
-    const result = runtime.start({ intervalMs: 1000 });
+    const result = runtime.start({ intervalMs: 1000000 });
 
     expect(result).toEqual(expect.objectContaining({
-      success: false,
-      enabled: false,
-      running: false,
+      success: true,
+      enabled: true,
+      running: true,
     }));
-    expect(runtime.isRunning()).toBe(false);
+    runtime.stop();
   });
 
-  test('SYMBOL_CUSTOM_PAPER_ENABLED=false makes runPaperScan return disabled without scanning', async () => {
+  test('runMode off and live decide paper scanning; paper env flag no longer matters', async () => {
     process.env.SYMBOL_CUSTOM_PAPER_ENABLED = 'false';
     const { runtime, SymbolCustom } = loadRuntime({
       symbolCustoms: [
-        {
-          _id: 'sc-paper',
-          symbol: 'USDJPY',
-          symbolCustomName: 'USDJPY_PAPER',
-          logicName: 'PLACEHOLDER_SYMBOL_CUSTOM',
-          paperEnabled: true,
-        },
+        { _id: 'sc-off', symbol: 'USDJPY', symbolCustomName: 'USDJPY_OFF', logicName: USDJPY_LOGIC, runMode: 'off' },
+        { _id: 'sc-live', symbol: 'USDJPY', symbolCustomName: 'USDJPY_LIVE', logicName: USDJPY_LOGIC, runMode: 'live' },
       ],
     });
 
-    const result = await runtime.runPaperScan({});
+    const result = await runtime.runPaperScan({
+      getCandlesFn: jest.fn(async () => ({ entry: [{ close: 147.5 }] })),
+    });
 
-    expect(result).toEqual(expect.objectContaining({
-      success: false,
-      enabled: false,
-      forced: false,
-      scanned: 0,
-      submitted: 0,
-      ignored: 0,
-      reasonCode: runtime.SYMBOL_CUSTOM_PAPER_RUNTIME_DISABLED,
-    }));
-    expect(SymbolCustom.findAll).not.toHaveBeenCalled();
+    expect(SymbolCustom.findAll).toHaveBeenCalled();
+    expect(result.enabled).toBe(true);
+    expect(result.activePaperCustoms).toBe(1);
+    expect(result.signals.map((signal) => signal.symbolCustomId)).toEqual(['sc-live']);
   });
 
   test('env SYMBOL_CUSTOM_PAPER_ENABLED=true allows runtime start and stop', () => {
@@ -160,7 +151,7 @@ describe('symbolCustomPaperRuntimeService', () => {
 
     const result = await runtime.runPaperScan({ force: true });
 
-    expect(SymbolCustom.findAll).toHaveBeenCalledWith({ paperEnabled: true });
+    expect(SymbolCustom.findAll).toHaveBeenCalledWith({});
     expect(result.scanned).toBe(0);
     expect(result.activePaperCustoms).toBe(0);
     expect(result.signalCount).toBe(0);
@@ -777,7 +768,7 @@ describe('symbolCustomPaperRuntimeService', () => {
     const status = runtime.getStatus();
 
     expect(status).toEqual(expect.objectContaining({
-      enabled: false,
+      enabled: true,
       running: false,
       lastScanAt: expect.any(Date),
       lastError: null,

@@ -6,24 +6,14 @@ const parityAuditService = require('./parityAuditService');
 const researchIdentityService = require('./researchIdentityService');
 const { getSymbolCustomLogic } = require('../symbolCustom/registry');
 const { getInstrument } = require('../config/instruments');
-const {
-  XAUUSD_EMA50_PULLBACK_TREND_V1,
-} = require('../symbolCustom/logics/XauusdEma50PullbackTrendV1');
-const {
-  XAUUSD_LIQUIDITY_PROBABILITY_SCALP_V1,
-} = require('../symbolCustom/logics/XauusdLiquidityProbabilityScalpV1');
+const symbolCustomRunMode = require('./symbolCustomRunMode');
 const {
   US30_PROBABILITY_RANGE_SCALPER_V1,
 } = require('../symbolCustom/logics/Us30ProbabilityRangeScalperV1');
 
-const SYMBOL_CUSTOM_LIVE_ENABLED_ENV = 'SYMBOL_CUSTOM_LIVE_ENABLED';
-const SYMBOL_CUSTOM_LIVE_EXECUTION_ENABLED_ENV = 'SYMBOL_CUSTOM_LIVE_EXECUTION_ENABLED';
-const SYMBOL_CUSTOM_LIVE_ALLOWED_LOGICS_ENV = 'SYMBOL_CUSTOM_LIVE_ALLOWED_LOGICS';
 const SYMBOL_CUSTOM_LIVE_RUNTIME_DISABLED = 'SYMBOL_CUSTOM_LIVE_RUNTIME_DISABLED';
 const SYMBOL_CUSTOM_LIVE_EXECUTION_DISABLED = 'SYMBOL_CUSTOM_LIVE_EXECUTION_DISABLED';
 const SYMBOL_CUSTOM_LIVE_SIGNAL_HANDLER_NOT_AVAILABLE = 'SYMBOL_CUSTOM_LIVE_SIGNAL_HANDLER_NOT_AVAILABLE';
-const SYMBOL_CUSTOM_LIVE_LOGIC_NOT_ALLOWED = 'SYMBOL_CUSTOM_LIVE_LOGIC_NOT_ALLOWED';
-const SYMBOL_CUSTOM_LIVE_NOT_PRIMARY = 'SYMBOL_CUSTOM_LIVE_NOT_PRIMARY';
 const SYMBOL_CUSTOM_CANDLE_PROVIDER_REQUIRED = 'SYMBOL_CUSTOM_CANDLE_PROVIDER_REQUIRED';
 const SYMBOL_CUSTOM_LIVE_DUPLICATE_SIGNAL = 'SYMBOL_CUSTOM_LIVE_DUPLICATE_SIGNAL';
 const SYMBOL_CUSTOM_LIVE_OPEN_POSITION_EXISTS = 'SYMBOL_CUSTOM_LIVE_OPEN_POSITION_EXISTS';
@@ -37,12 +27,6 @@ const SYMBOL_CUSTOM_LIVE_EXECUTION_OUTCOME_UNCERTAIN = 'SYMBOL_CUSTOM_LIVE_EXECU
 const DEFAULT_SCAN_INTERVAL_MS = 15 * 1000;
 const DEFAULT_MAX_PIPELINE_AGE_MS = 60 * 1000;
 const MAX_LAST_SIGNALS = 20;
-const DEFAULT_LIVE_ALLOWED_LOGICS = Object.freeze([
-  XAUUSD_EMA50_PULLBACK_TREND_V1,
-  XAUUSD_LIQUIDITY_PROBABILITY_SCALP_V1,
-  US30_PROBABILITY_RANGE_SCALPER_V1,
-]);
-const LIVE_ALLOWED_LOGICS = DEFAULT_LIVE_ALLOWED_LOGICS;
 
 let running = false;
 let timer = null;
@@ -58,29 +42,21 @@ let activeScanPromise = null;
 let activeScanId = null;
 let scanSequence = 0;
 
+// The live runtime always scans configs whose runMode is "live". Orders are
+// only sent while the operator has pressed Start Trading (TRADING_ENABLED),
+// and mt5Service still refuses real accounts unless ALLOW_LIVE_TRADING=true.
+// SYMBOL_CUSTOM_LIVE_ENABLED / _EXECUTION_ENABLED / _ALLOWED_LOGICS are ignored.
 function isEnabled() {
-  return process.env[SYMBOL_CUSTOM_LIVE_ENABLED_ENV] === 'true';
+  return true;
 }
 
 function isExecutionEnabled() {
-  return process.env[SYMBOL_CUSTOM_LIVE_EXECUTION_ENABLED_ENV] === 'true';
+  return process.env.TRADING_ENABLED === 'true';
 }
 
 function cloneValue(value) {
   if (value === undefined) return undefined;
   return JSON.parse(JSON.stringify(value));
-}
-
-function parseLiveAllowedLogics(value) {
-  return String(value || '')
-    .split(',')
-    .map((item) => item.trim())
-    .filter(Boolean);
-}
-
-function getLiveAllowedLogics() {
-  const configured = parseLiveAllowedLogics(process.env[SYMBOL_CUSTOM_LIVE_ALLOWED_LOGICS_ENV]);
-  return configured.length > 0 ? configured : [...DEFAULT_LIVE_ALLOWED_LOGICS];
 }
 
 function buildHttpError(message, statusCode, details = []) {
@@ -331,30 +307,10 @@ function buildIgnoredLiveSignal(symbolCustom = {}, reasonCode, reason) {
   );
 }
 
+// runMode "live" + a validated/live_ready status. One-live-per-symbol is
+// enforced when the config is saved (symbolCustomService).
 function getLiveRuntimeGate(symbolCustom = {}) {
-  const logicName = getLogicName(symbolCustom);
-  const readiness = symbolCustomEngine.evaluateSymbolCustomLiveReadiness(symbolCustom);
-  if (!readiness.allowed) {
-    return readiness;
-  }
-
-  if (!getLiveAllowedLogics().includes(logicName)) {
-    return {
-      allowed: false,
-      reasonCode: SYMBOL_CUSTOM_LIVE_LOGIC_NOT_ALLOWED,
-      reason: `SymbolCustom logic is not live-runtime allowed: ${logicName || 'UNKNOWN'}`,
-    };
-  }
-
-  if (symbolCustom.isPrimaryLive !== true) {
-    return {
-      allowed: false,
-      reasonCode: SYMBOL_CUSTOM_LIVE_NOT_PRIMARY,
-      reason: 'SymbolCustom live runtime requires isPrimaryLive=true',
-    };
-  }
-
-  return { allowed: true, reasonCode: null, reason: null };
+  return symbolCustomEngine.evaluateSymbolCustomLiveReadiness(symbolCustom);
 }
 
 function applyLiveRuntimeSafetyGate(symbolCustoms = []) {
@@ -1019,8 +975,8 @@ function assertCandleProviderAvailable(symbolCustoms, getCandlesFn) {
 }
 
 async function listActiveLiveSymbolCustoms() {
-  const symbolCustoms = await SymbolCustom.findAll({ liveEnabled: true });
-  return symbolCustoms.filter((symbolCustom) => symbolCustom.liveEnabled === true);
+  const symbolCustoms = await SymbolCustom.findAll({});
+  return symbolCustoms.filter((symbolCustom) => symbolCustomRunMode.runsLive(symbolCustom));
 }
 
 function resolveLatestIso(values = []) {
@@ -1265,7 +1221,6 @@ function stop() {
     success: true,
     enabled: isEnabled(),
     executionEnabled: isExecutionEnabled(),
-    allowedLogics: getLiveAllowedLogics(),
     running,
     scanInFlight: Boolean(activeScanPromise),
     activeScanId,
@@ -1294,14 +1249,9 @@ function getStatus() {
 }
 
 module.exports = {
-  SYMBOL_CUSTOM_LIVE_ENABLED_ENV,
-  SYMBOL_CUSTOM_LIVE_EXECUTION_ENABLED_ENV,
-  SYMBOL_CUSTOM_LIVE_ALLOWED_LOGICS_ENV,
   SYMBOL_CUSTOM_LIVE_RUNTIME_DISABLED,
   SYMBOL_CUSTOM_LIVE_EXECUTION_DISABLED,
   SYMBOL_CUSTOM_LIVE_SIGNAL_HANDLER_NOT_AVAILABLE,
-  SYMBOL_CUSTOM_LIVE_LOGIC_NOT_ALLOWED,
-  SYMBOL_CUSTOM_LIVE_NOT_PRIMARY,
   SYMBOL_CUSTOM_CANDLE_PROVIDER_REQUIRED,
   SYMBOL_CUSTOM_LIVE_DUPLICATE_SIGNAL,
   SYMBOL_CUSTOM_LIVE_OPEN_POSITION_EXISTS,
@@ -1314,9 +1264,6 @@ module.exports = {
   SYMBOL_CUSTOM_LIVE_EXECUTION_OUTCOME_UNCERTAIN,
   DEFAULT_MAX_PIPELINE_AGE_MS,
   DEFAULT_SCAN_INTERVAL_MS,
-  DEFAULT_LIVE_ALLOWED_LOGICS,
-  LIVE_ALLOWED_LOGICS,
-  getLiveAllowedLogics,
   isEnabled,
   isExecutionEnabled,
   runLiveScan,

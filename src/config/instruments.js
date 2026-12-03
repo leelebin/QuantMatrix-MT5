@@ -95,6 +95,8 @@ const instruments = {
   // ─── Forex Majors (Trend Following) ───
   EURUSD: {
     symbol: 'EURUSD',
+    // Elev8 symbol_info point (verified 2026-11-30); used to cost historical bar spreads.
+    point: 0.00001,
     category: INSTRUMENT_CATEGORIES.FOREX_MAJOR,
     strategyType: STRATEGY_TYPES.TREND_FOLLOWING,
     pipSize: 0.0001,
@@ -109,6 +111,8 @@ const instruments = {
   },
   GBPUSD: {
     symbol: 'GBPUSD',
+    // Elev8 symbol_info point (verified 2026-11-30); used to cost historical bar spreads.
+    point: 0.00001,
     category: INSTRUMENT_CATEGORIES.FOREX_MAJOR,
     strategyType: STRATEGY_TYPES.TREND_FOLLOWING,
     pipSize: 0.0001,
@@ -123,6 +127,8 @@ const instruments = {
   },
   USDJPY: {
     symbol: 'USDJPY',
+    // Elev8 symbol_info point (verified 2026-11-30); used to cost historical bar spreads.
+    point: 0.001,
     category: INSTRUMENT_CATEGORIES.FOREX_MAJOR,
     strategyType: STRATEGY_TYPES.TREND_FOLLOWING,
     pipSize: 0.01,
@@ -137,6 +143,8 @@ const instruments = {
   },
   AUDUSD: {
     symbol: 'AUDUSD',
+    // Elev8 symbol_info point (verified 2026-11-30); used to cost historical bar spreads.
+    point: 0.00001,
     category: INSTRUMENT_CATEGORIES.FOREX_MAJOR,
     strategyType: STRATEGY_TYPES.TREND_FOLLOWING,
     pipSize: 0.0001,
@@ -151,6 +159,8 @@ const instruments = {
   },
   USDCHF: {
     symbol: 'USDCHF',
+    // Elev8 symbol_info point (verified 2026-11-30); used to cost historical bar spreads.
+    point: 0.00001,
     category: INSTRUMENT_CATEGORIES.FOREX_MAJOR,
     strategyType: STRATEGY_TYPES.TREND_FOLLOWING,
     pipSize: 0.0001,
@@ -165,6 +175,8 @@ const instruments = {
   },
   USDCAD: {
     symbol: 'USDCAD',
+    // Elev8 symbol_info point (verified 2026-11-30); used to cost historical bar spreads.
+    point: 0.00001,
     category: INSTRUMENT_CATEGORIES.FOREX_MAJOR,
     strategyType: STRATEGY_TYPES.TREND_FOLLOWING,
     pipSize: 0.0001,
@@ -179,6 +191,8 @@ const instruments = {
   },
   NZDUSD: {
     symbol: 'NZDUSD',
+    // Elev8 symbol_info point (verified 2026-11-30); used to cost historical bar spreads.
+    point: 0.00001,
     category: INSTRUMENT_CATEGORIES.FOREX_MAJOR,
     strategyType: STRATEGY_TYPES.TREND_FOLLOWING,
     pipSize: 0.0001,
@@ -195,6 +209,8 @@ const instruments = {
   // ─── Forex Crosses (Mean Reversion) ───
   EURJPY: {
     symbol: 'EURJPY',
+    // Elev8 symbol_info point (verified 2026-11-30); used to cost historical bar spreads.
+    point: 0.001,
     category: INSTRUMENT_CATEGORIES.FOREX_CROSS,
     strategyType: STRATEGY_TYPES.MEAN_REVERSION,
     pipSize: 0.01,
@@ -208,6 +224,8 @@ const instruments = {
   },
   GBPJPY: {
     symbol: 'GBPJPY',
+    // Elev8 symbol_info point (verified 2026-11-30); used to cost historical bar spreads.
+    point: 0.001,
     category: INSTRUMENT_CATEGORIES.FOREX_CROSS,
     strategyType: STRATEGY_TYPES.MEAN_REVERSION,
     pipSize: 0.01,
@@ -249,6 +267,8 @@ const instruments = {
   // ─── Metals (Multi-Timeframe) ───
   XAUUSD: {
     symbol: 'XAUUSD',
+    // Elev8 symbol_info point (verified 2026-11-30); used to cost historical bar spreads.
+    point: 0.01,
     category: INSTRUMENT_CATEGORIES.METALS,
     strategyType: STRATEGY_TYPES.MULTI_TIMEFRAME,
     pipSize: 0.01,
@@ -264,6 +284,8 @@ const instruments = {
   },
   XAGUSD: {
     symbol: 'XAGUSD',
+    // Elev8 symbol_info point (verified 2026-11-30); used to cost historical bar spreads.
+    point: 0.001,
     category: INSTRUMENT_CATEGORIES.METALS,
     strategyType: STRATEGY_TYPES.MULTI_TIMEFRAME,
     pipSize: 0.001,
@@ -283,8 +305,9 @@ const instruments = {
     symbol: 'US30',
     category: INSTRUMENT_CATEGORIES.INDICES,
     strategyType: STRATEGY_TYPES.MOMENTUM,
-    // MT5 rates expose spread as broker points; US30 uses 0.01 price units per point.
-    point: 0.01,
+    // MT5 rates expose spread as broker points. Elev8 US30: digits 1, point 0.1
+    // (verified from symbol_info 2026-11-30; 0.01 was the old Pepperstone feed).
+    point: 0.1,
     // copy_rates OHLC is Bid-side for this CFD feed; BUY entry and SELL exits require Ask conversion.
     historicalPriceBasis: 'bid',
     pipSize: 0.01,
@@ -298,6 +321,8 @@ const instruments = {
   },
   SPX500: {
     symbol: 'SPX500',
+    // Elev8 symbol_info point (verified 2026-11-30); used to cost historical bar spreads.
+    point: 0.1,
     category: INSTRUMENT_CATEGORIES.INDICES,
     strategyType: STRATEGY_TYPES.MOMENTUM,
     pipSize: 0.01,
@@ -311,6 +336,8 @@ const instruments = {
   },
   NAS100: {
     symbol: 'NAS100',
+    // Elev8 symbol_info point (verified 2026-11-30); used to cost historical bar spreads.
+    point: 0.1,
     category: INSTRUMENT_CATEGORIES.INDICES,
     strategyType: STRATEGY_TYPES.MOMENTUM,
     pipSize: 0.01,
@@ -326,6 +353,8 @@ const instruments = {
   // ─── Energy (Breakout) ───
   XTIUSD: {
     symbol: 'XTIUSD',
+    // Elev8 symbol_info point (verified 2026-11-30); used to cost historical bar spreads.
+    point: 0.01,
     category: INSTRUMENT_CATEGORIES.ENERGY,
     strategyType: STRATEGY_TYPES.BREAKOUT,
     pipSize: 0.01,
@@ -339,6 +368,8 @@ const instruments = {
   },
   XBRUSD: {
     symbol: 'XBRUSD',
+    // Elev8 symbol_info point (verified 2026-11-30); used to cost historical bar spreads.
+    point: 0.01,
     category: INSTRUMENT_CATEGORIES.ENERGY,
     strategyType: STRATEGY_TYPES.BREAKOUT,
     pipSize: 0.01,
@@ -472,6 +503,13 @@ const instruments = {
     riskParams: { riskPercent: 0.008, slMultiplier: 2.5, tpMultiplier: 4 },
   },
 };
+
+// MT5 copy_rates OHLC is Bid-side for every symbol on this feed. The historical execution kernel
+// uses this to charge the spread on the Ask side (BUY entry, SELL exit) instead of half/half.
+// Backtest-only field: live/paper execution does not read it. (Verified vs Elev8 2026-11-30.)
+for (const instrument of Object.values(instruments)) {
+  if (!instrument.historicalPriceBasis) instrument.historicalPriceBasis = 'bid';
+}
 
 function getInstrumentsByCategory(category) {
   return Object.values(instruments).filter((i) => i.category === category);

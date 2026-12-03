@@ -1530,6 +1530,41 @@ class MT5Service {
     return await this._sendCommand('getSymbolInfo', { symbol });
   }
 
+  /**
+   * Round SL/TP to the broker's price grid (digits, and tick size when it is
+   * coarser) BEFORE risk sizing and preflight. The MT5 server stores stops on
+   * that grid, so an unrounded stop (e.g. 51357.30032579708) came back as
+   * 51357.3 and the exact post-fill protection check closed the new position
+   * as ENTRY_POSITION_PROTECTION_MISMATCH. Returns the inputs unchanged when
+   * the symbol grid cannot be read.
+   */
+  async normalizeProtectivePrices(symbol, stopLoss, takeProfit) {
+    const broker = this._resolveSymbol(symbol);
+    if (!this._priceGridCache) this._priceGridCache = new Map();
+    let grid = this._priceGridCache.get(broker);
+    if (!grid) {
+      let info = null;
+      try { info = await this.getSymbolInfo(broker); } catch (_) { info = null; }
+      const digits = Number(info?.digits);
+      const point = Number(info?.point);
+      const tick = Number(info?.tradeTickSize);
+      if (!Number.isInteger(digits) || digits < 0 || digits > 10) {
+        return { sl: stopLoss, tp: takeProfit, normalized: false };
+      }
+      const step = Number.isFinite(tick) && tick > 0 && Number.isFinite(point) && point > 0 && tick > point * 1.000001
+        ? tick : null;
+      grid = { digits, step };
+      this._priceGridCache.set(broker, grid);
+    }
+    const round = (value) => {
+      const number = Number(value);
+      if (!Number.isFinite(number) || number <= 0) return value;
+      const onStep = grid.step ? Math.round(number / grid.step) * grid.step : number;
+      return Number(onStep.toFixed(grid.digits));
+    };
+    return { sl: round(stopLoss), tp: round(takeProfit), normalized: true, digits: grid.digits, step: grid.step };
+  }
+
   async ensureSymbolResolved(symbol) {
     this._ensureConnected();
     const candidates = this.symbolResolver.getCandidates(symbol);

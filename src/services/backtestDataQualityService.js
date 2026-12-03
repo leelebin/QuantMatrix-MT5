@@ -147,6 +147,9 @@ function getUsIndexExceptionDates(year) {
     toDateKey(year, 11, 24),
     toDateKey(year, 11, 31),
   ]);
+  // NYSE/CME early close on July 3 when Independence Day falls Tue-Fri.
+  const independenceDayWeekday = new Date(Date.UTC(year, 6, 4)).getUTCDay();
+  if (independenceDayWeekday >= 2 && independenceDayWeekday <= 5) dates.add(toDateKey(year, 6, 3));
   [
     toDateKey(year, 0, 1),
     toDateKey(year, 5, 19),
@@ -331,7 +334,9 @@ function findDstShiftedSessionGap(range, observedSessionGaps, timeframeMs, timeS
 // range is recurring closure or variable buckets (e.g. the weekend).
 function classifyKnownMarketHolidayExternalRange(range, classification, symbol, timeframeMs, calendar) {
   const profile = resolveMarketCalendarProfile(symbol);
-  if (profile !== 'us_index_cfd') return null;
+  // Only symbols with a known market calendar profile (US index, precious
+  // metals and energy CFDs share the US exchange holiday list) qualify.
+  if (!profile) return null;
   if (!range || !classification || classification.truncated || !calendar) return null;
   if (!Number.isFinite(timeframeMs) || timeframeMs <= 0) return null;
   // Either an early close alone (requested end inside the holiday) or an

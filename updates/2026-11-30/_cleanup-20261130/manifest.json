@@ -1,0 +1,527 @@
+{
+ "modify": [
+  {
+   "path": "public/index.html",
+   "sha1": "7bae1e4cc8c0c0b3c8a26985da402c2d5805c26c"
+  },
+  {
+   "path": "src/controllers/backtestController.js",
+   "sha1": "30fddd8dada946e6ac5ff7567210e7fbeef9ac20"
+  },
+  {
+   "path": "src/controllers/tradingController.js",
+   "sha1": "596df9a8f0d933fb75340154a444104708bd5c99"
+  },
+  {
+   "path": "src/routes/backtestRoutes.js",
+   "sha1": "f0bca4b25c853f16b08961218227fd905ca9dbb5"
+  },
+  {
+   "path": "src/server.js",
+   "sha1": "e68e3f76f0e76fd949f6e0c1df09013026b733a5"
+  },
+  {
+   "path": "src/services/batchBacktestService.js",
+   "sha1": "1a1cebfe1e4b025b63d9e0f2569577840695f2c8"
+  },
+  {
+   "path": "src/services/missedSignalRecoveryService.js",
+   "sha1": "194ad76a7039f338ebe94975db783148664eeb25"
+  },
+  {
+   "path": "src/services/paperTradingService.js",
+   "sha1": "af8dbb627b46aa3cdb911a11bd687748f8ccb8aa"
+  },
+  {
+   "path": "src/services/positionMonitor.js",
+   "sha1": "45a326d54ce0fd22bebec1ecaf82994326b14894"
+  },
+  {
+   "path": "src/services/sharedPortfolioBacktest.js",
+   "sha1": "45b0a3305cb514b2736d69d318c6e98a1420496c"
+  },
+  {
+   "path": "src/services/tradeExecutor.js",
+   "sha1": "78977c2abf2ca62e7a222a7190bb017881decd98"
+  },
+  {
+   "path": "src/services/trailingStopService.js",
+   "sha1": "274886c1364c4b845ed6818d3422c3ba443725d7"
+  },
+  {
+   "path": "src/services/walkForwardResearchService.js",
+   "sha1": "17ebdb4fd86952536ea58d7135c1fe7f8ea7ddf5"
+  },
+  {
+   "path": "tests/batch-backtest-controller.test.js",
+   "sha1": "f64e770df2cea7a0e1106e101aa35759c46d0c21"
+  },
+  {
+   "path": "tests/batch-backtest-service.test.js",
+   "sha1": "8fe2ef57e42518930d853963b7eb9b576c202bf8"
+  },
+  {
+   "path": "tests/broker-valuation-research-routing.test.js",
+   "sha1": "026b4f1e9f40bc0aa0604ed520edd51811517217"
+  },
+  {
+   "path": "tests/missed-signal-recovery-service.test.js",
+   "sha1": "2f91c0ff973b145a1b9884274ea1293fcdd0eb33"
+  },
+  {
+   "path": "tests/paper-close-settlement.test.js",
+   "sha1": "c82af1900d9e1774e4cade061c1a692f54f9c994"
+  },
+  {
+   "path": "tests/paper-position-identity.test.js",
+   "sha1": "ceb78939feb106a1e596cfcf723172a13b770037"
+  },
+  {
+   "path": "tests/paper-trading-playbook-metadata.test.js",
+   "sha1": "9f1a1748850592ebbae81cc82663a3ca6db4cce9"
+  },
+  {
+   "path": "tests/paper-trading-status.test.js",
+   "sha1": "ca67524b50eb165fcb119d3bfcf1f66b3967db0c"
+  },
+  {
+   "path": "tests/paper-trailing-stop.test.js",
+   "sha1": "bc501f0834e3d98fabc554d1fe9d4f07b8d633df"
+  },
+  {
+   "path": "tests/position-monitor-invalidation.test.js",
+   "sha1": "0e5247690709e62396653806ee3089101de192e5"
+  },
+  {
+   "path": "tests/shared-portfolio-ruin.test.js",
+   "sha1": "4dc00c6f6c0f7729c7385a9ff5be13396b9378be"
+  },
+  {
+   "path": "tests/shared-portfolio-symbol-custom-parity.test.js",
+   "sha1": "89a9208f4d94faa0dabc3d305a5096a65e43f9e8"
+  },
+  {
+   "path": "tests/symbol-custom-backtest-queue-frontend-contract.test.js",
+   "sha1": "073a2681a67481bcb963fe8af5c3404969b315a1"
+  },
+  {
+   "path": "tests/symbol-custom-backtest-service.test.js",
+   "sha1": "4c237dd6338f8c2dba8c63e426e7b7e76346003f"
+  },
+  {
+   "path": "tests/symbol-custom-candidate-validation-service.test.js",
+   "sha1": "43a626affe42b56763af403cf9a67eaa1e1dcddb"
+  },
+  {
+   "path": "tests/symbol-custom-optimizer-service.test.js",
+   "sha1": "3bd093ab58e6b6af3b7247840f551499fb4bc34a"
+  },
+  {
+   "path": "tests/symbol-custom-preset-comparison-service.test.js",
+   "sha1": "7a339c075e977d6e24033624f71eff06d12ba528"
+  },
+  {
+   "path": "tests/symbol-custom-safety-audit-service.test.js",
+   "sha1": "c6f0e6cd533079166acdb1df8d4d476441ba925c"
+  },
+  {
+   "path": "tests/symbol-resolver.test.js",
+   "sha1": "05bbf97f802d62b357ebf93865e9e6c6c9b58fc0"
+  },
+  {
+   "path": "tests/telegram-command-router-service.test.js",
+   "sha1": "7637f0f05bf2e3f02d18b865bb1434fd445e41cf"
+  },
+  {
+   "path": "tests/telegram-update-receiver-service.test.js",
+   "sha1": "56d34349ae357eb5678f109bf22707aa3333b4cb"
+  },
+  {
+   "path": "tests/trade-executor-post-fill-protection.test.js",
+   "sha1": "4d73f30c1a2e368d3ec5273f116d1fe5273e901f"
+  },
+  {
+   "path": "tests/trading-controller.test.js",
+   "sha1": "54c5b49783cf2e63e7b56884104aa9ead572c962"
+  },
+  {
+   "path": "tests/trading-operator-authorization.test.js",
+   "sha1": "a9f9a6f6abbbdcb04fcb1f29155bb7bd56ddd941"
+  }
+ ],
+ "add": [
+  {
+   "path": "src/services/runtimeCadence.js"
+  }
+ ],
+ "delete": [
+  {
+   "path": "public/js/symbolPlaybookAnalyticsCsv.js",
+   "sha1": "3f7cc229e2288ac802be7a11cebf7aa8270c976e"
+  },
+  {
+   "path": "scripts/apply-nas100-breakout-paper-live.js",
+   "sha1": "7889d75480eed65a69cb7f9b3cec5eeb5b9fa4cb"
+  },
+  {
+   "path": "scripts/run-default-timeframe-edge-discovery.js",
+   "sha1": "5ef586a611620f7880f78ebecbc50692206a7697"
+  },
+  {
+   "path": "scripts/run-expanded-candidate-strict-validation.js",
+   "sha1": "73d1be439cf54beea85bf251d15aabeddd33e409"
+  },
+  {
+   "path": "scripts/run-fixed-parameter-holdout-validation.js",
+   "sha1": "f817c67741c7da89699b251307f97f50ae09af9e"
+  },
+  {
+   "path": "scripts/run-oos-walkforward-edge-validation.js",
+   "sha1": "beb0f3f3da86b9d8893e9755d3ae4e4248e32072"
+  },
+  {
+   "path": "scripts/run-optimizer-selection.js",
+   "sha1": "c9b3bceaea1376d7581028ab6641d1df37dd65c2"
+  },
+  {
+   "path": "scripts/run-walkforward-edge-selection.js",
+   "sha1": "79b5deb14e41f6de0f3f3f4452f25a6e63be193e"
+  },
+  {
+   "path": "scripts/validate-intrabar-be.js",
+   "sha1": "c9ea03d814603585c462b2b8a0bc8ba4d9660668"
+  },
+  {
+   "path": "src/config/defaultAssignments.js",
+   "sha1": "a5eaa5f38c22115dbdf1c86dd0d87c0cd56c6432"
+  },
+  {
+   "path": "src/config/strategyParameters.js",
+   "sha1": "7ffdb905c984b0d477e1350ad3f403d2a3985834"
+  },
+  {
+   "path": "src/config/symbolPlaybooks.js",
+   "sha1": "28d98b041553b443cd29c78e7a105846520f67a5"
+  },
+  {
+   "path": "src/controllers/optimizerController.js",
+   "sha1": "2bcd6bf6e142b6626c3407f8ce067c7e91a63b9f"
+  },
+  {
+   "path": "src/controllers/strategyController.js",
+   "sha1": "2a8ae97555d70b90db1e824995a900b210be306d"
+  },
+  {
+   "path": "src/controllers/strategyInstanceController.js",
+   "sha1": "e755e4d1720d694e9195f58c554311f52963a78d"
+  },
+  {
+   "path": "src/controllers/symbolPlaybookController.js",
+   "sha1": "a27ce6c3489ad04dc6622a30e06c88201e7de206"
+  },
+  {
+   "path": "src/models/Backtest.js",
+   "sha1": "3ac0f44f7379fb8a8abefe3ea05ae5e85f0cbb05"
+  },
+  {
+   "path": "src/models/OptimizerRun.js",
+   "sha1": "fb666749707ba222cedd47f2246fccebd7a61ad7"
+  },
+  {
+   "path": "src/models/Strategy.js",
+   "sha1": "ca1257292d0867103210bd74bf7efc29c74f7102"
+  },
+  {
+   "path": "src/models/StrategyInstance.js",
+   "sha1": "0e1f28a66ada10082a07fec97040757dfe310d50"
+  },
+  {
+   "path": "src/routes/optimizerRoutes.js",
+   "sha1": "f75c1c266408938189104dbd7a80207854ae9153"
+  },
+  {
+   "path": "src/routes/strategyInstanceRoutes.js",
+   "sha1": "16a9c602bfdf87ecd85c95e5e16e1b1c6398cbe0"
+  },
+  {
+   "path": "src/routes/strategyRoutes.js",
+   "sha1": "29f4501dd816594c2a8f23e4e00ec1030655da04"
+  },
+  {
+   "path": "src/routes/symbolPlaybookRoutes.js",
+   "sha1": "4b945547942da2b7e63476ec3b45573b17a7814b"
+  },
+  {
+   "path": "src/services/assignmentRuntimeService.js",
+   "sha1": "203fd44e7ac7d06379eb3b785afb17685cc756f6"
+  },
+  {
+   "path": "src/services/backtestChartService.js",
+   "sha1": "748f405d5469bd8a5b4796c030212d20721f5d9f"
+  },
+  {
+   "path": "src/services/backtestEngine.js",
+   "sha1": "37c17bfe9db765de3475df114b673ece6f8221d8"
+  },
+  {
+   "path": "src/services/coreBacktestExecutionPolicy.js",
+   "sha1": "53f3ca9ffd3f83f041947123babd98131781bcca"
+  },
+  {
+   "path": "src/services/coreBacktestManagementService.js",
+   "sha1": "e36ea4d4f9c65ec7bcff821dd973f2e539565b44"
+  },
+  {
+   "path": "src/services/entryRefinementAnalyzer.js",
+   "sha1": "6ae8bfe7fb9cbd449878f484e926c2e5723fe86b"
+  },
+  {
+   "path": "src/services/optimizerGrid.js",
+   "sha1": "aab2c3e9c1dc90f23a06e2ffcfe43f2650dadb83"
+  },
+  {
+   "path": "src/services/optimizerService.js",
+   "sha1": "75cc614b5e745062f054573b72b5fc77ad9c3361"
+  },
+  {
+   "path": "src/services/playbookRecommendationService.js",
+   "sha1": "6c40f167271a1e9a9d9188dad56fda4274bc06c7"
+  },
+  {
+   "path": "src/services/researchWorkerPoolService.js",
+   "sha1": "d0aa2b3feb415f4ccc6960a161085b1f7d7b2d52"
+  },
+  {
+   "path": "src/services/strategyEngine.js",
+   "sha1": "adba9b61ec35be19afa53d564d7fbd4e6e4d4e57"
+  },
+  {
+   "path": "src/services/strategyInstanceService.js",
+   "sha1": "db1425240caad1d2babb821b4f3599cb6ff16bc4"
+  },
+  {
+   "path": "src/services/strategyParametersLibraryService.js",
+   "sha1": "325cf8026433ecd94884c58da331b28eca0b18ad"
+  },
+  {
+   "path": "src/services/strategyRuntimeMatrixService.js",
+   "sha1": "5fea8f30e7ea0ad3338b6e6b5025c7c159550f74"
+  },
+  {
+   "path": "src/services/symbolPlaybookReportService.js",
+   "sha1": "3395a7bd40996f726ab714494955e95030917c00"
+  },
+  {
+   "path": "src/strategies/BaseStrategy.js",
+   "sha1": "833877a1cd9532d04b86aa32988836504c4fca9e"
+  },
+  {
+   "path": "src/strategies/BreakoutStrategy.js",
+   "sha1": "49785b3707f33ff4ecc0295e0fbe46a46b07e8b5"
+  },
+  {
+   "path": "src/strategies/MeanReversionStrategy.js",
+   "sha1": "81e43c05c46e81beb8b92f750a328aeaf6781030"
+  },
+  {
+   "path": "src/strategies/MomentumStrategy.js",
+   "sha1": "ef71855d0e827956aa883933f02120349ce983a5"
+  },
+  {
+   "path": "src/strategies/MultiTimeframeStrategy.js",
+   "sha1": "8f02ac8e8ce097d31de700e44f24842dc2a68ef5"
+  },
+  {
+   "path": "src/strategies/TrendFollowingStrategy.js",
+   "sha1": "e61440cebbddf27808bb4ef110c19c7f2b1a8bf9"
+  },
+  {
+   "path": "src/strategies/VolumeFlowHybridStrategy.js",
+   "sha1": "4003c2be59f3b228b7339d458cede6092b905d7b"
+  },
+  {
+   "path": "src/utils/optimizerCandidateValidation.js",
+   "sha1": "1a779b04d979dff8bb7291afa4caa2d41d1ffb8e"
+  },
+  {
+   "path": "src/utils/optimizerInputs.js",
+   "sha1": "164a0d3661bb46694109d22d69282af57c2a4119"
+  },
+  {
+   "path": "src/utils/optimizerRecommendations.js",
+   "sha1": "1151c4419b7d38e7deed229e67260647167f01b4"
+  },
+  {
+   "path": "src/workers/optimizerWorker.js",
+   "sha1": "aedc49a940a1185dbb3a3bc55777ccd61dddca41"
+  },
+  {
+   "path": "src/workers/researchSimulationWorker.js",
+   "sha1": "6611972ace7ea48b3d6dc3f40bceaf8ddca8680b"
+  },
+  {
+   "path": "tests/assignment-runtime-service.test.js",
+   "sha1": "e547ef5f39416ee818f3052895b5a961110562d5"
+  },
+  {
+   "path": "tests/backtest-controller.test.js",
+   "sha1": "74ad731d8812a892b00350d77a8a0a6a75df208a"
+  },
+  {
+   "path": "tests/backtest-engine-persistence.test.js",
+   "sha1": "9cf46f5224adfe90670da4e5dc99f0a8848d796d"
+  },
+  {
+   "path": "tests/backtest-equity-curve.test.js",
+   "sha1": "abc24250bf138a4e932883d1a688b90f6ebad135"
+  },
+  {
+   "path": "tests/backtest-exit-plan-alignment.test.js",
+   "sha1": "e1bb364c233e055a03cd92f4bde4fa739b805d42"
+  },
+  {
+   "path": "tests/backtest-integrity.test.js",
+   "sha1": "373dcbbaa0344565b6fc1f4269a769ca034ce5d7"
+  },
+  {
+   "path": "tests/backtest-robust-score.test.js",
+   "sha1": "e0aa53b118c6afd41b00fdedf6606d98ca3ab3db"
+  },
+  {
+   "path": "tests/backtest-system-integration.test.js",
+   "sha1": "e1d056eabf01d9c47510ab2239ef24859f263caf"
+  },
+  {
+   "path": "tests/core-backtest-execution-policy-parity.test.js",
+   "sha1": "f71acca35179b877214ad6f14a20e80815da3367"
+  },
+  {
+   "path": "tests/core-backtest-management.test.js",
+   "sha1": "196be9d69daeb3bd2fae338bfad4b4ea8a097955"
+  },
+  {
+   "path": "tests/entry-refinement-analyzer.test.js",
+   "sha1": "8be30fd7e7c9f3d8396c3691549da4ff7208d969"
+  },
+  {
+   "path": "tests/exit-plan.test.js",
+   "sha1": "26eedb08b3f063dabe8ec52329a08f53e1c885dc"
+  },
+  {
+   "path": "tests/lower-timeframe-entry.test.js",
+   "sha1": "a24efe2579482c6bf53525a006842a6124a11594"
+  },
+  {
+   "path": "tests/market-quality-filters.test.js",
+   "sha1": "d83454ed967e08f7d97bbee79be0da6551ddf8fd"
+  },
+  {
+   "path": "tests/news-blackout-integration.test.js",
+   "sha1": "61678a1ae519d5153c6737c42814896874317cc2"
+  },
+  {
+   "path": "tests/optimizer-consistency.test.js",
+   "sha1": "a3ec2d2e1fa0c5cf6a9698daa7b505257822d908"
+  },
+  {
+   "path": "tests/optimizer-controller.test.js",
+   "sha1": "a7bee7357e54a7199c87f626763469747858898c"
+  },
+  {
+   "path": "tests/optimizer-inputs.test.js",
+   "sha1": "2994e0bb6bd9f677a58d80fc3f5db9094791552f"
+  },
+  {
+   "path": "tests/optimizer-parallel-minimum-trades.test.js",
+   "sha1": "a7d843cfc19c69e6e4a23f05b6449f4e42d32b84"
+  },
+  {
+   "path": "tests/optimizer-recommendations.test.js",
+   "sha1": "9c44f6aec1191ea5fac902e87f3e3698f9beb382"
+  },
+  {
+   "path": "tests/optimizer-run.model.test.js",
+   "sha1": "119f51aeac53d7d4c6ed5735d1e9ad24231308f2"
+  },
+  {
+   "path": "tests/optimizer-selection-script-safety.test.js",
+   "sha1": "8b9fb9b2a5d5ad34be57496fc4b2dedc5ac9167b"
+  },
+  {
+   "path": "tests/playbook-recommendation-service.test.js",
+   "sha1": "c7f87132efb6d34d67c6a5d0ca108dce63b7cab3"
+  },
+  {
+   "path": "tests/research-worker-pool-service.test.js",
+   "sha1": "daf5e193205d94f3d44894a016fadc3f96eaa623"
+  },
+  {
+   "path": "tests/strategy-assignments-controller.test.js",
+   "sha1": "cafea9685ba7707c33033df2c251a4cf32b36b30"
+  },
+  {
+   "path": "tests/strategy-controller.test.js",
+   "sha1": "826d63313f2670498bcd26811c3615821f9f6421"
+  },
+  {
+   "path": "tests/strategy-engine-dedup-scope.test.js",
+   "sha1": "e230c1a849d6a5620ca69ed711057c2c5eccca37"
+  },
+  {
+   "path": "tests/strategy-engine-playbook-metadata.test.js",
+   "sha1": "86a92f55abae6ac783a7d1abfaaf8f1f7a16a697"
+  },
+  {
+   "path": "tests/strategy-instance-apply.test.js",
+   "sha1": "524b06197ca6aef71abcb31a292ce57ff4632e39"
+  },
+  {
+   "path": "tests/strategy-instance-controller.test.js",
+   "sha1": "3127409d050d0b9f70430fcccdc247c4e22ff8ab"
+  },
+  {
+   "path": "tests/strategy-instance-model.test.js",
+   "sha1": "b1e34c8cb884dfa223b6d4186e72593aaf650cf6"
+  },
+  {
+   "path": "tests/strategy-instance-service.test.js",
+   "sha1": "1528ce968f0a78daa6e3b0a1be524a042f0c9324"
+  },
+  {
+   "path": "tests/strategy-parameters-library.test.js",
+   "sha1": "df79de550cd3e14ee1bd7f8651ac62d19810cc68"
+  },
+  {
+   "path": "tests/strategy-parameters.test.js",
+   "sha1": "ef0111061d7117be149b0118ad04e6dc05abf995"
+  },
+  {
+   "path": "tests/strategy-runtime-matrix-service.test.js",
+   "sha1": "f0d55b61de3ae1c843cfbc9375e23bbfa8249613"
+  },
+  {
+   "path": "tests/symbol-playbook-analytics-csv.test.js",
+   "sha1": "72cf35035a6d746947673a116683c14e52c8e570"
+  },
+  {
+   "path": "tests/symbol-playbook-controller.test.js",
+   "sha1": "38c09a0373b3800266340053190738a0c86fe869"
+  },
+  {
+   "path": "tests/symbol-playbook-recommendations-controller.test.js",
+   "sha1": "89540d664295b320dc9f7c788fd68c6675b890a8"
+  },
+  {
+   "path": "tests/symbol-playbook-report-service.test.js",
+   "sha1": "cbef1c74fde54aa9533810d1f4a8230237be0b55"
+  },
+  {
+   "path": "tests/symbol-playbooks.test.js",
+   "sha1": "377cc436d06491c2df6feffae593b1dbd71f9395"
+  },
+  {
+   "path": "tests/volume-flow-hybrid.test.js",
+   "sha1": "b9dcb2e29cf69fc1615d98286c43cfd16f28f5cb"
+  }
+ ]
+}

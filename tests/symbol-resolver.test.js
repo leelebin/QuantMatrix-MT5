@@ -192,18 +192,3 @@ describe('instruments config — crypto basket', () => {
   });
 });
 
-describe('defaultAssignments — crypto inclusion', () => {
-  const { DEFAULT_STRATEGY_SYMBOL_ASSIGNMENTS } = require('../src/config/defaultAssignments');
-
-  test('Breakout and Momentum carry the crypto basket', () => {
-    expect(DEFAULT_STRATEGY_SYMBOL_ASSIGNMENTS.Breakout).toEqual(expect.arrayContaining(['BTCUSD', 'ETHUSD']));
-    expect(DEFAULT_STRATEGY_SYMBOL_ASSIGNMENTS.Momentum).toEqual(expect.arrayContaining(['LTCUSD', 'ADAUSD']));
-  });
-
-  test('MeanReversion does not carry any crypto symbol', () => {
-    const crypto = ['BTCUSD', 'ETHUSD', 'LTCUSD', 'XRPUSD', 'BCHUSD', 'SOLUSD', 'ADAUSD', 'DOGEUSD'];
-    for (const c of crypto) {
-      expect(DEFAULT_STRATEGY_SYMBOL_ASSIGNMENTS.MeanReversion).not.toContain(c);
-    }
-  });
-});

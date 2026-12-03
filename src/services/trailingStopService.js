@@ -16,18 +16,13 @@
  * breakevenService fallback lifts them into the exitPlan shape.
  */
 
-const { getInstrument, STRATEGY_TYPES } = require('../config/instruments');
-const { getStrategyExecutionConfig } = require('../config/strategyExecution');
+const { getInstrument } = require('../config/instruments');
 const breakevenService = require('./breakevenService');
 const { isAppliedPartialCloseResult } = require('./positionCloseCoordinator');
 const { detectNewStructureAnchor } = require('./symbolCustomBacktestManagementService');
-const indicatorService = require('./indicatorService');
-const strategyEngine = require('./strategyEngine');
-const { getStrategyInstance } = require('./strategyInstanceService');
 const {
   appendManagementEvent,
   createManagerAction,
-  normalizeHigherTfTrendSnapshot,
 } = require('../utils/positionExitState');
 const {
   createInitialPostBeCaptureState,
@@ -106,28 +101,6 @@ class TrailingStopService {
     return rawCandles.length > 1 ? rawCandles.slice(0, -1) : rawCandles;
   }
 
-  _buildHigherTfTrendSnapshot(candles, params = {}, timeframe = null) {
-    const closedCandles = this._getClosedCandles(candles);
-    if (closedCandles.length === 0) return null;
-
-    const closes = closedCandles.map((candle) => candle.close);
-    const emaPeriod = Number(params.ema_trend) || 200;
-    const emaSeries = indicatorService.ema(closes, emaPeriod);
-    const latestEma = emaSeries.length > 0 ? emaSeries[emaSeries.length - 1] : null;
-    const latestPrice = closedCandles[closedCandles.length - 1]?.close;
-
-    if (!Number.isFinite(latestEma) || !Number.isFinite(latestPrice)) {
-      return null;
-    }
-
-    return normalizeHigherTfTrendSnapshot({
-      trend: latestPrice > latestEma ? 'BULLISH' : 'BEARISH',
-      ema200: latestEma,
-      price: latestPrice,
-      timeframe,
-    });
-  }
-
   createPositionManagementHooks({
     getCandlesFn,
     updatePositionFn = null,
@@ -135,108 +108,12 @@ class TrailingStopService {
     partialCloseFn = null,
   } = {}) {
     const candleCache = new Map();
-    const indicatorCache = new Map();
-    const strategyInstanceCache = new Map();
-
-    const getStrategy = (name) => {
-      if (!name) return null;
-      const strategies = strategyEngine.strategies || {};
-      return strategies[name] || null;
-    };
-
-    const getCachedStrategyInstance = async (symbol, strategyName) => {
-      const cacheKey = `${symbol}:${strategyName}`;
-      if (!strategyInstanceCache.has(cacheKey)) {
-        strategyInstanceCache.set(cacheKey, getStrategyInstance(symbol, strategyName));
-      }
-      return strategyInstanceCache.get(cacheKey);
-    };
-
     const fetchCachedCandles = async (symbol, timeframe) => {
       const cacheKey = `${symbol}:${timeframe}`;
       if (!candleCache.has(cacheKey)) {
         candleCache.set(cacheKey, Promise.resolve(getCandlesFn(symbol, timeframe)));
       }
       return candleCache.get(cacheKey);
-    };
-
-    const buildIndicatorCacheKey = (symbol, timeframe, strategyName, strategyParams) => (
-      `${symbol}:${timeframe}:${strategyName}:${JSON.stringify(strategyParams || {})}`
-    );
-
-    const getLiveContext = async (position, evaluatorName = null) => {
-      if (!getCandlesFn) return null;
-
-      const strategyName = evaluatorName || position?.strategy;
-      if (!strategyName) return null;
-
-      const executionConfig = getStrategyExecutionConfig(position.symbol, strategyName);
-      if (!executionConfig) return null;
-
-      const strategyInstance = await getCachedStrategyInstance(position.symbol, strategyName);
-      const strategyParams = strategyInstance?.parameters || {};
-
-      const primaryCandles = await fetchCachedCandles(position.symbol, executionConfig.timeframe);
-      const closedCandles = this._getClosedCandles(primaryCandles);
-      if (closedCandles.length < 20) return null;
-
-      const indicatorCacheKey = buildIndicatorCacheKey(
-        position.symbol,
-        executionConfig.timeframe,
-        strategyName,
-        strategyParams
-      );
-
-      if (!indicatorCache.has(indicatorCacheKey)) {
-        indicatorCache.set(
-          indicatorCacheKey,
-          indicatorService.calculateForStrategy(strategyName, closedCandles, strategyParams)
-        );
-      }
-
-      const context = {
-        candles: closedCandles,
-        indicators: indicatorCache.get(indicatorCacheKey),
-        strategyParams,
-      };
-
-      if (executionConfig.higherTimeframe) {
-        const higherTfCandles = await fetchCachedCandles(position.symbol, executionConfig.higherTimeframe);
-        const closedHigherTfCandles = this._getClosedCandles(higherTfCandles);
-        if (closedHigherTfCandles.length > 0) {
-          context.higherTfCandles = closedHigherTfCandles;
-          if (strategyName === STRATEGY_TYPES.MULTI_TIMEFRAME) {
-            context.higherTfTrend = this._buildHigherTfTrendSnapshot(
-              higherTfCandles,
-              strategyParams,
-              executionConfig.higherTimeframe
-            );
-          }
-        }
-      }
-
-      if (executionConfig.entryTimeframe) {
-        const entryCandles = await fetchCachedCandles(position.symbol, executionConfig.entryTimeframe);
-        const closedEntryCandles = this._getClosedCandles(entryCandles);
-        if (closedEntryCandles.length > 0) {
-          const entryIndicatorCacheKey = buildIndicatorCacheKey(
-            position.symbol,
-            executionConfig.entryTimeframe,
-            strategyName,
-            strategyParams
-          );
-          if (!indicatorCache.has(entryIndicatorCacheKey)) {
-            indicatorCache.set(
-              entryIndicatorCacheKey,
-              indicatorService.calculateForStrategy(strategyName, closedEntryCandles, strategyParams)
-            );
-          }
-          context.entryCandles = closedEntryCandles;
-          context.entryIndicators = indicatorCache.get(entryIndicatorCacheKey);
-        }
-      }
-
-      return context;
     };
 
     const getRecentCandles = async (position) => {
@@ -246,9 +123,9 @@ class TrailingStopService {
       return this._getClosedCandles(candles);
     };
 
+    // getStrategy/getLiveContext (legacy classic-strategy adaptive exits) were
+    // removed with the classic strategies; SymbolCustom positions never matched.
     return {
-      getStrategy,
-      getLiveContext,
       getRecentCandles,
       closePositionFn,
       partialCloseFn,

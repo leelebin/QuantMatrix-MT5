@@ -1,6 +1,7 @@
 const SymbolCustom = require('../models/SymbolCustom');
 const parityAuditService = require('./parityAuditService');
 const { getSymbolCustomLogic } = require('../symbolCustom/registry');
+const symbolCustomRunMode = require('./symbolCustomRunMode');
 
 const SYMBOL_CUSTOM_LIVE_ANALYSIS_DISABLED = 'SYMBOL_CUSTOM_LIVE_ANALYSIS_DISABLED';
 const SYMBOL_CUSTOM_LIVE_NOT_SUPPORTED_IN_PHASE_2 = SYMBOL_CUSTOM_LIVE_ANALYSIS_DISABLED;
@@ -12,7 +13,7 @@ const SYMBOL_CUSTOM_LIVE_PARAMETERS_DISABLED = 'SYMBOL_CUSTOM_LIVE_PARAMETERS_DI
 const SYMBOL_CUSTOM_LOGIC_NOT_REGISTERED = 'SYMBOL_CUSTOM_LOGIC_NOT_REGISTERED';
 const SYMBOL_CUSTOM_CONTEXT_INVALID = 'SYMBOL_CUSTOM_CONTEXT_INVALID';
 const VALID_SCOPES = Object.freeze(['paper', 'backtest', 'live']);
-const LIVE_READY_STATUSES = Object.freeze(['validated', 'live_ready']);
+const { LIVE_READY_STATUSES } = symbolCustomRunMode;
 
 function cloneValue(value) {
   if (value === undefined) return undefined;
@@ -54,19 +55,13 @@ function getConfigObject(symbolCustom = {}, field) {
 }
 
 function evaluateSymbolCustomLiveReadiness(symbolCustom = {}) {
-  if (symbolCustom.liveEnabled !== true) {
+  // One switch: runMode must be "live". (Legacy records without runMode count
+  // as live only when liveEnabled, allowLive and isPrimaryLive were all true.)
+  if (!symbolCustomRunMode.runsLive(symbolCustom)) {
     return {
       allowed: false,
       reasonCode: SYMBOL_CUSTOM_LIVE_NOT_ENABLED,
-      reason: 'SymbolCustom live analysis requires liveEnabled=true',
-    };
-  }
-
-  if (symbolCustom.allowLive !== true) {
-    return {
-      allowed: false,
-      reasonCode: SYMBOL_CUSTOM_LIVE_NOT_ALLOWED,
-      reason: 'SymbolCustom live analysis requires allowLive=true',
+      reason: `SymbolCustom run mode is "${symbolCustomRunMode.getRunMode(symbolCustom)}", live requires "live"`,
     };
   }
 
@@ -76,14 +71,6 @@ function evaluateSymbolCustomLiveReadiness(symbolCustom = {}) {
       allowed: false,
       reasonCode: SYMBOL_CUSTOM_LIVE_STATUS_NOT_READY,
       reason: `SymbolCustom live analysis requires status ${LIVE_READY_STATUSES.join(' or ')}`,
-    };
-  }
-
-  if (symbolCustom.parameters && symbolCustom.parameters.enabled === false) {
-    return {
-      allowed: false,
-      reasonCode: SYMBOL_CUSTOM_LIVE_PARAMETERS_DISABLED,
-      reason: 'SymbolCustom live analysis requires parameters.enabled not false',
     };
   }
 
@@ -263,13 +250,17 @@ async function analyzeSymbolCustom(symbolCustom, getCandlesFn, options = {}) {
 
 async function analyzeAllPaperSymbolCustoms(getCandlesFn, options = {}) {
   const activePaperSymbolCustoms = Array.isArray(options.symbolCustoms)
-    ? options.symbolCustoms.filter((symbolCustom) => symbolCustom.paperEnabled === true)
+    ? options.symbolCustoms.filter((symbolCustom) => symbolCustomRunMode.runsPaper(symbolCustom))
     : await listActivePaperSymbolCustoms();
   const signals = [];
 
   for (const symbolCustom of activePaperSymbolCustoms) {
+    const extraContext = typeof options.resolveContext === 'function'
+      ? await options.resolveContext(symbolCustom)
+      : null;
     signals.push(await analyzeSymbolCustom(symbolCustom, getCandlesFn, {
       ...options,
+      ...(extraContext ? { context: { ...(options.context || {}), ...extraContext } } : {}),
       scope: 'paper',
     }));
   }
@@ -278,8 +269,8 @@ async function analyzeAllPaperSymbolCustoms(getCandlesFn, options = {}) {
 }
 
 async function listActivePaperSymbolCustoms() {
-  const symbolCustoms = await SymbolCustom.findAll({ paperEnabled: true });
-  return symbolCustoms.filter((symbolCustom) => symbolCustom.paperEnabled === true);
+  const symbolCustoms = await SymbolCustom.findAll({});
+  return symbolCustoms.filter((symbolCustom) => symbolCustomRunMode.runsPaper(symbolCustom));
 }
 
 module.exports = {

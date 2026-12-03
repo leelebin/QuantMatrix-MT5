@@ -41,6 +41,8 @@ function isAccountProjection(projection, scope, accountKey, currency, now) {
 
 const US30_PROBABILITY_RANGE_SCALPER_V1 = 'US30_PROBABILITY_RANGE_SCALPER_V1';
 
+const MIN_LOT_OPT_IN_LOGICS = new Set(['METALS_SQUEEZE_BREAKOUT_V1', 'INDEX_RSI2_PULLBACK_V1', 'RSI2_REVERSION_BOTH_V1', 'INDEX_OPEN_DRIVE_V1', 'MONDAY_GAP_FADE_V1', 'SQUEEZE_BREAKOUT_D1_V1']);
+
 class RiskManager {
   constructor() {
     this.stateByScope = new Map();
@@ -280,8 +282,16 @@ class RiskManager {
     return strategyNames.includes(US30_PROBABILITY_RANGE_SCALPER_V1);
   }
 
+  // Research 2026-11-30 logics may opt in to minimum-lot rounding per config
+  // (riskConfig.allowAggressiveMinLot), bounded by riskConfig.maxMinLotRiskPct.
+  _isMinLotOptInLogic(signal = {}) {
+    if (String(signal.source || '').trim().toLowerCase() !== 'symbolcustom') return false;
+    const logicName = String(signal.logicName || signal.metadata?.logicName || '').trim().toUpperCase();
+    return MIN_LOT_OPT_IN_LOGICS.has(logicName);
+  }
+
   _allowsScopedAggressiveMinLot(signal = {}) {
-    return this._isUs30ProbabilityRangeScalper(signal)
+    return (this._isUs30ProbabilityRangeScalper(signal) || this._isMinLotOptInLogic(signal))
       && signal.riskConfig?.allowAggressiveMinLot === true;
   }
 
@@ -1164,6 +1174,28 @@ class RiskManager {
         executionScoreDetails: executionScore.details,
         executionPolicy,
       };
+    }
+
+    const minLotRiskCapPct = Number(signal.riskConfig?.maxMinLotRiskPct);
+    if (sizing.overrideApplied && this._isMinLotOptInLogic(signal)
+      && Number.isFinite(minLotRiskCapPct) && minLotRiskCapPct > 0) {
+      const plannedRisk = Number(sizing.plannedRiskAmount);
+      const capAmount = Number(balance) * minLotRiskCapPct / 100;
+      if (!Number.isFinite(plannedRisk) || plannedRisk > capAmount) {
+        const reasonText = `Minimum-lot risk ${Number.isFinite(plannedRisk) ? plannedRisk.toFixed(2) : 'unknown'} exceeds cap ${capAmount.toFixed(2)} (${minLotRiskCapPct}% of balance)`;
+        emitReject('MIN_LOT_RISK_TOO_HIGH', reasonText, { plannedRiskAmount: plannedRisk, capAmount });
+        return {
+          allowed: false,
+          reason: reasonText,
+          reasonCode: 'MIN_LOT_RISK_TOO_HIGH',
+          lotSize: 0,
+          theoreticalLotSize: sizing.theoreticalLotSize,
+          effectiveRiskPercent: sizing.effectiveRiskPercent,
+          overrideApplied: true,
+          profileName: settings.profile?.name || null,
+          sizingMethod: sizing.sizingMethod,
+        };
+      }
     }
 
     const brokerRiskReceipt = brokerSizingContext

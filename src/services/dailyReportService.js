@@ -1,7 +1,7 @@
 /**
  * Daily Report Service
- * Generates scoped trading reports and sends them to Telegram via the
- * notification hub so long reports are safely chunked.
+ * Sends one Chinese Telegram report per MT5 server day (the same day boundary
+ * MT5 uses for its history), live and paper in separate sections.
  */
 
 const TradeLog = require('../models/TradeLog');
@@ -9,42 +9,41 @@ const PaperTradingState = require('../models/PaperTradingState');
 const notificationHubService = require('./notificationHubService');
 const { paperPositionsDb, positionsDb } = require('../config/db');
 const liveTradeArchiveService = require('./liveTradeArchiveService');
+const tgFormat = require('./telegramFormat');
 
-const DEFAULT_SCOPE = 'paper';
+const DEFAULT_SCOPE = 'all';
+const DEFAULT_REPORT_TIME = '23:55';
+const DAY_MS = 24 * 60 * 60 * 1000;
+const MAX_TRADE_LINES = 10;
 
 class DailyReportService {
   constructor() {
     this.schedulerInterval = null;
-    this.reportHour = 23;
-    this.reportMinute = 55;
+    this.reportTime = DEFAULT_REPORT_TIME;
     this.lastReportDate = null;
+    this.accountInfoFn = defaultLiveAccountInfo;
   }
 
+  // Fires once per MT5 day at DAILY_REPORT_MT5_TIME (MT5 server clock).
   start() {
-    const hour = parseInt(process.env.DAILY_REPORT_HOUR || '23', 10);
-    const minute = parseInt(process.env.DAILY_REPORT_MINUTE || '55', 10);
-    this.reportHour = hour;
-    this.reportMinute = minute;
+    if (this.schedulerInterval) return this.getStatus();
+    this.reportTime = getReportTime();
 
-    this.schedulerInterval = setInterval(async () => {
-      const now = new Date();
-      const todayStr = now.toISOString().split('T')[0];
-
-      if (
-        now.getHours() === this.reportHour
-        && now.getMinutes() === this.reportMinute
-        && this.lastReportDate !== todayStr
-      ) {
-        this.lastReportDate = todayStr;
-        try {
-          await this.generateAndSendReport(now);
-        } catch (err) {
-          console.error('[DailyReport] Error generating report:', err.message);
-        }
-      }
+    this.schedulerInterval = setInterval(() => {
+      this.tick().catch((err) => console.error('[DailyReport] Error generating report:', err.message));
     }, 60 * 1000);
+    if (typeof this.schedulerInterval.unref === 'function') this.schedulerInterval.unref();
 
-    console.log(`[DailyReport] Scheduler started (report at ${String(hour).padStart(2, '0')}:${String(minute).padStart(2, '0')})`);
+    console.log(`[DailyReport] Scheduler started (report at MT5 ${this.reportTime})`);
+    return this.getStatus();
+  }
+
+  async tick(now = new Date()) {
+    const hhmm = tgFormat.formatMt5Time(now).slice(6);
+    const today = tgFormat.formatMt5Date(now);
+    if (hhmm !== this.reportTime || this.lastReportDate === today) return null;
+    this.lastReportDate = today;
+    return await this.generateAndSendReport(now, { scheduled: true });
   }
 
   stop() {
@@ -52,23 +51,14 @@ class DailyReportService {
       clearInterval(this.schedulerInterval);
       this.schedulerInterval = null;
     }
-    console.log('[DailyReport] Scheduler stopped');
   }
 
   async generateAndSendReport(date = new Date(), options = {}) {
-    const reportDate = new Date(date);
-    reportDate.setHours(0, 0, 0, 0);
-    const dateStr = formatDateKey(reportDate);
-    const scope = normalizeReportScope(options.scope || process.env.DAILY_REPORT_SCOPE || DEFAULT_SCOPE);
-    const includeSymbolCustom = parseBoolean(
-      options.includeSymbolCustom ?? process.env.DAILY_REPORT_INCLUDE_SYMBOLCUSTOM,
-      true
-    );
-
-    console.log(`[DailyReport] Generating report for ${dateStr} (${scope})...`);
-
-    const data = await this._loadReportData(reportDate, { scope, includeSymbolCustom });
-    const report = this._buildReportMessage(dateStr, data, { scope, includeSymbolCustom });
+    const { dateStr, report, empty, scope } = await this._build(date, options);
+    if (options.scheduled && empty && isWeekendMt5Day(date)) {
+      console.log(`[DailyReport] ${dateStr} is a quiet weekend day; report skipped`);
+      return report;
+    }
 
     try {
       await notificationHubService.enqueueTelegram({
@@ -77,367 +67,228 @@ class DailyReportService {
         priority: 4,
         title: `Daily report ${dateStr}`,
         message: report,
-        dedupeKey: `daily_report:${scope}:${dateStr}`,
+        dedupeKey: options.scheduled ? `daily_report:${scope}:${dateStr}` : null,
         immediate: true,
       });
       console.log(`[DailyReport] Report sent for ${dateStr}`);
     } catch (err) {
       console.error(`[DailyReport] Failed to send report: ${err.message}`);
     }
-
     return report;
   }
 
   async generatePreview(date = new Date(), options = {}) {
-    const reportDate = new Date(date);
-    reportDate.setHours(0, 0, 0, 0);
-    const dateStr = formatDateKey(reportDate);
-    const scope = normalizeReportScope(options.scope || process.env.DAILY_REPORT_SCOPE || DEFAULT_SCOPE);
-    const includeSymbolCustom = parseBoolean(
-      options.includeSymbolCustom ?? process.env.DAILY_REPORT_INCLUDE_SYMBOLCUSTOM,
-      true
-    );
-    const data = await this._loadReportData(reportDate, { scope, includeSymbolCustom });
-    return this._buildReportMessage(dateStr, data, { scope, includeSymbolCustom });
+    return (await this._build(date, options)).report;
   }
 
-  async _loadReportData(reportDate, options = {}) {
-    const { start, end } = getDayRange(reportDate);
+  async _build(date, options = {}) {
+    const dayStart = tgFormat.getMt5DayStart(date);
+    const range = { start: dayStart, end: new Date(dayStart.getTime() + DAY_MS - 1) };
+    const dateStr = tgFormat.formatMt5Date(date);
+    const scope = normalizeReportScope(options.scope || process.env.DAILY_REPORT_SCOPE || DEFAULT_SCOPE);
+    const data = await this._loadReportData(range, { scope });
+    const report = this._buildReportMessage(dateStr, data, { scope });
+    const empty = Object.values(data).every((section) => (
+      section.closedTrades.length === 0 && section.openedCount === 0 && section.openPositions.length === 0
+    ));
+    return { dateStr, report, empty, scope };
+  }
+
+  async _loadReportData(range, options = {}) {
     const scopes = expandScopes(options.scope);
     const result = {};
 
-    if (scopes.includes('paper')) {
-      const baseline = await PaperTradingState.getBaseline();
-      const closedTrades = (await TradeLog.findClosedByDate(reportDate))
-        .filter((trade) => PaperTradingState.isRecordOnOrAfterBaseline(trade, baseline, 'closedAt'));
-      const todayTrades = await TradeLog.findToday();
-      const openedToday = todayTrades
-        .filter((trade) => isWithinDay(trade.openedAt, start, end))
-        .filter((trade) => PaperTradingState.isRecordOnOrAfterBaseline(trade, baseline, 'openedAt'));
-      const openPositions = await paperPositionsDb.find({});
-      const allTimeStats = await TradeLog.getStats(
-        PaperTradingState.applyBaselineToClosedTradeQuery({}, baseline)
-      );
-
-      result.paper = normalizeScopeData({
-        scope: 'paper',
-        closedTrades,
-        openedToday,
-        openPositions,
-        allTimeStats,
-        baseline,
-        includeSymbolCustom: options.includeSymbolCustom,
-      });
+    if (scopes.includes('live')) {
+      const [closedTrades, openedToday, openPositions, account] = await Promise.all([
+        liveTradeArchiveService.findTrades(
+          { status: 'CLOSED', closedAt: { $gte: range.start, $lte: range.end } },
+          { sort: { closedAt: 1 } }
+        ),
+        liveTradeArchiveService.findTrades({ openedAt: { $gte: range.start, $lte: range.end } }, {}),
+        positionsDb.find({}),
+        safeAsync(() => this.accountInfoFn(), null),
+      ]);
+      result.live = {
+        scope: 'live',
+        closedTrades: closedTrades || [],
+        openedCount: (openedToday || []).length,
+        openPositions: openPositions || [],
+        account,
+      };
     }
 
-    if (scopes.includes('live')) {
-      const closedTrades = await liveTradeArchiveService.findTrades(
-        { status: 'CLOSED', closedAt: { $gte: start, $lte: end } },
-        { sort: { closedAt: -1 } }
-      );
-      const openedToday = await liveTradeArchiveService.findTrades(
-        { openedAt: { $gte: start, $lte: end } },
-        { sort: { openedAt: -1 } }
-      );
-      const openPositions = await positionsDb.find({});
-      const allClosed = await liveTradeArchiveService.findTrades(
-        { status: 'CLOSED' },
-        { sort: { closedAt: -1 } }
-      );
-
-      result.live = normalizeScopeData({
-        scope: 'live',
+    if (scopes.includes('paper')) {
+      const baseline = await PaperTradingState.getBaseline();
+      const closedTrades = ((await TradeLog.findClosedBetween(range.start, range.end)) || [])
+        .filter((trade) => PaperTradingState.isRecordOnOrAfterBaseline(trade, baseline, 'closedAt'))
+        .sort((a, b) => new Date(a.closedAt) - new Date(b.closedAt));
+      const openedToday = ((await TradeLog.findByDateRange(range.start, range.end)) || [])
+        .filter((trade) => PaperTradingState.isRecordOnOrAfterBaseline(trade, baseline, 'openedAt'));
+      const openPositions = await paperPositionsDb.find({});
+      const cycleStats = await TradeLog.getStats(PaperTradingState.applyBaselineToClosedTradeQuery({}, baseline));
+      result.paper = {
+        scope: 'paper',
         closedTrades,
-        openedToday,
-        openPositions,
-        allTimeStats: buildStats(allClosed),
-        includeSymbolCustom: options.includeSymbolCustom,
-      });
+        openedCount: openedToday.length,
+        openPositions: openPositions || [],
+        cycleStats,
+        baseline,
+      };
     }
 
     return result;
   }
 
   _buildReportMessage(dateStr, data, options = {}) {
-    const lines = [];
-    const scopes = expandScopes(options.scope).filter((scope) => data[scope]);
-
-    lines.push(`<b>Trading Daily Report v2</b>`);
-    lines.push(`<b>Date:</b> ${escapeHtml(dateStr)}`);
-    lines.push(`<b>Scope:</b> ${escapeHtml(options.scope || DEFAULT_SCOPE)}`);
-    lines.push('');
-
-    for (const scope of scopes) {
-      appendScopeSection(lines, data[scope], { includeSymbolCustom: options.includeSymbolCustom });
+    const lines = [`\u{1F4CA} <b>每日报告 ${escapeHtml(dateStr)}</b> (MT5日)`];
+    for (const scope of expandScopes(options.scope)) {
+      if (data[scope]) appendScopeSection(lines, data[scope]);
     }
-
-    if (scopes.length === 0) {
-      lines.push('No report scope selected.');
-    }
-
     return lines.join('\n');
   }
 
   getStatus() {
     return {
       running: this.schedulerInterval !== null,
-      reportTime: `${String(this.reportHour).padStart(2, '0')}:${String(this.reportMinute).padStart(2, '0')}`,
+      reportTime: `MT5 ${this.reportTime}`,
+      timeZone: tgFormat.getBrokerTimeZone(),
       lastReportDate: this.lastReportDate,
       scope: normalizeReportScope(process.env.DAILY_REPORT_SCOPE || DEFAULT_SCOPE),
-      includeSymbolCustom: parseBoolean(process.env.DAILY_REPORT_INCLUDE_SYMBOLCUSTOM, true),
     };
   }
+
+  _setAccountInfoFnForTests(fn) {
+    this.accountInfoFn = fn || defaultLiveAccountInfo;
+  }
 }
 
-function appendScopeSection(lines, data, options = {}) {
-  const summary = data.summary;
-  lines.push(`<b>--- ${data.scope.toUpperCase()} Summary ---</b>`);
-  lines.push(`Closed: ${summary.closedCount} | Opened: ${summary.openedCount} | Open Positions: ${summary.openPositionCount}`);
-  lines.push(`Win Rate: ${formatPercent(summary.winRate)} | P/L: ${formatMoney(summary.profitLoss)} | Pips: ${formatSigned(summary.profitPips, 1)}`);
+function appendScopeSection(lines, section) {
+  const label = section.scope === 'live' ? '实盘' : '模拟';
+  const stats = buildStats(section.closedTrades);
   lines.push('');
+  lines.push(`<b>━ ${label}</b>${formatAccount(section.account)}`);
 
-  appendSourceBreakdown(lines, data.bySource, options);
-  appendBreakdown(lines, 'By Strategy', data.byStrategy);
-  appendBreakdown(lines, 'By Symbol', data.bySymbol);
-  appendTopTrades(lines, 'Top Winners', data.topWinners);
-  appendTopTrades(lines, 'Top Losers', data.topLosers);
-  appendOpenPositions(lines, data.openPositions);
-
-  const statsLabel = data.scope === 'paper'
-    ? `Current-Cycle ${data.scope.toUpperCase()}`
-    : `All-Time ${data.scope.toUpperCase()}`;
-  lines.push(`<b>${statsLabel}</b>`);
-  if (data.scope === 'paper' && data.baseline?.resetAt) {
-    lines.push(`Initial Balance: ${formatMoney(data.baseline.initialBalance)} | Since: ${escapeHtml(data.baseline.resetAt.toISOString())}`);
-  }
-  lines.push(`Trades: ${data.allTimeStats.totalTrades || 0} | WR: ${formatPercent(data.allTimeStats.winRate || 0)} | P/L: ${formatMoney(data.allTimeStats.totalProfit || 0)}`);
-  if (data.allTimeStats.profitFactor !== undefined) {
-    lines.push(`Profit Factor: ${data.allTimeStats.profitFactor}`);
-  }
-  lines.push('');
-}
-
-function appendSourceBreakdown(lines, bySource, options = {}) {
-  lines.push('<b>By Source</b>');
-  appendAggregateLine(lines, 'six_strategy', bySource.six_strategy);
-
-  if (options.includeSymbolCustom !== false && bySource.symbolCustom && bySource.symbolCustom.trades > 0) {
-    appendAggregateLine(lines, 'symbolCustom', bySource.symbolCustom);
-    if (bySource.symbolCustom.children.length > 0) {
-      lines.push('<b>SymbolCustom</b>');
-      for (const row of bySource.symbolCustom.children) {
-        lines.push(
-          `${escapeHtml(row.symbolCustomName)}`
-          + `${row.logicName ? ` | ${escapeHtml(row.logicName)}` : ''}`
-          + `${row.candidatePreset ? ` | ${escapeHtml(row.candidatePreset)}` : ''}`
-          + ` | Trades ${row.trades} | WR ${formatPercent(row.winRate)} | P/L ${formatMoney(row.profit)}`
-          + `${row.avgR !== null ? ` | avgR ${formatSigned(row.avgR, 2)}` : ''}`
-        );
+  if (stats.totalTrades === 0) {
+    lines.push(`今日平仓 0 笔 | 开仓 ${section.openedCount} 笔`);
+  } else {
+    lines.push(`今日平仓 ${stats.totalTrades} 笔 (胜 ${stats.wins} 负 ${stats.totalTrades - stats.wins}) | 开仓 ${section.openedCount} 笔`);
+    lines.push(`今日盈亏 <b>${tgFormat.formatMoney(stats.totalProfit)}</b> | 胜率 ${formatPercent(stats.winRate)}`);
+    const byStrategy = aggregateBy(section.closedTrades, (trade) => trade.symbolCustomName || trade.strategy || 'Unknown');
+    if (byStrategy.length > 1) {
+      for (const row of byStrategy.slice(0, 8)) {
+        lines.push(`· ${escapeHtml(row.key)}: ${row.trades}笔 ${tgFormat.formatMoney(row.profit)}`);
       }
     }
-  }
-  lines.push('');
-}
-
-function appendBreakdown(lines, title, rows) {
-  if (!rows.length) return;
-  lines.push(`<b>${escapeHtml(title)}</b>`);
-  rows.slice(0, 12).forEach((row) => appendAggregateLine(lines, row.key, row));
-  lines.push('');
-}
-
-function appendAggregateLine(lines, label, row = null) {
-  const data = row || createAggregate();
-  lines.push(
-    `${escapeHtml(label)}: ${data.trades} trades | WR ${formatPercent(data.winRate)} | P/L ${formatMoney(data.profit)}`
-    + `${data.avgR !== null ? ` | avgR ${formatSigned(data.avgR, 2)}` : ''}`
-  );
-}
-
-function appendTopTrades(lines, title, trades) {
-  if (!trades.length) return;
-  lines.push(`<b>${escapeHtml(title)}</b>`);
-  for (const trade of trades.slice(0, 5)) {
-    lines.push(
-      `${escapeHtml(trade.symbol || '-')}`
-      + ` ${escapeHtml(trade.type || trade.side || '-')}`
-      + ` | ${escapeHtml(trade.strategy || trade.symbolCustomName || '-')}`
-      + ` | P/L ${formatMoney(trade.profitLoss || 0)}`
-      + `${trade.realizedRMultiple !== undefined && trade.realizedRMultiple !== null ? ` | R ${formatSigned(trade.realizedRMultiple, 2)}` : ''}`
-      + ` | ${escapeHtml(trade.exitReason || '-')}`
-    );
-  }
-  lines.push('');
-}
-
-function appendOpenPositions(lines, positions) {
-  if (!positions.length) return;
-  lines.push('<b>Open Positions</b>');
-  for (const position of positions.slice(0, 20)) {
-    const source = getSourceKey(position, true);
-    const label = source === 'symbolCustom'
-      ? (position.symbolCustomName || position.strategy || 'SymbolCustom')
-      : (position.strategy || 'Unknown');
-    lines.push(
-      `${escapeHtml(position.scope.toUpperCase())} ${escapeHtml(position.symbol || '-')} ${escapeHtml(position.type || '-')}`
-      + ` | source ${escapeHtml(source)}`
-      + ` | ${escapeHtml(label)}`
-      + ` | Unrealized ${formatMoney(firstDefined(position.unrealizedPl, position.unrealizedProfit, position.profitLoss, 0))}`
-      + ` | SL ${formatValue(firstDefined(position.currentSl, position.stopLoss, position.sl))}`
-      + ` | TP ${formatValue(firstDefined(position.currentTp, position.takeProfit, position.tp))}`
-    );
-  }
-  lines.push('');
-}
-
-function normalizeScopeData({ scope, closedTrades, openedToday, openPositions, allTimeStats, baseline, includeSymbolCustom }) {
-  const normalizedClosed = closedTrades.map((trade) => ({ ...trade, scope }));
-  const normalizedOpened = openedToday.map((trade) => ({ ...trade, scope }));
-  const normalizedOpenPositions = openPositions.map((position) => ({ ...position, scope }));
-  const stats = buildStats(normalizedClosed);
-
-  return {
-    scope,
-    closedTrades: normalizedClosed,
-    openedToday: normalizedOpened,
-    openPositions: normalizedOpenPositions,
-    summary: {
-      closedCount: normalizedClosed.length,
-      openedCount: normalizedOpened.length,
-      openPositionCount: normalizedOpenPositions.length,
-      winRate: stats.winRate,
-      profitLoss: stats.totalProfit,
-      profitPips: stats.totalPips,
-    },
-    bySource: buildSourceBreakdown(normalizedClosed, includeSymbolCustom),
-    byStrategy: aggregateBy(normalizedClosed, (trade) => trade.strategy || 'Unknown'),
-    bySymbol: aggregateBy(normalizedClosed, (trade) => trade.symbol || 'Unknown'),
-    topWinners: normalizedClosed
-      .filter((trade) => Number(trade.profitLoss) > 0)
-      .sort((a, b) => Number(b.profitLoss || 0) - Number(a.profitLoss || 0)),
-    topLosers: normalizedClosed
-      .filter((trade) => Number(trade.profitLoss) < 0)
-      .sort((a, b) => Number(a.profitLoss || 0) - Number(b.profitLoss || 0)),
-    allTimeStats: allTimeStats || buildStats([]),
-    baseline: baseline || null,
-  };
-}
-
-function buildSourceBreakdown(trades, includeSymbolCustom) {
-  const sixStrategyTrades = trades.filter((trade) => getSourceKey(trade, includeSymbolCustom) === 'six_strategy');
-  const symbolCustomTrades = trades.filter((trade) => getSourceKey(trade, includeSymbolCustom) === 'symbolCustom');
-  const symbolCustomAggregate = createAggregateFromTrades(symbolCustomTrades);
-
-  symbolCustomAggregate.children = aggregateBy(
-    symbolCustomTrades,
-    (trade) => [
-      trade.symbolCustomName || trade.logicName || trade.strategy || 'SymbolCustom',
-      trade.logicName || '',
-      compactPreset(trade.candidatePreset) || '',
-    ].join('|'),
-    (row, trade) => {
-      row.symbolCustomName = trade.symbolCustomName || row.symbolCustomName || 'SymbolCustom';
-      row.logicName = trade.logicName || row.logicName || '';
-      row.candidatePreset = compactPreset(trade.candidatePreset) || row.candidatePreset || '';
+    for (const trade of section.closedTrades.slice(-MAX_TRADE_LINES)) {
+      lines.push(
+        `  ${tgFormat.formatMt5Time(trade.closedAt).slice(6)} ${escapeHtml(trade.symbol || '-')} ${escapeHtml(trade.type || trade.side || '-')}`
+        + ` ${tgFormat.formatMoney(trade.profitLoss || 0)}`
+        + `${trade.exitReason ? ` ${escapeHtml(tgFormat.exitReasonLabel(trade.exitReason))}` : ''}`
+      );
     }
-  );
+    if (section.closedTrades.length > MAX_TRADE_LINES) {
+      lines.push(`  ...另有 ${section.closedTrades.length - MAX_TRADE_LINES} 笔`);
+    }
+  }
 
-  return {
-    six_strategy: createAggregateFromTrades(sixStrategyTrades),
-    symbolCustom: symbolCustomAggregate,
-  };
+  if (section.openPositions.length) {
+    lines.push(`持仓 ${section.openPositions.length} 笔:`);
+    for (const position of section.openPositions.slice(0, 10)) {
+      const floating = firstDefined(position.unrealizedPl, position.unrealizedProfit, position.profitLoss);
+      lines.push(
+        `  ${escapeHtml(position.symbol || '-')} ${escapeHtml(position.type || '-')}`
+        + `${position.lotSize ? ` ${escapeHtml(position.lotSize)}手` : ''}`
+        + `${floating !== undefined ? ` 浮动 ${tgFormat.formatMoney(floating)}` : ''}`
+      );
+    }
+  } else {
+    lines.push('持仓 0 笔');
+  }
+
+  if (section.scope === 'paper' && section.cycleStats) {
+    const cycle = section.cycleStats;
+    lines.push(
+      `本轮累计 ${cycle.totalTrades || 0} 笔 | 胜率 ${formatPercent(cycle.winRate || 0)}`
+      + ` | 盈亏 ${tgFormat.formatMoney(cycle.totalProfit || 0)}`
+      + `${cycle.profitFactor !== undefined ? ` | PF ${escapeHtml(cycle.profitFactor)}` : ''}`
+    );
+  }
 }
 
-function aggregateBy(trades, getKey, decorate = null) {
+function formatAccount(account) {
+  if (!account) return '';
+  const parts = [];
+  if (account.login) parts.push(`#${escapeHtml(account.login)}`);
+  const equity = Number(account.equity);
+  if (Number.isFinite(equity)) parts.push(`净值 ${equity.toFixed(2)} ${escapeHtml(account.currency || '')}`.trim());
+  return parts.length ? ` ${parts.join(' ')}` : '';
+}
+
+async function defaultLiveAccountInfo() {
+  const mt5Module = require('./mt5Service');
+  const service = typeof mt5Module.getScopedService === 'function' ? mt5Module.getScopedService('live') : mt5Module;
+  if (!service || typeof service.getAccountInfo !== 'function') return null;
+  if (typeof service.isConnected === 'function' && !service.isConnected()) return null;
+  const info = await Promise.race([
+    service.getAccountInfo(),
+    new Promise((resolve) => {
+      const timer = setTimeout(() => resolve(null), 5000);
+      if (typeof timer.unref === 'function') timer.unref();
+    }),
+  ]);
+  if (!info) return null;
+  const source = info.accountInfo && typeof info.accountInfo === 'object' ? { ...info, ...info.accountInfo } : info;
+  return { login: source.login || null, equity: source.equity ?? source.balance ?? null, currency: source.currency || '' };
+}
+
+function aggregateBy(trades, getKey) {
   const map = new Map();
   for (const trade of trades) {
     const key = String(getKey(trade) || 'Unknown');
-    if (!map.has(key)) {
-      map.set(key, { key, ...createAggregate(), rSum: 0, rCount: 0 });
-    }
+    if (!map.has(key)) map.set(key, { key, trades: 0, profit: 0 });
     const row = map.get(key);
-    addTradeToAggregate(row, trade);
-    if (decorate) decorate(row, trade);
+    row.trades += 1;
+    row.profit += Number(trade.profitLoss || 0);
   }
-
-  return Array.from(map.values())
-    .map(finalizeAggregate)
-    .sort((a, b) => Math.abs(b.profit) - Math.abs(a.profit));
+  return Array.from(map.values()).sort((a, b) => Math.abs(b.profit) - Math.abs(a.profit));
 }
 
-function createAggregateFromTrades(trades) {
-  const aggregate = createAggregate();
-  for (const trade of trades) addTradeToAggregate(aggregate, trade);
-  return finalizeAggregate(aggregate);
-}
-
-function createAggregate() {
-  return {
-    trades: 0,
-    wins: 0,
-    profit: 0,
-    pips: 0,
-    rSum: 0,
-    rCount: 0,
-    winRate: 0,
-    avgR: null,
-  };
-}
-
-function addTradeToAggregate(aggregate, trade) {
-  aggregate.trades += 1;
-  if (Number(trade.profitLoss || 0) > 0) aggregate.wins += 1;
-  aggregate.profit += Number(trade.profitLoss || 0);
-  aggregate.pips += Number(trade.profitPips || 0);
-  const realizedR = Number(trade.realizedRMultiple);
-  if (Number.isFinite(realizedR)) {
-    aggregate.rSum += realizedR;
-    aggregate.rCount += 1;
+function buildStats(trades = []) {
+  let wins = 0;
+  let totalProfit = 0;
+  let grossProfit = 0;
+  let grossLoss = 0;
+  for (const trade of trades) {
+    const pnl = Number(trade.profitLoss || 0);
+    totalProfit += pnl;
+    if (pnl > 0) {
+      wins += 1;
+      grossProfit += pnl;
+    } else {
+      grossLoss += Math.abs(pnl);
+    }
   }
-}
-
-function finalizeAggregate(aggregate) {
   return {
-    ...aggregate,
-    profit: round(aggregate.profit, 2),
-    pips: round(aggregate.pips, 1),
-    winRate: aggregate.trades > 0 ? aggregate.wins / aggregate.trades : 0,
-    avgR: aggregate.rCount > 0 ? round(aggregate.rSum / aggregate.rCount, 2) : null,
-  };
-}
-
-function buildStats(trades) {
-  const aggregate = createAggregateFromTrades(trades || []);
-  const grossProfit = (trades || [])
-    .filter((trade) => Number(trade.profitLoss || 0) > 0)
-    .reduce((sum, trade) => sum + Number(trade.profitLoss || 0), 0);
-  const grossLoss = Math.abs((trades || [])
-    .filter((trade) => Number(trade.profitLoss || 0) <= 0)
-    .reduce((sum, trade) => sum + Number(trade.profitLoss || 0), 0));
-
-  return {
-    totalTrades: aggregate.trades,
-    winRate: aggregate.winRate,
-    totalProfit: aggregate.profit,
-    totalPips: aggregate.pips,
+    totalTrades: trades.length,
+    wins,
+    winRate: trades.length ? wins / trades.length : 0,
+    totalProfit: round(totalProfit, 2),
     profitFactor: grossLoss > 0 ? round(grossProfit / grossLoss, 2) : grossProfit > 0 ? Infinity : 0,
   };
 }
 
-function getSourceKey(record = {}, includeSymbolCustom = true) {
-  const source = String(record.source || '').trim();
-  if (
-    includeSymbolCustom !== false
-    && (
-      source === 'symbolCustom'
-      || record.symbolCustomName
-      || record.logicName
-      || record.candidatePreset
-    )
-  ) {
-    return 'symbolCustom';
+function isWeekendMt5Day(date) {
+  const day = new Date(`${tgFormat.formatMt5Date(date)}T00:00:00Z`).getUTCDay();
+  return day === 0 || day === 6;
+}
+
+function getReportTime() {
+  const raw = String(process.env.DAILY_REPORT_MT5_TIME || '').trim();
+  const match = raw.match(/^(\d{1,2}):(\d{2})$/);
+  if (match && Number(match[1]) < 24 && Number(match[2]) < 60) {
+    return `${match[1].padStart(2, '0')}:${match[2]}`;
   }
-  return 'six_strategy';
+  return DEFAULT_REPORT_TIME;
 }
 
 function normalizeReportScope(value) {
@@ -450,70 +301,23 @@ function expandScopes(scope) {
   return normalized === 'all' ? ['live', 'paper'] : [normalized];
 }
 
-function getDayRange(date) {
-  const start = new Date(date);
-  start.setHours(0, 0, 0, 0);
-  const end = new Date(date);
-  end.setHours(23, 59, 59, 999);
-  return { start, end };
-}
-
-function formatDateKey(date) {
-  const value = date instanceof Date ? date : new Date(date);
-  return [
-    value.getFullYear(),
-    String(value.getMonth() + 1).padStart(2, '0'),
-    String(value.getDate()).padStart(2, '0'),
-  ].join('-');
-}
-
-function isWithinDay(value, start, end) {
-  const date = value instanceof Date ? value : new Date(value);
-  if (Number.isNaN(date.getTime())) return false;
-  return date >= start && date <= end;
-}
-
-function parseBoolean(value, fallback = false) {
-  if (value === undefined || value === null || value === '') return fallback;
-  if (typeof value === 'boolean') return value;
-  const normalized = String(value).trim().toLowerCase();
-  if (['1', 'true', 'yes', 'on'].includes(normalized)) return true;
-  if (['0', 'false', 'no', 'off'].includes(normalized)) return false;
-  return fallback;
+async function safeAsync(fn, fallback) {
+  try {
+    return await fn();
+  } catch (_) {
+    return fallback;
+  }
 }
 
 function firstDefined(...values) {
   return values.find((value) => value !== undefined && value !== null && value !== '');
 }
 
-function compactPreset(value) {
-  if (value === undefined || value === null || value === '') return '';
-  if (typeof value === 'object') return value.name || value.id || value.key || JSON.stringify(value).slice(0, 80);
-  return String(value);
-}
-
 function formatPercent(value) {
   const numeric = Number(value);
-  if (!Number.isFinite(numeric)) return '0.0%';
+  if (!Number.isFinite(numeric)) return '0%';
   const percent = Math.abs(numeric) <= 1 ? numeric * 100 : numeric;
-  return `${percent.toFixed(1)}%`;
-}
-
-function formatMoney(value) {
-  const numeric = Number(value || 0);
-  return `${numeric >= 0 ? '+' : ''}${numeric.toFixed(2)} USD`;
-}
-
-function formatSigned(value, digits = 2) {
-  const numeric = Number(value || 0);
-  return `${numeric >= 0 ? '+' : ''}${numeric.toFixed(digits)}`;
-}
-
-function formatValue(value) {
-  if (value === undefined || value === null || value === '') return '-';
-  const numeric = Number(value);
-  if (!Number.isFinite(numeric)) return escapeHtml(value);
-  return String(numeric);
+  return `${percent.toFixed(0)}%`;
 }
 
 function round(value, digits) {
@@ -522,7 +326,7 @@ function round(value, digits) {
 }
 
 function escapeHtml(value) {
-  return notificationHubService._internals.escapeHtml(value);
+  return tgFormat.escapeHtml(value);
 }
 
 const dailyReportService = new DailyReportService();
@@ -530,8 +334,7 @@ const dailyReportService = new DailyReportService();
 module.exports = dailyReportService;
 module.exports._internals = {
   buildStats,
-  formatDateKey,
-  getSourceKey,
+  getReportTime,
+  isWeekendMt5Day,
   normalizeReportScope,
-  parseBoolean,
 };

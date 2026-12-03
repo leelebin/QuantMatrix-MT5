@@ -61,8 +61,8 @@ function loadService({ symbolCustoms = [], optimizerRuns = [] } = {}) {
     symbolCustomsDb,
     symbolCustomOptimizerRunsDb,
   }));
-  jest.doMock('../src/services/optimizerService', () => optimizerService);
-  jest.doMock('../src/services/backtestEngine', () => backtestEngine);
+  jest.doMock('../src/services/optimizerService', () => optimizerService, { virtual: true });
+  jest.doMock('../src/services/backtestEngine', () => backtestEngine, { virtual: true });
 
   return {
     service: require('../src/services/symbolCustomOptimizerService'),

@@ -1,0 +1,500 @@
+{
+ "modify": [
+  {
+   "path": "src/config/defaultSymbolCustoms.js",
+   "sha1": "8bbf05d1b8cd446d94e01c107609278f14c91ccb"
+  },
+  {
+   "path": "src/services/symbolCustomLivePromotionService.js",
+   "sha1": "14d6b49f22e60d2f8e71b71277da1b834ad04441"
+  },
+  {
+   "path": "src/services/symbolCustomSafetyAuditService.js",
+   "sha1": "b0daabeee904bf6130052d7db2ae144c4d6e059c"
+  },
+  {
+   "path": "src/services/telegramCommandRouterService.js",
+   "sha1": "492c9d039e8b77ae3f86413a638fc7d141c31519"
+  },
+  {
+   "path": "src/symbolCustom/registry.js",
+   "sha1": "d621790dac4bfa9be1d6a4320e30817d102415af"
+  },
+  {
+   "path": "tests/nas100-trend-pullback-continuation-symbol-custom.test.js",
+   "sha1": "095ae7da1eba4650be2d738a0f53715c6614084d"
+  },
+  {
+   "path": "tests/symbol-custom-backtest-runner-service.test.js",
+   "sha1": "c63f99c52a420ed3863503eccd8fc34a11aa2368"
+  },
+  {
+   "path": "tests/symbol-custom-backtest-service.test.js",
+   "sha1": "67df3b96613ef3ce30314a9ee74f9adeacf6c9be"
+  },
+  {
+   "path": "tests/symbol-custom-candidate-validation-service.test.js",
+   "sha1": "73521cf8f5e6ef1cabae73b673a9514e1a65feff"
+  },
+  {
+   "path": "tests/symbol-custom-frontend-backtest-contract.test.js",
+   "sha1": "67fcd1670d3411a1afd1b82cfed47b684dbc7a1e"
+  },
+  {
+   "path": "tests/symbol-custom-live-promotion-service.test.js",
+   "sha1": "80bc5f98e1804d0ab80ababfaea69dffff9be85d"
+  },
+  {
+   "path": "tests/symbol-custom-registry.test.js",
+   "sha1": "e36269dfa53f2a951e5349094dbb183c7192f776"
+  },
+  {
+   "path": "tests/symbol-custom-rejected-research-visibility.test.js",
+   "sha1": "68700930ee7e0462e3b3fd7b976b94d5be56f019"
+  },
+  {
+   "path": "tests/symbol-custom-safety-audit-service.test.js",
+   "sha1": "4ff2084bc9d9dcce289ce5ba40c816fb41ac395f"
+  },
+  {
+   "path": "tests/symbol-custom-seed-service.test.js",
+   "sha1": "5750a158bb4f72a9d64979de913a67c244ef9d76"
+  },
+  {
+   "path": "tests/telegram-command-router-service.test.js",
+   "sha1": "aad2a387d5f93c8f9ea458298dcf8b4e57b7be6f"
+  }
+ ],
+ "move": [
+  {
+   "from": "scripts/diagnose-xauusd-prior-day-compression-breakout-v1.js",
+   "to": "archive/strategies-20261130/scripts/diagnose-xauusd-prior-day-compression-breakout-v1.js",
+   "sha1": "3f943deaf13afee6f16e97780e915e4a17bce19d"
+  },
+  {
+   "from": "scripts/diagnose-xauusd-probability-range-scalper-v1-two-window.js",
+   "to": "archive/strategies-20261130/scripts/diagnose-xauusd-probability-range-scalper-v1-two-window.js",
+   "sha1": "c71d6642f208c27f52b912b541bf1bb9ab2b0f2a"
+  },
+  {
+   "from": "scripts/finalize-xauusd-probability-range-scalper-v1-two-window.js",
+   "to": "archive/strategies-20261130/scripts/finalize-xauusd-probability-range-scalper-v1-two-window.js",
+   "sha1": "67768c026d3a9e2847a2504b9de7131ef836f8ef"
+  },
+  {
+   "from": "scripts/finalize-xauusd-probability-range-scalper-v1.js",
+   "to": "archive/strategies-20261130/scripts/finalize-xauusd-probability-range-scalper-v1.js",
+   "sha1": "8853c54df37c2bb9e1afb3d7dd7041942e359c57"
+  },
+  {
+   "from": "scripts/optimize-nas100-index-opening-range-momentum-v3-mt5-spread.js",
+   "to": "archive/strategies-20261130/scripts/optimize-nas100-index-opening-range-momentum-v3-mt5-spread.js",
+   "sha1": "be2d70e880d2ccc60582a6eace7944db7d519683"
+  },
+  {
+   "from": "scripts/optimize-nas100-index-opening-range-momentum-v3.js",
+   "to": "archive/strategies-20261130/scripts/optimize-nas100-index-opening-range-momentum-v3.js",
+   "sha1": "7b6f046008b5e37779462f7333afc8500658c9c8"
+  },
+  {
+   "from": "scripts/optimize-xauusd-liquidity-probability-scalp-v1.js",
+   "to": "archive/strategies-20261130/scripts/optimize-xauusd-liquidity-probability-scalp-v1.js",
+   "sha1": "95ee8dc3a4af15b29a96decaf5ab24d6bba8ac05"
+  },
+  {
+   "from": "scripts/reaudit-xauusd-ema50-paper-history-20261017.js",
+   "to": "archive/strategies-20261130/scripts/reaudit-xauusd-ema50-paper-history-20261017.js",
+   "sha1": "b4ed6f67c80087465c64a9dd501db1e23b5c2a7f"
+  },
+  {
+   "from": "scripts/replay-xauusd-probability-range-scalper-v1-two-window-candidates.js",
+   "to": "archive/strategies-20261130/scripts/replay-xauusd-probability-range-scalper-v1-two-window-candidates.js",
+   "sha1": "d961d3264891a06aa0cee474610ebadf78347e7d"
+  },
+  {
+   "from": "scripts/research-xauusd-asia-reopen-gap-continuation-v1.js",
+   "to": "archive/strategies-20261130/scripts/research-xauusd-asia-reopen-gap-continuation-v1.js",
+   "sha1": "5fbeaa447bdc6681fbf166ca853d0d745dd52f5a"
+  },
+  {
+   "from": "scripts/research-xauusd-balanced-session-vwap-reversion-v1.js",
+   "to": "archive/strategies-20261130/scripts/research-xauusd-balanced-session-vwap-reversion-v1.js",
+   "sha1": "91383843598ab18b1b2b679631554af4ad7591fc"
+  },
+  {
+   "from": "scripts/research-xauusd-m15-donchian-trend-breakout-v1.js",
+   "to": "archive/strategies-20261130/scripts/research-xauusd-m15-donchian-trend-breakout-v1.js",
+   "sha1": "880d85f52ab88f4e0068c66d4167b9a074294a37"
+  },
+  {
+   "from": "scripts/research-xauusd-overnight-bull-carry-v1.js",
+   "to": "archive/strategies-20261130/scripts/research-xauusd-overnight-bull-carry-v1.js",
+   "sha1": "e2ebe1ab7c40fc6ed0e5960ba8760a6d24b61f98"
+  },
+  {
+   "from": "scripts/research-xauusd-prior-day-compression-breakout-v1.js",
+   "to": "archive/strategies-20261130/scripts/research-xauusd-prior-day-compression-breakout-v1.js",
+   "sha1": "ffd19511fc7ba6fb0019a3319d3366a0ad94c680"
+  },
+  {
+   "from": "scripts/research-xauusd-prior-day-false-break-fade-v1.js",
+   "to": "archive/strategies-20261130/scripts/research-xauusd-prior-day-false-break-fade-v1.js",
+   "sha1": "7199b1b1b5cd17802adc387848677d8aea3c9eaf"
+  },
+  {
+   "from": "scripts/research-xauusd-probability-range-scalper-v1.js",
+   "to": "archive/strategies-20261130/scripts/research-xauusd-probability-range-scalper-v1.js",
+   "sha1": "08068e27c750d93ab2a2e96ef6c8102fc5e8f471"
+  },
+  {
+   "from": "scripts/run-oil-breakout-retest-trade-diagnostics.js",
+   "to": "archive/strategies-20261130/scripts/run-oil-breakout-retest-trade-diagnostics.js",
+   "sha1": "d4042a207c385e707221e41b8a056f8b9fc04c7f"
+  },
+  {
+   "from": "scripts/run-usdjpy-rolling-loss-sample-grid.js",
+   "to": "archive/strategies-20261130/scripts/run-usdjpy-rolling-loss-sample-grid.js",
+   "sha1": "d8518ff56a175b3e2a2361429c4d676b91ee2f1b"
+  },
+  {
+   "from": "scripts/select-xauusd-probability-range-scalper-v1-parent-buckets.js",
+   "to": "archive/strategies-20261130/scripts/select-xauusd-probability-range-scalper-v1-parent-buckets.js",
+   "sha1": "dfce8af176c11273eb91e30515445944b2fe8967"
+  },
+  {
+   "from": "scripts/tune-xauusd-probability-range-scalper-v1-exits.js",
+   "to": "archive/strategies-20261130/scripts/tune-xauusd-probability-range-scalper-v1-exits.js",
+   "sha1": "c9cf5aeb6d7bb5aeda853d68830ce5f4b6e36d71"
+  },
+  {
+   "from": "scripts/validate-nas100-index-opening-range-momentum-v3.js",
+   "to": "archive/strategies-20261130/scripts/validate-nas100-index-opening-range-momentum-v3.js",
+   "sha1": "9b1e4c995ab952e2d61b8eca0d69910324823303"
+  },
+  {
+   "from": "scripts/validate-xauusd-bullish-butterfly-d-confirm-v1.js",
+   "to": "archive/strategies-20261130/scripts/validate-xauusd-bullish-butterfly-d-confirm-v1.js",
+   "sha1": "1ab95f33ecf20d0c552bd87337896cb5711c3087"
+  },
+  {
+   "from": "src/symbolCustom/logics/IndexOpeningRangeMomentumBase.js",
+   "to": "archive/strategies-20261130/src/symbolCustom/logics/IndexOpeningRangeMomentumBase.js",
+   "sha1": "4c36c5c8b132c9b28ef604cbf61b81257f3d9601"
+  },
+  {
+   "from": "src/symbolCustom/logics/Nas100IndexOpeningRangeMomentumV1.js",
+   "to": "archive/strategies-20261130/src/symbolCustom/logics/Nas100IndexOpeningRangeMomentumV1.js",
+   "sha1": "857513b4adbac51f67578e3135f370df601a7880"
+  },
+  {
+   "from": "src/symbolCustom/logics/Nas100IndexOpeningRangeMomentumV2.js",
+   "to": "archive/strategies-20261130/src/symbolCustom/logics/Nas100IndexOpeningRangeMomentumV2.js",
+   "sha1": "94e8c37274ba7de645dde670a380642bf0bf2c8b"
+  },
+  {
+   "from": "src/symbolCustom/logics/Nas100IndexOpeningRangeMomentumV3.js",
+   "to": "archive/strategies-20261130/src/symbolCustom/logics/Nas100IndexOpeningRangeMomentumV3.js",
+   "sha1": "bdfa5419a7b0c6203b198b7d53fcb2ee8346ec73"
+  },
+  {
+   "from": "src/symbolCustom/logics/Nas100ProbabilityMomentumScalperV1.js",
+   "to": "archive/strategies-20261130/src/symbolCustom/logics/Nas100ProbabilityMomentumScalperV1.js",
+   "sha1": "7a29a91cf1e5878d90978f0c198a34f236813259"
+  },
+  {
+   "from": "src/symbolCustom/logics/Nas100TrendPullbackContinuationV1.js~4240",
+   "to": "archive/strategies-20261130/src/symbolCustom/logics/Nas100TrendPullbackContinuationV1.js~4240",
+   "sha1": "7522b4d4afb4f2764051328137053d311af577a3"
+  },
+  {
+   "from": "src/symbolCustom/logics/Nas100VwapMeanReversionV1.js",
+   "to": "archive/strategies-20261130/src/symbolCustom/logics/Nas100VwapMeanReversionV1.js",
+   "sha1": "5d1f1ab618138aea0d5aa0806dc3a7199a7d10c4"
+  },
+  {
+   "from": "src/symbolCustom/logics/OilBreakoutRetestBase.js",
+   "to": "archive/strategies-20261130/src/symbolCustom/logics/OilBreakoutRetestBase.js",
+   "sha1": "68dcff0839613337b7fa9940f13ea2c447d45ac2"
+  },
+  {
+   "from": "src/symbolCustom/logics/Us30IndexOpeningRangeMomentumV1.js",
+   "to": "archive/strategies-20261130/src/symbolCustom/logics/Us30IndexOpeningRangeMomentumV1.js",
+   "sha1": "d874986541b0d1aa0a172c0b51f1547cfa33452a"
+  },
+  {
+   "from": "src/symbolCustom/logics/Us30M15TrendPullbackV1.js",
+   "to": "archive/strategies-20261130/src/symbolCustom/logics/Us30M15TrendPullbackV1.js",
+   "sha1": "d77928ad87d6b22a9fe99596a2b050111c0f445a"
+  },
+  {
+   "from": "src/symbolCustom/logics/Us30OpeningRangeFailedBreakoutFadeV1.js",
+   "to": "archive/strategies-20261130/src/symbolCustom/logics/Us30OpeningRangeFailedBreakoutFadeV1.js",
+   "sha1": "5c97c382870018209d74f1e0bbb3c034a39ad1ae"
+  },
+  {
+   "from": "src/symbolCustom/logics/Us30OpeningRangeFailedBreakoutFadeV2.js",
+   "to": "archive/strategies-20261130/src/symbolCustom/logics/Us30OpeningRangeFailedBreakoutFadeV2.js",
+   "sha1": "2c73e40f209dd9bd2b3ae710cd291b9e7b664303"
+  },
+  {
+   "from": "src/symbolCustom/logics/Us30OpeningRangeFailedBreakoutFadeV3.js",
+   "to": "archive/strategies-20261130/src/symbolCustom/logics/Us30OpeningRangeFailedBreakoutFadeV3.js",
+   "sha1": "9e30274840c5d544786ea451b2048ec629243677"
+  },
+  {
+   "from": "src/symbolCustom/logics/UsdjpyJpyMacroReversalV1.js",
+   "to": "archive/strategies-20261130/src/symbolCustom/logics/UsdjpyJpyMacroReversalV1.js",
+   "sha1": "9d269c59a96be4bb5a5134dcc4197e35c6704acf"
+  },
+  {
+   "from": "src/symbolCustom/logics/XagusdTrendPullbackContinuationV1.js",
+   "to": "archive/strategies-20261130/src/symbolCustom/logics/XagusdTrendPullbackContinuationV1.js",
+   "sha1": "e4f35714614e3e78177ab44c9536b1a553105e6c"
+  },
+  {
+   "from": "src/symbolCustom/logics/XauusdAsiaRangeBreakoutLnNyV1.js",
+   "to": "archive/strategies-20261130/src/symbolCustom/logics/XauusdAsiaRangeBreakoutLnNyV1.js",
+   "sha1": "f075bfb60f131b4150140eaa103d24407d707af8"
+  },
+  {
+   "from": "src/symbolCustom/logics/XauusdAsiaReopenGapContinuationV1.js",
+   "to": "archive/strategies-20261130/src/symbolCustom/logics/XauusdAsiaReopenGapContinuationV1.js",
+   "sha1": "0cc16dd70034b20243968028fea62a73c340f291"
+  },
+  {
+   "from": "src/symbolCustom/logics/XauusdBalancedSessionVwapReversionV1.js",
+   "to": "archive/strategies-20261130/src/symbolCustom/logics/XauusdBalancedSessionVwapReversionV1.js",
+   "sha1": "f9e1de64271ea0d36b2c08778cfe8f11fa217231"
+  },
+  {
+   "from": "src/symbolCustom/logics/XauusdBullishButterflyDConfirmV1.js",
+   "to": "archive/strategies-20261130/src/symbolCustom/logics/XauusdBullishButterflyDConfirmV1.js",
+   "sha1": "d8941e854830f2851320ba24dbd47e03617846ed"
+  },
+  {
+   "from": "src/symbolCustom/logics/XauusdEma50PullbackTrendV1.js",
+   "to": "archive/strategies-20261130/src/symbolCustom/logics/XauusdEma50PullbackTrendV1.js",
+   "sha1": "9b4ab604ce429d164eca57e336a3f89635b554f5"
+  },
+  {
+   "from": "src/symbolCustom/logics/XauusdLiquidityProbabilityScalpV1.js",
+   "to": "archive/strategies-20261130/src/symbolCustom/logics/XauusdLiquidityProbabilityScalpV1.js",
+   "sha1": "8989b7acd9842da11a26c445f0bc3a3763ee718c"
+  },
+  {
+   "from": "src/symbolCustom/logics/XauusdLondonOpeningRangeBreakoutV1.js",
+   "to": "archive/strategies-20261130/src/symbolCustom/logics/XauusdLondonOpeningRangeBreakoutV1.js",
+   "sha1": "e4035f66d48d79c973f0eb60faf4ae3d0e1ba835"
+  },
+  {
+   "from": "src/symbolCustom/logics/XauusdLondonOpeningRangeFadeV1.js",
+   "to": "archive/strategies-20261130/src/symbolCustom/logics/XauusdLondonOpeningRangeFadeV1.js",
+   "sha1": "8e9f452b022106b076d876c7836f0224c1fd62d4"
+  },
+  {
+   "from": "src/symbolCustom/logics/XauusdM15DonchianTrendBreakoutV1.js",
+   "to": "archive/strategies-20261130/src/symbolCustom/logics/XauusdM15DonchianTrendBreakoutV1.js",
+   "sha1": "e7c04f0bf447c44064d32524e11eb5c1fe91f735"
+  },
+  {
+   "from": "src/symbolCustom/logics/XauusdMicrostructureScalpV1.js",
+   "to": "archive/strategies-20261130/src/symbolCustom/logics/XauusdMicrostructureScalpV1.js",
+   "sha1": "8d69f452928c1d9a555c6ba0c11d143e207fa926"
+  },
+  {
+   "from": "src/symbolCustom/logics/XauusdOvernightBullCarryV1.js",
+   "to": "archive/strategies-20261130/src/symbolCustom/logics/XauusdOvernightBullCarryV1.js",
+   "sha1": "e454ce663759f9c570d1ddd9ac86fe6dac8192b3"
+  },
+  {
+   "from": "src/symbolCustom/logics/XauusdPriorDayCompressionBreakoutV1.js",
+   "to": "archive/strategies-20261130/src/symbolCustom/logics/XauusdPriorDayCompressionBreakoutV1.js",
+   "sha1": "14b3d87d44ab5b8e91efca5119a19522d8cb46bf"
+  },
+  {
+   "from": "src/symbolCustom/logics/XauusdPriorDayFalseBreakFadeV1.js",
+   "to": "archive/strategies-20261130/src/symbolCustom/logics/XauusdPriorDayFalseBreakFadeV1.js",
+   "sha1": "e647a4fd996f3c4cd449bf61d58a00bd9ce4b6d3"
+  },
+  {
+   "from": "src/symbolCustom/logics/XauusdProbabilityRangeScalperV1.js",
+   "to": "archive/strategies-20261130/src/symbolCustom/logics/XauusdProbabilityRangeScalperV1.js",
+   "sha1": "67252e762f40639c7bccae718a342608491ea6d7"
+  },
+  {
+   "from": "src/symbolCustom/logics/XauusdVolumeFlowBreakoutNyV1.js",
+   "to": "archive/strategies-20261130/src/symbolCustom/logics/XauusdVolumeFlowBreakoutNyV1.js",
+   "sha1": "900bacf064ac8b95363bcd2acef1c6b02a379e41"
+  },
+  {
+   "from": "src/symbolCustom/logics/XauusdVolumeProfileStrategyV1.js",
+   "to": "archive/strategies-20261130/src/symbolCustom/logics/XauusdVolumeProfileStrategyV1.js",
+   "sha1": "184e98ffa3f64c3bee506fae8c0db99c7fcc1af7"
+  },
+  {
+   "from": "src/symbolCustom/logics/XbrusdOilBreakoutRetestV1.js",
+   "to": "archive/strategies-20261130/src/symbolCustom/logics/XbrusdOilBreakoutRetestV1.js",
+   "sha1": "52e4f9c26b068a675a040075db70f6bc3d856381"
+  },
+  {
+   "from": "src/symbolCustom/logics/XbrusdOilLongRetestSessionV2.js",
+   "to": "archive/strategies-20261130/src/symbolCustom/logics/XbrusdOilLongRetestSessionV2.js",
+   "sha1": "5535823bbc6efed1100efe20b732156069e9eb8b"
+  },
+  {
+   "from": "src/symbolCustom/logics/XtiusdOilBreakoutRetestV1.js",
+   "to": "archive/strategies-20261130/src/symbolCustom/logics/XtiusdOilBreakoutRetestV1.js",
+   "sha1": "cb3f31e7c10980b329ab4c40166748e6e08f72a8"
+  },
+  {
+   "from": "src/symbolCustom/logics/XtiusdOilRegimeComboV2.js",
+   "to": "archive/strategies-20261130/src/symbolCustom/logics/XtiusdOilRegimeComboV2.js",
+   "sha1": "8d9122ec1ca56403fc3a21797959a8fa75688b47"
+  },
+  {
+   "from": "tests/index-opening-range-momentum-symbol-custom.test.js",
+   "to": "archive/strategies-20261130/tests/index-opening-range-momentum-symbol-custom.test.js",
+   "sha1": "c92da6ec692edd917ecedaa337ba90d2922bdc6d"
+  },
+  {
+   "from": "tests/nas100-probability-momentum-scalper-v1.test.js",
+   "to": "archive/strategies-20261130/tests/nas100-probability-momentum-scalper-v1.test.js",
+   "sha1": "a4bbb520792bb4ad2eea84871aba3ea2260d42d0"
+  },
+  {
+   "from": "tests/nas100-vwap-mean-reversion-symbol-custom.test.js",
+   "to": "archive/strategies-20261130/tests/nas100-vwap-mean-reversion-symbol-custom.test.js",
+   "sha1": "c3975d16c8b4fd11d3600db4da194f3e9f9f32c3"
+  },
+  {
+   "from": "tests/oil-breakout-retest-symbol-custom.test.js",
+   "to": "archive/strategies-20261130/tests/oil-breakout-retest-symbol-custom.test.js",
+   "sha1": "645678def6d8aacaf989d60ad72435b171c9db6e"
+  },
+  {
+   "from": "tests/reaudit-xauusd-ema50-paper-history-20261017.test.js",
+   "to": "archive/strategies-20261130/tests/reaudit-xauusd-ema50-paper-history-20261017.test.js",
+   "sha1": "0e6091fceed3e686c6136243e25f8f3ddd00c823"
+  },
+  {
+   "from": "tests/us30-m15-trend-pullback-v1.test.js",
+   "to": "archive/strategies-20261130/tests/us30-m15-trend-pullback-v1.test.js",
+   "sha1": "53f7354bab797f5767a2f13b6f5598b2ceaa8422"
+  },
+  {
+   "from": "tests/us30-opening-range-failed-breakout-fade-v1.test.js",
+   "to": "archive/strategies-20261130/tests/us30-opening-range-failed-breakout-fade-v1.test.js",
+   "sha1": "009da5921f08b9f00b7a9262433d2778c65b001d"
+  },
+  {
+   "from": "tests/usdjpy-jpy-macro-reversal-v1.test.js",
+   "to": "archive/strategies-20261130/tests/usdjpy-jpy-macro-reversal-v1.test.js",
+   "sha1": "e490721a673e57724e2cee9b8858232376626889"
+  },
+  {
+   "from": "tests/xagusd-trend-pullback-continuation-v1.test.js",
+   "to": "archive/strategies-20261130/tests/xagusd-trend-pullback-continuation-v1.test.js",
+   "sha1": "308e1ea6a0e531a81c69ae83bed5d0ae397e2892"
+  },
+  {
+   "from": "tests/xauusd-asia-range-breakout-ln-ny-v1.test.js",
+   "to": "archive/strategies-20261130/tests/xauusd-asia-range-breakout-ln-ny-v1.test.js",
+   "sha1": "4572050fe3ec344e11385cc876d0e3f581c02b43"
+  },
+  {
+   "from": "tests/xauusd-balanced-session-vwap-reversion-v1.test.js",
+   "to": "archive/strategies-20261130/tests/xauusd-balanced-session-vwap-reversion-v1.test.js",
+   "sha1": "d8a9be923a78e586fc276f312adae0a4d59bc8c5"
+  },
+  {
+   "from": "tests/xauusd-bullish-butterfly-d-confirm-v1.test.js",
+   "to": "archive/strategies-20261130/tests/xauusd-bullish-butterfly-d-confirm-v1.test.js",
+   "sha1": "17c369bebcb47cb6aefa3bf07308610e173d32af"
+  },
+  {
+   "from": "tests/xauusd-ema50-pullback-trend-v1.test.js",
+   "to": "archive/strategies-20261130/tests/xauusd-ema50-pullback-trend-v1.test.js",
+   "sha1": "51e460812e4017d48026cc0574eac24eafb77075"
+  },
+  {
+   "from": "tests/xauusd-liquidity-probability-scalp-v1.test.js",
+   "to": "archive/strategies-20261130/tests/xauusd-liquidity-probability-scalp-v1.test.js",
+   "sha1": "99bb483698c900e17f683dcbcef881b3cb1d3928"
+  },
+  {
+   "from": "tests/xauusd-microstructure-scalp-v1.test.js",
+   "to": "archive/strategies-20261130/tests/xauusd-microstructure-scalp-v1.test.js",
+   "sha1": "63c5f67915a0b963cace7f17f2eb693fe13901ca"
+  },
+  {
+   "from": "tests/xauusd-overnight-bull-carry-v1.test.js",
+   "to": "archive/strategies-20261130/tests/xauusd-overnight-bull-carry-v1.test.js",
+   "sha1": "ec00db89dcfa38adb871203421bccd4252c9fae9"
+  },
+  {
+   "from": "tests/xauusd-probability-range-scalper-v1.test.js",
+   "to": "archive/strategies-20261130/tests/xauusd-probability-range-scalper-v1.test.js",
+   "sha1": "8c04b630a4e946e2e03e792b305d159f271002e7"
+  },
+  {
+   "from": "tests/xauusd-volume-flow-breakout-ny-v1.test.js",
+   "to": "archive/strategies-20261130/tests/xauusd-volume-flow-breakout-ny-v1.test.js",
+   "sha1": "cb8b0e0300c9256cab5118391767e20a948dbe9d"
+  },
+  {
+   "from": "tests/xauusd-volume-profile-strategy-v1.test.js",
+   "to": "archive/strategies-20261130/tests/xauusd-volume-profile-strategy-v1.test.js",
+   "sha1": "281d1d301f2321edec6431f5ec20c36efef67773"
+  },
+  {
+   "from": "tests/xtiusd-oil-regime-combo-v2.test.js",
+   "to": "archive/strategies-20261130/tests/xtiusd-oil-regime-combo-v2.test.js",
+   "sha1": "f584abcb7682345b4f0c3213dfcf9426ba3e0f46"
+  }
+ ],
+ "archiveConfigs": [
+  "AUDUSD_SESSION_PULLBACK_V1",
+  "GBPJPY_VOLATILITY_BREAKOUT_V1",
+  "NAS100_INDEX_OPENING_RANGE_MOMENTUM_V1",
+  "NAS100_INDEX_OPENING_RANGE_MOMENTUM_V2",
+  "NAS100_INDEX_OPENING_RANGE_MOMENTUM_V3",
+  "NAS100_PROBABILITY_MOMENTUM_SCALPER_V1",
+  "NAS100_TREND_PULLBACK_CONTINUATION_V1",
+  "NAS100_VWAP_MEAN_REVERSION_V1",
+  "US30_INDEX_OPENING_RANGE_MOMENTUM_V1",
+  "US30_M15_TREND_PULLBACK_V1",
+  "US30_OPENING_RANGE_FAILED_BREAKOUT_FADE_V1",
+  "US30_OPENING_RANGE_FAILED_BREAKOUT_FADE_V2",
+  "US30_OPENING_RANGE_FAILED_BREAKOUT_FADE_V2_ARCHIVED_SPIKE_GUARD_20260706",
+  "US30_OPENING_RANGE_FAILED_BREAKOUT_FADE_V3",
+  "USDJPY_JPY_MACRO_REVERSAL_V1",
+  "XAGUSD_TREND_PULLBACK_CONTINUATION_V1",
+  "XAUUSD_ASIA_RANGE_BREAKOUT_LN_NY_V1",
+  "XAUUSD_ASIA_REOPEN_GAP_CONTINUATION_V1",
+  "XAUUSD_BALANCED_SESSION_VWAP_REVERSION_V1",
+  "XAUUSD_BULLISH_BUTTERFLY_D_CONFIRM_V1",
+  "XAUUSD_EMA50_PULLBACK_TREND_V1",
+  "XAUUSD_LIQUIDITY_PROBABILITY_SCALP_V1",
+  "XAUUSD_LONDON_OPENING_RANGE_BREAKOUT_V1",
+  "XAUUSD_LONDON_OPENING_RANGE_FADE_V1",
+  "XAUUSD_M15_DONCHIAN_TREND_BREAKOUT_V1",
+  "XAUUSD_MICROSTRUCTURE_SCALP_V1",
+  "XAUUSD_OVERNIGHT_BULL_CARRY_V1",
+  "XAUUSD_PRIOR_DAY_COMPRESSION_BREAKOUT_V1",
+  "XAUUSD_PRIOR_DAY_FALSE_BREAK_FADE_V1",
+  "XAUUSD_PROBABILITY_RANGE_SCALPER_V1",
+  "XAUUSD_VOLUME_FLOW_BREAKOUT_NY_V1",
+  "XAUUSD_VOLUME_PROFILE_STRATEGY_V1",
+  "XBRUSD_OIL_BREAKOUT_RETEST_V1",
+  "XBRUSD_OIL_LONG_RETEST_SESSION_V2",
+  "XTIUSD_OIL_BREAKOUT_RETEST_V1",
+  "XTIUSD_OIL_REGIME_COMBO_V2_H1_M15",
+  "XTIUSD_OIL_REGIME_COMBO_V2_M15_M5"
+ ],
+ "keepConfigs": [
+  "US30_PROBABILITY_RANGE_SCALPER_V1",
+  "XAGUSD_VOL_TARGET_TREND_V1",
+  "XAUUSD_M15_SQUEEZE_EXPANSION_V1",
+  "NAS100_INDEX_OPENING_RANGE_MOMENTUM_V4"
+ ]
+}

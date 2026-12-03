@@ -7,6 +7,7 @@ const paperTradingService = require('./paperTradingService');
 const dataSyncSchedulerService = require('./dataSyncSchedulerService');
 const notificationHubService = require('./notificationHubService');
 const DecisionAudit = require('../models/DecisionAudit');
+const tgFormat = require('./telegramFormat');
 
 const ALERT_TYPES = Object.freeze({
   MT5_LIVE_DISCONNECTED: 'MT5_LIVE_DISCONNECTED',
@@ -21,8 +22,23 @@ const ALERT_TYPES = Object.freeze({
 });
 
 const DEFAULT_INTERVAL_MINUTES = 5;
-const DEFAULT_SUMMARY_INTERVAL_MINUTES = 360;
-const DEFAULT_MEMORY_ALERT_MB = 800;
+// Periodic summaries are off by default: the daily report covers the day and
+// the startup summary covers restarts. Set a positive number to turn them on.
+const DEFAULT_SUMMARY_INTERVAL_MINUTES = 0;
+const DEFAULT_MEMORY_ALERT_MB = 1500;
+// A problem must still be there this many minutes after it is first seen
+// before Telegram hears about it (MT5 reconnecting after a restart, etc.).
+const DEFAULT_ALERT_CONFIRM_MINUTES = 5;
+const DEFAULT_STARTUP_SUMMARY_DELAY_SECONDS = 120;
+const ALERT_LABELS = Object.freeze({
+  MT5_LIVE_DISCONNECTED: '实盘 MT5 未连接',
+  MT5_PAPER_DISCONNECTED: '模拟 MT5 未连接',
+  PAPER_RUNTIME_STOPPED: '模拟盘运行器没有在跑',
+  SYMBOL_CUSTOM_RUNTIME_STOPPED: 'SymbolCustom 运行器没有在跑',
+  DATA_SYNC_FAILED: '数据备份失败',
+  MEMORY_HIGH: '内存占用过高',
+  NO_SIGNAL_SCAN_ACTIVITY: '一段时间内没有扫描信号',
+});
 const DEFAULT_NO_SCAN_MINUTES = 0;
 
 class RuntimeHeartbeatService {
@@ -46,9 +62,17 @@ class RuntimeHeartbeatService {
       return this.getStatus();
     }
 
-    this.notifyServerStarted().catch((error) => {
-      console.warn(`[Heartbeat] Failed to send server started alert: ${error.message}`);
-    });
+    // One startup message, sent after MT5 has had time to connect, instead of
+    // a "started" notice plus a burst of transient disconnect alerts.
+    this.startupTimer = setTimeout(() => {
+      this.startupTimer = null;
+      this.notifyServerStarted().catch((error) => {
+        console.warn(`[Heartbeat] Failed to send server started alert: ${error.message}`);
+      });
+    }, getStartupSummaryDelaySeconds() * 1000);
+    if (typeof this.startupTimer.unref === 'function') {
+      this.startupTimer.unref();
+    }
 
     this.checkNow({ reason: 'startup' }).catch((error) => {
       console.warn(`[Heartbeat] Initial check failed: ${error.message}`);
@@ -73,16 +97,21 @@ class RuntimeHeartbeatService {
       clearInterval(this.timer);
       this.timer = null;
     }
+    if (this.startupTimer) {
+      clearTimeout(this.startupTimer);
+      this.startupTimer = null;
+    }
     return this.getStatus();
   }
 
   async notifyServerStarted() {
     if (!isHeartbeatEnabled()) return { skipped: true };
     const snapshot = await this.collectSnapshot();
+    const liveAccount = await readLiveAccount();
     return this._sendLifecycle({
       code: ALERT_TYPES.SERVER_STARTED,
       title: 'Server started',
-      message: buildLifecycleMessage('Server started', snapshot),
+      message: buildStartupMessage(snapshot, liveAccount, evaluateSnapshot(snapshot)),
     });
   }
 
@@ -92,7 +121,7 @@ class RuntimeHeartbeatService {
     return this._sendLifecycle({
       code: ALERT_TYPES.SERVER_STOPPING,
       title: 'Server stopping',
-      message: buildLifecycleMessage(`Server stopping (${reason})`, snapshot),
+      message: buildLifecycleMessage(`\u{1F6D1} 系统正在停止 (${reason})`, snapshot),
     });
   }
 
@@ -107,27 +136,35 @@ class RuntimeHeartbeatService {
     this.lastHeartbeatAt = now.toISOString();
     this.lastSnapshot = snapshot;
 
+    const confirmMs = getAlertConfirmMinutes() * 60 * 1000;
     for (const alert of alerts) {
-      const active = this.activeAlerts.get(alert.code);
+      let active = this.activeAlerts.get(alert.code);
       if (active) {
         active.lastSeenAt = now.toISOString();
         active.snapshot = alert.snapshot;
-        continue;
+        active.message = alert.message;
+      } else {
+        active = {
+          ...alert,
+          startedAt: now.toISOString(),
+          lastSeenAt: now.toISOString(),
+          sent: false,
+        };
+        this.activeAlerts.set(alert.code, active);
       }
 
-      const activeAlert = {
-        ...alert,
-        startedAt: now.toISOString(),
-        lastSeenAt: now.toISOString(),
-      };
-      this.activeAlerts.set(alert.code, activeAlert);
-      await this._sendAlert(activeAlert, snapshot);
-      sentAlerts.push(activeAlert);
+      if (active.sent) continue;
+      if (now.getTime() - new Date(active.startedAt).getTime() < confirmMs) continue;
+      active.sent = true;
+      await this._sendAlert(active, snapshot);
+      sentAlerts.push(active);
     }
 
     for (const [code, active] of [...this.activeAlerts.entries()]) {
       if (alertMap.has(code)) continue;
       this.activeAlerts.delete(code);
+      // A problem that cleared before it was reported stays silent.
+      if (!active.sent) continue;
       await this._sendResolved(active, snapshot);
       resolvedAlerts.push(active);
     }
@@ -154,7 +191,7 @@ class RuntimeHeartbeatService {
       scope: 'runtime',
       priority: 8,
       title: 'Test heartbeat',
-      message: buildSummaryMessage(snapshot, { title: 'Runtime heartbeat test' }),
+      message: buildSummaryMessage(snapshot, { title: '心跳测试' }),
       immediate: true,
     });
   }
@@ -244,6 +281,7 @@ class RuntimeHeartbeatService {
   async _sendSummaryIfDue(snapshot, options = {}) {
     const now = options.now || this._now();
     const summaryIntervalMs = getSummaryIntervalMinutes() * 60 * 1000;
+    if (summaryIntervalMs <= 0 && options.force !== true) return false;
     if (!this.lastSummaryAt && options.force !== true) {
       this.lastSummaryAt = now.toISOString();
       return false;
@@ -260,7 +298,7 @@ class RuntimeHeartbeatService {
       priority: 3,
       title: 'Heartbeat summary',
       message: buildSummaryMessage(snapshot, {
-        title: options.reason === 'startup' ? 'Runtime heartbeat startup summary' : 'Runtime heartbeat summary',
+        title: options.reason === 'startup' ? '启动状态汇总' : '定时运行状态',
       }),
       dedupeKey: options.force === true ? null : `heartbeat:summary:${toDateBucket(now, getSummaryIntervalMinutes())}`,
       immediate: true,
@@ -276,6 +314,7 @@ class RuntimeHeartbeatService {
       severity: alert.severity,
       startedAt: alert.startedAt,
       lastSeenAt: alert.lastSeenAt,
+      sent: Boolean(alert.sent),
       message: alert.message,
     }));
   }
@@ -287,6 +326,8 @@ class RuntimeHeartbeatService {
   _resetForTests() {
     if (this.timer) clearInterval(this.timer);
     this.timer = null;
+    if (this.startupTimer) clearTimeout(this.startupTimer);
+    this.startupTimer = null;
     this.lastHeartbeatAt = null;
     this.lastSummaryAt = null;
     this.activeAlerts.clear();
@@ -311,23 +352,25 @@ class RuntimeHeartbeatService {
 
 function evaluateSnapshot(snapshot) {
   const alerts = [];
-  if (snapshot.mt5.live.configured && !snapshot.mt5.live.connected) {
-    alerts.push(createAlert(ALERT_TYPES.MT5_LIVE_DISCONNECTED, 'MT5 live disconnected', 'Live MT5 is not connected.', snapshot.mt5.live));
+  // Live MT5 only matters while live auto-trading is switched on; it is not
+  // connected at all until Start Trading is pressed.
+  if (snapshot.mt5.live.configured && !snapshot.mt5.live.connected && parseBoolean(process.env.TRADING_ENABLED, false)) {
+    alerts.push(createAlert(ALERT_TYPES.MT5_LIVE_DISCONNECTED, 'MT5 live disconnected', '实盘自动交易已开启, 但实盘 MT5 没有连接。', snapshot.mt5.live));
   }
   if (snapshot.mt5.paper.configured && !snapshot.mt5.paper.connected) {
-    alerts.push(createAlert(ALERT_TYPES.MT5_PAPER_DISCONNECTED, 'MT5 paper disconnected', 'Paper MT5 is not connected.', snapshot.mt5.paper));
+    alerts.push(createAlert(ALERT_TYPES.MT5_PAPER_DISCONNECTED, 'MT5 paper disconnected', '模拟账户 MT5 没有连接。', snapshot.mt5.paper));
   }
   if (isPaperRuntimeExpected(snapshot.paperRuntime) && !snapshot.paperRuntime.running) {
-    alerts.push(createAlert(ALERT_TYPES.PAPER_RUNTIME_STOPPED, 'Paper runtime stopped', 'Paper trading runtime is expected but not running.', snapshot.paperRuntime));
+    alerts.push(createAlert(ALERT_TYPES.PAPER_RUNTIME_STOPPED, 'Paper runtime stopped', '模拟盘持仓监控没有运行: 模拟单平仓不会被记录和通知。请在网页按 Start Paper Trading。', snapshot.paperRuntime));
   }
   if (isSymbolCustomRuntimeExpected(snapshot.symbolCustomRuntime) && !snapshot.symbolCustomRuntime.running) {
-    alerts.push(createAlert(ALERT_TYPES.SYMBOL_CUSTOM_RUNTIME_STOPPED, 'SymbolCustom runtime stopped', 'SymbolCustom paper runtime is expected but not running.', snapshot.symbolCustomRuntime));
+    alerts.push(createAlert(ALERT_TYPES.SYMBOL_CUSTOM_RUNTIME_STOPPED, 'SymbolCustom runtime stopped', 'SymbolCustom 模拟运行器没有运行, 不会扫描信号。', snapshot.symbolCustomRuntime));
   }
   if (snapshot.dataSync?.lastRun && snapshot.dataSync.lastRun.success === false) {
     alerts.push(createAlert(
       ALERT_TYPES.DATA_SYNC_FAILED,
       'Data sync failed',
-      `Last data sync failed${snapshot.dataSync.lastRun.errorCode ? `: ${snapshot.dataSync.lastRun.errorCode}` : '.'}`,
+      `最近一次数据备份失败${snapshot.dataSync.lastRun.errorCode ? `: ${snapshot.dataSync.lastRun.errorCode}` : ''}`,
       snapshot.dataSync.lastRun
     ));
   }
@@ -335,7 +378,7 @@ function evaluateSnapshot(snapshot) {
     alerts.push(createAlert(
       ALERT_TYPES.MEMORY_HIGH,
       'Memory high',
-      `Process RSS is ${snapshot.memory.rssMb} MB (threshold ${getMemoryAlertMb()} MB).`,
+      `进程内存 ${snapshot.memory.rssMb} MB (提醒线 ${getMemoryAlertMb()} MB)`,
       snapshot.memory
     ));
   }
@@ -343,7 +386,7 @@ function evaluateSnapshot(snapshot) {
     alerts.push(createAlert(
       ALERT_TYPES.NO_SIGNAL_SCAN_ACTIVITY,
       'No signal scan activity',
-      `No decision audit activity in the last ${getNoScanMinutes()} minutes.`,
+      `最近 ${getNoScanMinutes()} 分钟没有任何信号扫描记录`,
       snapshot.decisionAudit
     ));
   }
@@ -361,53 +404,104 @@ function createAlert(code, title, message, details) {
   };
 }
 
+function alertLabel(code) {
+  return ALERT_LABELS[code] || code;
+}
+
 function buildAlertMessage(alert, snapshot) {
   return [
-    '<b>[HEARTBEAT ALERT]</b>',
-    `<b>Type:</b> ${escapeHtml(alert.code)}`,
-    `<b>Status:</b> ACTIVE`,
-    `<b>Host:</b> ${escapeHtml(snapshot.host)}`,
-    `<b>Time:</b> ${escapeHtml(snapshot.checkedAt)}`,
-    `<b>Message:</b> ${escapeHtml(alert.message)}`,
-    `<b>Uptime:</b> ${formatDuration(snapshot.uptimeSeconds)}`,
+    `\u{26A0}\u{FE0F} <b>${escapeHtml(alertLabel(alert.code))}</b>`,
+    escapeHtml(alert.message),
+    `已持续 ${formatDuration(Math.round((new Date(snapshot.checkedAt).getTime() - new Date(alert.startedAt || snapshot.checkedAt).getTime()) / 1000))}`,
+    `代码 ${escapeHtml(alert.code)} | 主机 ${escapeHtml(snapshot.host)}`,
+    tgFormat.mt5TimeLine(snapshot.checkedAt),
   ].join('\n');
 }
 
 function buildResolvedMessage(alert, snapshot) {
   return [
-    '<b>[HEARTBEAT RESOLVED]</b>',
-    `<b>Type:</b> ${escapeHtml(alert.code)}`,
-    `<b>Status:</b> RESOLVED`,
-    `<b>Host:</b> ${escapeHtml(snapshot.host)}`,
-    `<b>Time:</b> ${escapeHtml(snapshot.checkedAt)}`,
-    `<b>Message:</b> ${escapeHtml(alert.message)}`,
+    `\u{2705} <b>已恢复: ${escapeHtml(alertLabel(alert.code))}</b>`,
+    `从 ${tgFormat.formatMt5Time(alert.startedAt)} 开始`,
+    `代码 ${escapeHtml(alert.code)}`,
+    tgFormat.mt5TimeLine(snapshot.checkedAt),
   ].join('\n');
 }
 
 function buildLifecycleMessage(title, snapshot) {
   return [
-    '<b>[HEARTBEAT]</b>',
     `<b>${escapeHtml(title)}</b>`,
-    `<b>Host:</b> ${escapeHtml(snapshot.host)}`,
-    `<b>PID:</b> ${snapshot.pid}`,
-    `<b>Uptime:</b> ${formatDuration(snapshot.uptimeSeconds)}`,
-    `<b>RSS:</b> ${snapshot.memory.rssMb} MB`,
+    `主机 ${escapeHtml(snapshot.host)} | 运行 ${formatDuration(snapshot.uptimeSeconds)} | 内存 ${snapshot.memory.rssMb} MB`,
+    tgFormat.mt5TimeLine(snapshot.checkedAt),
   ].join('\n');
+}
+
+function buildStartupMessage(snapshot, liveAccount, problems = []) {
+  const tradingEnabled = parseBoolean(process.env.TRADING_ENABLED, false);
+  const allowLive = parseBoolean(process.env.ALLOW_LIVE_TRADING, false);
+  const liveState = tradingEnabled && allowLive
+    ? '允许开仓'
+    : !allowLive ? '禁止 (ALLOW_LIVE_TRADING 未开)' : '未开启 (需在网页按 Start Trading)';
+  const lines = [
+    '\u{1F680} <b>系统已启动</b>',
+    `实盘 MT5 ${formatBool(snapshot.mt5.live.connected)}${formatAccountLine(liveAccount)}`,
+    `模拟 MT5 ${formatBool(snapshot.mt5.paper.connected)}`,
+    `实盘开仓: ${liveState}`,
+    `模拟盘 ${formatBool(snapshot.paperRuntime.running)} | SymbolCustom ${formatOptionalRuntime(snapshot.symbolCustomRuntime)}`,
+  ];
+  if (problems.length) {
+    lines.push(`\u{26A0}\u{FE0F} 待处理: ${problems.map((alert) => escapeHtml(alertLabel(alert.code))).join('、')}`);
+    lines.push(`(持续 ${getAlertConfirmMinutes()} 分钟还没好会再单独提醒)`);
+  }
+  lines.push(`主机 ${escapeHtml(snapshot.host)} | 内存 ${snapshot.memory.rssMb} MB`);
+  lines.push(tgFormat.mt5TimeLine(snapshot.checkedAt));
+  return lines.join('\n');
+}
+
+function formatAccountLine(account) {
+  if (!account) return '';
+  const parts = [];
+  if (account.login) parts.push(`#${escapeHtml(account.login)}`);
+  if (Number.isFinite(Number(account.equity))) {
+    parts.push(`净值 ${Number(account.equity).toFixed(2)} ${escapeHtml(account.currency || '')}`.trim());
+  }
+  return parts.length ? ` | ${parts.join(' ')}` : '';
+}
+
+async function readLiveAccount() {
+  const service = getScopedMt5Service('live');
+  if (!service || typeof service.getAccountInfo !== 'function') return null;
+  if (!safeCall(() => Boolean(service.isConnected?.()), false)) return null;
+  try {
+    const info = await Promise.race([
+      service.getAccountInfo(),
+      new Promise((resolve) => {
+        const timer = setTimeout(() => resolve(null), 5000);
+        if (typeof timer.unref === 'function') timer.unref();
+      }),
+    ]);
+    if (!info) return null;
+    const source = info.accountInfo && typeof info.accountInfo === 'object' ? { ...info, ...info.accountInfo } : info;
+    return {
+      login: source.login || null,
+      equity: source.equity ?? source.balance ?? null,
+      currency: source.currency || '',
+    };
+  } catch (_) {
+    return null;
+  }
 }
 
 function buildSummaryMessage(snapshot, options = {}) {
   const activeAlertCount = evaluateSnapshot(snapshot).length;
   const lines = [
-    '<b>[HEARTBEAT SUMMARY]</b>',
-    `<b>${escapeHtml(options.title || 'Runtime heartbeat summary')}</b>`,
-    `<b>Host:</b> ${escapeHtml(snapshot.host)}`,
-    `<b>Checked:</b> ${escapeHtml(snapshot.checkedAt)}`,
-    `<b>Uptime:</b> ${formatDuration(snapshot.uptimeSeconds)} | <b>RSS:</b> ${snapshot.memory.rssMb} MB`,
-    `<b>MT5:</b> live ${formatBool(snapshot.mt5.live.connected)} | paper ${formatBool(snapshot.mt5.paper.connected)}`,
-    `<b>Runtime:</b> paper ${formatBool(snapshot.paperRuntime.running)} | SymbolCustom ${formatOptionalRuntime(snapshot.symbolCustomRuntime)}`,
-    `<b>Data Sync:</b> ${formatDataSync(snapshot.dataSync)}`,
-    `<b>Decision Audit:</b> ${formatDecisionAudit(snapshot.decisionAudit)}`,
-    `<b>Active Alerts:</b> ${activeAlertCount}`,
+    `<b>${escapeHtml(options.title || '运行状态')}</b>`,
+    `MT5: 实盘 ${formatBool(snapshot.mt5.live.connected)} | 模拟 ${formatBool(snapshot.mt5.paper.connected)}`,
+    `运行器: 模拟盘 ${formatBool(snapshot.paperRuntime.running)} | SymbolCustom ${formatOptionalRuntime(snapshot.symbolCustomRuntime)}`,
+    `数据备份: ${formatDataSync(snapshot.dataSync)}`,
+    `信号扫描: ${formatDecisionAudit(snapshot.decisionAudit)}`,
+    `当前告警: ${activeAlertCount}`,
+    `主机 ${escapeHtml(snapshot.host)} | 运行 ${formatDuration(snapshot.uptimeSeconds)} | 内存 ${snapshot.memory.rssMb} MB`,
+    tgFormat.mt5TimeLine(snapshot.checkedAt),
   ];
   return lines.join('\n');
 }
@@ -537,7 +631,6 @@ function isSymbolCustomRuntimeExpected(status) {
 function shouldAlertNoScanActivity() {
   return parseBoolean(process.env.TRADING_ENABLED, false)
     || parseBoolean(process.env.PAPER_TRADING_ENABLED, false)
-    || parseBoolean(process.env.SYMBOL_CUSTOM_PAPER_ENABLED, false)
     || parseBoolean(process.env.TELEGRAM_ALERT_NO_SCAN_ALWAYS, false);
 }
 
@@ -547,8 +640,13 @@ function loadOptionalSymbolCustomRuntime() {
   return require(servicePath);
 }
 
+// On by default once Telegram is configured, so MT5 disconnects and stopped
+// runtimes are reported without a separate switch. Set
+// TELEGRAM_HEARTBEAT_ENABLED=false to turn it off.
 function isHeartbeatEnabled() {
-  return parseBoolean(process.env.TELEGRAM_HEARTBEAT_ENABLED, false);
+  const telegramConfigured = Boolean(String(process.env.TELEGRAM_TOKEN || process.env.TELEGRAM_BOT_TOKEN || '').trim()
+    && String(process.env.TELEGRAM_CHAT_ID || '').trim());
+  return parseBoolean(process.env.TELEGRAM_HEARTBEAT_ENABLED, telegramConfigured);
 }
 
 function getIntervalMinutes() {
@@ -556,7 +654,15 @@ function getIntervalMinutes() {
 }
 
 function getSummaryIntervalMinutes() {
-  return getPositiveNumber(process.env.TELEGRAM_HEARTBEAT_SUMMARY_INTERVAL_MINUTES, DEFAULT_SUMMARY_INTERVAL_MINUTES);
+  return getNonNegativeNumber(process.env.TELEGRAM_HEARTBEAT_SUMMARY_INTERVAL_MINUTES, DEFAULT_SUMMARY_INTERVAL_MINUTES);
+}
+
+function getAlertConfirmMinutes() {
+  return getNonNegativeNumber(process.env.TELEGRAM_ALERT_CONFIRM_MINUTES, DEFAULT_ALERT_CONFIRM_MINUTES);
+}
+
+function getStartupSummaryDelaySeconds() {
+  return getNonNegativeNumber(process.env.TELEGRAM_STARTUP_SUMMARY_DELAY_SECONDS, DEFAULT_STARTUP_SUMMARY_DELAY_SECONDS);
 }
 
 function getMemoryAlertMb() {
@@ -608,18 +714,18 @@ function formatDuration(seconds) {
   const hours = Math.floor((total % 86400) / 3600);
   const minutes = Math.floor((total % 3600) / 60);
   const parts = [];
-  if (days) parts.push(`${days}d`);
-  if (hours) parts.push(`${hours}h`);
-  if (minutes || parts.length === 0) parts.push(`${minutes}m`);
-  return parts.join(' ');
+  if (days) parts.push(`${days}天`);
+  if (hours) parts.push(`${hours}小时`);
+  if (minutes || parts.length === 0) parts.push(`${minutes}分`);
+  return parts.join('');
 }
 
 function formatBool(value) {
-  return value ? 'OK' : 'DOWN';
+  return value ? '\u{2705}' : '\u{274C}';
 }
 
 function formatOptionalRuntime(status) {
-  if (!status?.available) return 'n/a';
+  if (!status?.available) return '-';
   return formatBool(status.running);
 }
 
@@ -653,6 +759,8 @@ module.exports = runtimeHeartbeatService;
 module.exports.ALERT_TYPES = ALERT_TYPES;
 module.exports._internals = {
   buildAlertMessage,
+  buildResolvedMessage,
+  buildStartupMessage,
   buildSummaryMessage,
   evaluateSnapshot,
   parseBoolean,

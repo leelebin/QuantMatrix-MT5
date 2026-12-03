@@ -193,45 +193,79 @@ describe('symbolCustomService CRUD', () => {
     expect(tradeExecutor.executeTrade).not.toHaveBeenCalled();
   });
 
-  test('same symbol keeps only one isPrimaryLive record when multiple live primaries are not allowed', async () => {
+  test('same symbol keeps only one live config: the older live config drops back to paper', async () => {
     const { service } = loadService();
     const first = await service.createSymbolCustom({
       symbol: 'USDJPY',
       symbolCustomName: 'USDJPY_Primary_A',
-      isPrimaryLive: true,
+      status: 'live_ready',
+      runMode: 'live',
     });
     const second = await service.createSymbolCustom({
       symbol: 'USDJPY',
       symbolCustomName: 'USDJPY_Primary_B',
-      isPrimaryLive: true,
+      status: 'live_ready',
+      runMode: 'live',
     });
 
     const rows = await service.getSymbolCustomsBySymbol('USDJPY');
-    const primaryRows = rows.filter((row) => row.isPrimaryLive === true);
+    const liveRows = rows.filter((row) => row.runMode === 'live');
 
+    expect(second.symbolCustom.runMode).toBe('live');
     expect(second.symbolCustom.isPrimaryLive).toBe(true);
-    expect(primaryRows).toHaveLength(1);
-    expect(primaryRows[0]._id).toBe(second.symbolCustom._id);
-    expect(rows.find((row) => row._id === first.symbolCustom._id).isPrimaryLive).toBe(false);
+    expect(liveRows).toHaveLength(1);
+    expect(liveRows[0]._id).toBe(second.symbolCustom._id);
+    const demoted = rows.find((row) => row._id === first.symbolCustom._id);
+    expect(demoted.runMode).toBe('paper');
+    expect(demoted.isPrimaryLive).toBe(false);
+    expect(demoted.paperEnabled).toBe(true);
   });
 
-  test('updating isPrimaryLive true demotes the previous primary for the same symbol', async () => {
+  test('runMode live is refused unless status is validated or live_ready', async () => {
+    const { service } = loadService();
+    await expect(service.createSymbolCustom({
+      symbol: 'USDJPY',
+      symbolCustomName: 'USDJPY_Draft_Live',
+      runMode: 'live',
+    })).rejects.toMatchObject({ statusCode: 400 });
+
+    const created = await service.createSymbolCustom({
+      symbol: 'USDJPY',
+      symbolCustomName: 'USDJPY_Paper',
+      status: 'paper_testing',
+      runMode: 'paper',
+    });
+    await expect(service.updateSymbolCustom(created.symbolCustom._id, { runMode: 'live' }))
+      .rejects.toMatchObject({ statusCode: 400 });
+    const promoted = await service.updateSymbolCustom(created.symbolCustom._id, { runMode: 'live', status: 'live_ready' });
+    expect(promoted.symbolCustom).toEqual(expect.objectContaining({
+      runMode: 'live',
+      paperEnabled: true,
+      liveEnabled: true,
+      allowLive: true,
+      isPrimaryLive: true,
+    }));
+  });
+
+  test('switching a config to live demotes the previous live config for the same symbol', async () => {
     const { service } = loadService();
     const first = await service.createSymbolCustom({
       symbol: 'GBPJPY',
       symbolCustomName: 'GBPJPY_Primary_A',
-      isPrimaryLive: true,
+      status: 'live_ready',
+      runMode: 'live',
     });
     const second = await service.createSymbolCustom({
       symbol: 'GBPJPY',
       symbolCustomName: 'GBPJPY_Primary_B',
+      status: 'validated',
     });
 
-    await service.updateSymbolCustom(second.symbolCustom._id, { isPrimaryLive: true });
+    await service.updateSymbolCustom(second.symbolCustom._id, { runMode: 'live' });
     const rows = await service.getSymbolCustomsBySymbol('GBPJPY');
 
-    expect(rows.find((row) => row._id === second.symbolCustom._id).isPrimaryLive).toBe(true);
-    expect(rows.find((row) => row._id === first.symbolCustom._id).isPrimaryLive).toBe(false);
+    expect(rows.find((row) => row._id === second.symbolCustom._id).runMode).toBe('live');
+    expect(rows.find((row) => row._id === first.symbolCustom._id).runMode).toBe('paper');
   });
 
   test('sync adds missing parameters and parameterSchema fields from registered logic', async () => {

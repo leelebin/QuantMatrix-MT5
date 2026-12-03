@@ -28,11 +28,9 @@ const {
 } = require('../utils/tradeDataCapture');
 const { buildManagedPositionState } = require('../utils/positionExitState');
 const auditService = require('./auditService');
-const { getStrategyInstance } = require('./strategyInstanceService');
 const { getInstrument, INSTRUMENT_CATEGORIES } = require('../config/instruments');
 const RiskProfile = require('../models/RiskProfile');
 const indicatorService = require('./indicatorService');
-const strategyEngine = require('./strategyEngine');
 const tradeManagementService = require('./tradeManagementService');
 const directionControlRuntimeService = require('./directionControlRuntimeService');
 const postBreakevenCandleCaptureService = require('./postBreakevenCandleCaptureService');
@@ -45,7 +43,7 @@ const {
   getScanReason,
   resolveCategoryContext,
   toIsoOrNull,
-} = require('./assignmentRuntimeService');
+} = require('./runtimeCadence');
 const {
   markCaptureAttempt,
   mergeCandlesIntoCapture,
@@ -432,20 +430,12 @@ class PositionMonitor {
 
   async _buildPositionContexts(positions, now, forcedSyncReason = null) {
     const contexts = [];
-    const strategyInstanceCache = new Map();
     let ensuredCalendar = false;
 
-    const getCachedStrategyInstance = async (position) => {
-      const strategyName = position?.strategy;
-      if (!strategyName) return null;
-      const cacheKey = `${position.symbol}:${strategyName}`;
-      if (!strategyInstanceCache.has(cacheKey)) {
-        strategyInstanceCache.set(cacheKey, getStrategyInstance(position.symbol, strategyName, {
-          scope: 'live',
-        }).catch(() => null));
-      }
-      return strategyInstanceCache.get(cacheKey);
-    };
+    // Legacy classic-strategy instances were removed. SymbolCustom positions never
+    // resolved to one (the lookup always returned null), so policy falls back to
+    // the active risk profile exactly as before.
+    const getCachedStrategyInstance = async () => null;
 
     for (const position of positions) {
       const key = this._getPositionKey(position);
@@ -643,74 +633,6 @@ class PositionMonitor {
     return metadata;
   }
 
-  _isOpposingDirection(positionType, signalDirection) {
-    const positionSide = String(positionType || '').toUpperCase();
-    const signalSide = String(signalDirection || '').toUpperCase();
-    return (positionSide === 'BUY' && signalSide === 'SELL')
-      || (positionSide === 'SELL' && signalSide === 'BUY');
-  }
-
-  _extractSignalDirection(result) {
-    if (!result || typeof result !== 'object') return null;
-    const signal = String(result.signal || '').toUpperCase();
-    if (signal === 'BUY' || signal === 'SELL') return signal;
-    const setupDirection = String(result.setupDirection || '').toUpperCase();
-    if (result.setupActive === true && (setupDirection === 'BUY' || setupDirection === 'SELL')) {
-      return setupDirection;
-    }
-    return null;
-  }
-
-  _probeOpposingStrategySignal({
-    position,
-    strategyInstance,
-    candles,
-    higherTfCandles,
-    entryCandles,
-    context,
-  }) {
-    if (!position?.symbol || !position?.strategy || !Array.isArray(candles) || candles.length < 50) {
-      return { opposingSignal: false, details: null };
-    }
-    if (!strategyEngine || typeof strategyEngine.analyzeSymbol !== 'function') {
-      return { opposingSignal: false, details: null };
-    }
-
-    try {
-      const result = strategyEngine.analyzeSymbol(
-        position.symbol,
-        position.strategy,
-        candles,
-        higherTfCandles || null,
-        entryCandles || null,
-        {
-          ...(strategyInstance || {}),
-          scanMode: 'monitor',
-          scanReason: 'invalidation_probe',
-          category: context?.category || null,
-          categoryFallback: context?.categoryFallback === true,
-          recordSignal: false,
-        }
-      );
-      const signalDirection = this._extractSignalDirection(result);
-      return {
-        opposingSignal: this._isOpposingDirection(position.type, signalDirection),
-        details: {
-          signal: result?.signal || 'NONE',
-          setupActive: result?.setupActive === true,
-          setupDirection: result?.setupDirection || null,
-          status: result?.status || null,
-          reason: result?.reason || result?.filterReason || null,
-        },
-      };
-    } catch (err) {
-      return {
-        opposingSignal: false,
-        details: { error: err && err.message ? err.message : String(err) },
-      };
-    }
-  }
-
   async _capturePostBreakevenCandles(positions = [], now = new Date()) {
     const requestedNow = now instanceof Date ? now : new Date(now);
     const captureNow = Number.isFinite(requestedNow.getTime()) && requestedNow.getTime() > Date.now()
@@ -779,22 +701,13 @@ class PositionMonitor {
     }
 
     const contextByKey = new Map(contexts.map((ctx) => [ctx.key, ctx]));
-    const strategyInstanceCache = new Map();
     const candleCache = new Map();
     const priceCache = new Map();
 
-    const getCachedStrategyInstance = async (position) => {
-      const strategyName = position?.strategy;
-      if (!strategyName) return null;
-      const cacheKey = `${position.symbol}:${strategyName}`;
-      if (!strategyInstanceCache.has(cacheKey)) {
-        strategyInstanceCache.set(
-          cacheKey,
-          getStrategyInstance(position.symbol, strategyName, { activeProfile, scope: 'live' }).catch(() => null)
-        );
-      }
-      return strategyInstanceCache.get(cacheKey);
-    };
+    // Legacy classic-strategy instances were removed. SymbolCustom positions never
+    // resolved to one (the lookup always returned null), so policy falls back to
+    // the active risk profile exactly as before.
+    const getCachedStrategyInstance = async () => null;
 
     const fetchPrice = async (symbol) => {
       if (priceCache.has(symbol)) return priceCache.get(symbol);
@@ -849,12 +762,6 @@ class PositionMonitor {
             || executionConfig?.timeframe
             || 'H1';
           const candles = await fetchCandles(position.symbol, timeframe);
-          const higherTfCandles = executionConfig?.higherTimeframe
-            ? await fetchCandles(position.symbol, executionConfig.higherTimeframe)
-            : null;
-          const entryCandles = executionConfig?.entryTimeframe
-            ? await fetchCandles(position.symbol, executionConfig.entryTimeframe)
-            : null;
           let indicators = null;
           if (Array.isArray(candles) && candles.length >= 50) {
             const closes = candles.map((c) => Number(c.close)).filter(Number.isFinite);
@@ -864,19 +771,13 @@ class PositionMonitor {
               indicators = null;
             }
           }
-          const opposingSignalProbe = this._probeOpposingStrategySignal({
-            position,
-            strategyInstance,
-            candles,
-            higherTfCandles,
-            entryCandles,
-            context: ctx,
-          });
           invalidationContext = {
             candles: candles || [],
             indicators,
-            opposingSignal: opposingSignalProbe.opposingSignal,
-            opposingSignalDetails: opposingSignalProbe.details,
+            // The opposing-signal probe re-ran the legacy classic strategy on the
+            // position; it never matched SymbolCustom positions and was removed.
+            opposingSignal: false,
+            opposingSignalDetails: null,
             higherTrendChanged: false,
           };
         }

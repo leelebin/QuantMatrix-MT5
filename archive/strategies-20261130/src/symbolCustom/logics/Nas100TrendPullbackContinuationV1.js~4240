@@ -1,0 +1,1 @@
+const BaseSymbolCustom = require('../BaseSymbolCustom');

@@ -33,7 +33,7 @@ jest.mock('../src/models/TradeLog', () => ({
 
 jest.mock('../src/models/Strategy', () => ({
   initDefaults: jest.fn(),
-}));
+}), { virtual: true });
 
 jest.mock('../src/models/ExecutionAudit', () => ({
   create: jest.fn(),
@@ -44,7 +44,7 @@ jest.mock('../src/models/RiskProfile', () => ({}));
 jest.mock('../src/services/strategyEngine', () => ({
   getStrategiesInfo: jest.fn(() => []),
   analyzeAll: jest.fn(),
-}));
+}), { virtual: true });
 
 jest.mock('../src/services/riskManager', () => ({
   validateTrade: jest.fn(),
@@ -73,7 +73,7 @@ jest.mock('../src/services/auditService', () => ({}));
 
 jest.mock('../src/services/strategyInstanceService', () => ({
   getStrategyInstance: jest.fn(),
-}));
+}), { virtual: true });
 
 jest.mock('../src/services/strategyDailyStopService', () => ({
   getActiveConfig: jest.fn(),
@@ -94,7 +94,7 @@ jest.mock('../src/services/assignmentRuntimeService', () => ({
   listActiveAssignments: jest.fn(),
   resolveCategoryContext: jest.fn(),
   toIsoOrNull: jest.fn((value) => (value ? new Date(value).toISOString() : null)),
-}));
+}), { virtual: true });
 
 const paperTradingService = require('../src/services/paperTradingService');
 const { paperPositionsDb, paperTradingStateDb } = require('../src/config/db');

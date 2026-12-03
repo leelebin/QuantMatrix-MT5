@@ -79,20 +79,6 @@ jest.mock('../src/services/riskManager', () => ({
   syncAccountState: jest.fn(),
 }));
 
-jest.mock('../src/services/strategyInstanceService', () => ({
-  getStrategyInstance: jest.fn(),
-}));
-
-jest.mock('../src/services/strategyEngine', () => ({
-  strategies: {
-    Breakout: {
-      evaluateExit: jest.fn(),
-    },
-  },
-  getStrategiesInfo: jest.fn(),
-  analyzeAll: jest.fn(),
-}));
-
 jest.mock('../src/models/TradeLog', () => ({
   logOpen: jest.fn(),
   logClose: jest.fn(),
@@ -103,8 +89,6 @@ const { paperPositionsDb, tradeLogDb } = require('../src/config/db');
 const mt5Service = require('../src/services/mt5Service');
 const websocketService = require('../src/services/websocketService');
 const economicCalendarService = require('../src/services/economicCalendarService');
-const strategyEngine = require('../src/services/strategyEngine');
-const { getStrategyInstance } = require('../src/services/strategyInstanceService');
 const paperTradingService = require('../src/services/paperTradingService');
 const { getPositionCloseCoordinator } = require('../src/services/positionCloseCoordinator');
 const TradeLog = require('../src/models/TradeLog');
@@ -168,12 +152,6 @@ describe('paperTradingService trailing-stop runtime', () => {
     mt5Service.partialClosePosition.mockResolvedValue({ success: true });
     economicCalendarService.ensureCalendar.mockResolvedValue([]);
     economicCalendarService.isInBlackout.mockReturnValue({ blocked: false });
-    getStrategyInstance.mockResolvedValue({
-      enabled: true,
-      source: 'default',
-      parameters: {},
-      newsBlackout: { enabled: true, beforeMinutes: 40, afterMinutes: 20, impactLevels: ['High'] },
-    });
   });
 
   test('_runTrailingStops routes partials to the paper coordinator and stops same-cycle management', async () => {
@@ -193,21 +171,11 @@ describe('paperTradingService trailing-stop runtime', () => {
       atrAtEntry: 0.001,
       exitPlan: buildExitPlan({
         partials: [{ atProfitAtr: 1.0, closeFraction: 0.4, label: 'tp1' }],
-        adaptiveEvaluator: 'Breakout',
       }),
       partialsExecutedIndices: [],
       maxFavourablePrice: 1.1,
       openedAt: '2026-04-12T02:00:00.000Z',
     };
-
-    strategyEngine.strategies.Breakout.evaluateExit.mockReturnValue({
-      trailing: {
-        enabled: true,
-        startAtrMultiple: 1.0,
-        distanceAtrMultiple: 0.5,
-        mode: 'atr',
-      },
-    });
 
     paperPositionsDb.find
       .mockResolvedValueOnce([position])
@@ -223,7 +191,6 @@ describe('paperTradingService trailing-stop runtime', () => {
 
     await paperTradingService._runTrailingStops();
 
-    expect(strategyEngine.strategies.Breakout.evaluateExit).toHaveBeenCalled();
     expect(getPositionCloseCoordinator).toHaveBeenCalledWith('paper', mt5Service);
     expect(mockPartialCoordinator.requestPartial).toHaveBeenCalledWith('paper-1', 0.2, { source: 'trailing', index: 0 });
     expect(mt5Service.partialClosePosition).not.toHaveBeenCalled();
@@ -278,7 +245,7 @@ describe('paperTradingService trailing-stop runtime', () => {
     );
   });
 
-  test('_buildPositionContexts prioritizes news > just opened > protected and only treats partials as protected after non-negative stop', async () => {
+  test('_buildPositionContexts prioritizes just opened > protected and only treats partials as protected after non-negative stop', async () => {
     const now = new Date('2026-04-24T00:10:00.000Z');
     economicCalendarService.isInBlackout.mockImplementation((symbol) => ({
       blocked: symbol === 'XAUUSD',
@@ -354,9 +321,11 @@ describe('paperTradingService trailing-stop runtime', () => {
     ], now);
 
     const byId = Object.fromEntries(contexts.map((context) => [context.position._id, context]));
+    // News fast mode came only from legacy classic-strategy instances, which
+    // were removed; a recently opened position is now just_opened.
     expect(byId['p-news']).toEqual(expect.objectContaining({
-      state: 'news_fast_mode',
-      scanReason: 'news_fast_mode',
+      state: 'just_opened',
+      scanReason: 'just_opened',
       category: 'metals',
     }));
     expect(byId['p-open']).toEqual(expect.objectContaining({

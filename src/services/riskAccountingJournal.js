@@ -70,7 +70,7 @@ function buildRiskAccountingBatch({ scope, currency, position, dealSummary, poli
   const attribution = positionAttribution(position);
   const sourcePosition = Object.fromEntries(['accountKey', 'mt5PositionId', 'positionId', 'brokerSymbol',
     'resolvedBrokerSymbol', 'symbol', 'type', 'side', 'mt5OrderId', 'mt5EntryDealId', 'fillVolumeSource',
-    'actualFilledVolume', 'fillVolumeReceipt', 'strategy', 'setupTimeframe', 'timeframe', 'plannedRiskAmount']
+    'actualFilledVolume', 'fillVolumeReceipt', 'scope', 'entryBindingVerified', 'strategy', 'setupTimeframe', 'timeframe', 'plannedRiskAmount']
     .filter((key) => position[key] !== undefined).map((key) => [key, clone(position[key])]));
   const body = { version: BATCH_VERSION, accountKey: position.accountKey, scope, currency,
     positionId: checked.positionId, sourceDealsSha256: checked.dealsSha256,

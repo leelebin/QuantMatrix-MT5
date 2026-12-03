@@ -23,7 +23,7 @@ exports.startPaperTrading = async (req, res) => {
 exports.stopPaperTrading = async (req, res) => {
   try {
     const result = await paperTradingService.stop();
-    dailyReportService.stop();
+    // The daily report covers live too, so it keeps running after paper stops.
     res.status(result.success ? 200 : 400).json(result);
   } catch (err) {
     res.status(500).json({ success: false, message: err.message });

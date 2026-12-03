@@ -3,38 +3,19 @@ const crypto = require('crypto');
 const NotificationDelivery = require('../models/NotificationDelivery');
 const SymbolCustom = require('../models/SymbolCustom');
 const { getAffectedCurrencies } = require('../config/newsBlackout');
-const { resolveStrategyParameters } = require('../config/strategyParameters');
-const TrendFollowingStrategy = require('../strategies/TrendFollowingStrategy');
-const MeanReversionStrategy = require('../strategies/MeanReversionStrategy');
-const MultiTimeframeStrategy = require('../strategies/MultiTimeframeStrategy');
-const MomentumStrategy = require('../strategies/MomentumStrategy');
-const BreakoutStrategy = require('../strategies/BreakoutStrategy');
-const VolumeFlowHybridStrategy = require('../strategies/VolumeFlowHybridStrategy');
-const { getTimeframeDurationMs, getPrimaryExecutionTimeframe } = require('../utils/timeframe');
-const { listActiveAssignments } = require('./assignmentRuntimeService');
+const { getTimeframeDurationMs } = require('../utils/timeframe');
+const brokerTime = require('../utils/brokerTime');
 const economicCalendarService = require('./economicCalendarService');
-const indicatorService = require('./indicatorService');
-const { calculateExecutionScore } = require('./executionPolicyService');
 const mt5Service = require('./mt5Service');
 const notificationHubService = require('./notificationHubService');
 const runtimeSessionService = require('./runtimeSessionService');
 const symbolCustomEngine = require('./symbolCustomEngine');
-const volumeFeatureService = require('./volumeFeatureService');
 
 const DEFAULT_MAX_GAP_HOURS = 7 * 24;
 const DEFAULT_ESTIMATED_BOUNDARY_OVERLAP_MINUTES = 2;
 const DEFAULT_CONNECTION_WAIT_MS = 45 * 1000;
 const MAX_CANDLES_PER_SERIES = 100000;
 const HISTORY_WINDOW_SIZE = 251;
-
-const STRATEGY_CLASSES = Object.freeze({
-  TrendFollowing: TrendFollowingStrategy,
-  MeanReversion: MeanReversionStrategy,
-  MultiTimeframe: MultiTimeframeStrategy,
-  Momentum: MomentumStrategy,
-  Breakout: BreakoutStrategy,
-  VolumeFlowHybrid: VolumeFlowHybridStrategy,
-});
 
 function cloneValue(value) {
   if (value === undefined) return undefined;
@@ -128,55 +109,6 @@ function getClosedWindow(candles, timeframe, evaluationMs, limit = HISTORY_WINDO
   return closed.slice(-limit);
 }
 
-function buildRuntimeInstrument(executionConfig, strategyType, parameters) {
-  const resolvedParams = resolveStrategyParameters({
-    strategyType,
-    instrument: executionConfig,
-    storedParameters: parameters || {},
-  });
-
-  return {
-    resolvedParams,
-    instrument: {
-      ...executionConfig,
-      riskParams: {
-        ...(executionConfig?.riskParams || {}),
-        riskPercent: Number(resolvedParams.riskPercent ?? executionConfig?.riskParams?.riskPercent),
-        slMultiplier: Number(resolvedParams.slMultiplier ?? executionConfig?.riskParams?.slMultiplier),
-        tpMultiplier: Number(resolvedParams.tpMultiplier ?? executionConfig?.riskParams?.tpMultiplier),
-      },
-    },
-  };
-}
-
-function buildVolumeFeatureSnapshot(strategyType, candles, resolvedParams) {
-  if (strategyType !== 'VolumeFlowHybrid') return null;
-  const series = volumeFeatureService.buildFeatureSeries(candles, {
-    volumeAvgPeriod: Math.max(5, Math.round(Number(resolvedParams.volume_avg_period) || 20)),
-    deltaSmoothing: Math.max(2, Math.round(Number(resolvedParams.cumulative_delta_smoothing) || 8)),
-  });
-  return series.length > 0 ? series[series.length - 1] : null;
-}
-
-function setHigherTimeframeTrend(strategy, higherCandles, resolvedParams) {
-  if (!strategy || typeof strategy.setHigherTimeframeTrend !== 'function') return;
-  if (!higherCandles || higherCandles.length === 0) {
-    strategy.higherTfTrend = null;
-    return;
-  }
-
-  const closes = higherCandles.map((candle) => candle.close);
-  const ema = indicatorService.ema(closes, Number(resolvedParams.ema_trend) || 200);
-  const latestEma = ema[ema.length - 1];
-  const latestPrice = closes[closes.length - 1];
-  if (Number.isFinite(latestEma) && Number.isFinite(latestPrice)) {
-    strategy.setHigherTimeframeTrend(
-      latestPrice > latestEma ? 'BULLISH' : 'BEARISH',
-      { ema200: latestEma, price: latestPrice }
-    );
-  }
-}
-
 function getRuntimeScopeFlag(runtime = {}, scope, source = 'strategy') {
   if (source === 'symbolCustom') {
     return scope === 'live'
@@ -193,43 +125,6 @@ function resolveActiveScopes(item = {}, snapshot = {}, source = 'strategy') {
   const runtime = snapshot.runtime || null;
   if (!runtime) return availableScopes;
   return availableScopes.filter((scope) => getRuntimeScopeFlag(runtime, scope, source));
-}
-
-function compactAssignment(assignment, scope) {
-  return {
-    source: 'strategy',
-    symbol: assignment.symbol,
-    strategyType: assignment.strategyType,
-    strategyDisplayName: assignment.strategyDisplayName || assignment.strategyType,
-    scopes: [scope],
-    executionConfig: cloneValue(assignment.executionConfig || {}),
-    scopeConfigs: {
-      [scope]: {
-        parameters: cloneValue(assignment.strategyInstance?.parameters || {}),
-        newsBlackout: cloneValue(assignment.strategyInstance?.newsBlackout || null),
-        executionPolicy: cloneValue(assignment.strategyInstance?.executionPolicy || null),
-        parameterSource: assignment.strategyInstance?.source || null,
-      },
-    },
-  };
-}
-
-function mergeAssignmentSnapshots(assignments = []) {
-  const merged = new Map();
-  for (const assignment of assignments) {
-    const key = `${assignment.strategyType}:${assignment.symbol}`;
-    const existing = merged.get(key);
-    if (!existing) {
-      merged.set(key, cloneValue(assignment));
-      continue;
-    }
-    existing.scopes = uniqueStrings([...(existing.scopes || []), ...(assignment.scopes || [])]);
-    existing.scopeConfigs = {
-      ...(existing.scopeConfigs || {}),
-      ...(assignment.scopeConfigs || {}),
-    };
-  }
-  return [...merged.values()];
 }
 
 function compactSymbolCustom(symbolCustom = {}) {
@@ -272,6 +167,15 @@ function inferBrokerOffsetMsFromCandles(candles, timeframe, now = new Date()) {
   }
 
   const durationMs = getReplayTimeframeDurationMs(timeframe);
+  if (brokerTime.isBrokerTimezoneConfigured()) {
+    // A configured broker IANA zone is authoritative (DST-aware); offset at
+    // the latest broker-labelled candle. Without it, keep the guess below.
+    const latestLabel = Array.isArray(candles) ? candles[candles.length - 1]?.time : null;
+    const offsetMs = latestLabel != null
+      ? brokerTime.getBrokerOffsetMsAtLabel(latestLabel, brokerTime.getConfiguredBrokerTimezone())
+      : null;
+    if (Number.isFinite(offsetMs)) return offsetMs;
+  }
   const latest = Array.isArray(candles) ? candles[candles.length - 1] : null;
   const latestMs = toTimeMs(latest?.time);
   const nowMs = toTimeMs(now);
@@ -301,9 +205,6 @@ async function waitForMt5Connection(service, timeoutMs = DEFAULT_CONNECTION_WAIT
 
 async function selectCandleProvider(snapshot, mt5Module = mt5Service) {
   const scopes = new Set();
-  for (const assignment of snapshot.assignments || []) {
-    resolveActiveScopes(assignment, snapshot, 'strategy').forEach((scope) => scopes.add(scope));
-  }
   for (const symbolCustom of snapshot.symbolCustoms || []) {
     resolveActiveScopes(symbolCustom, snapshot, 'symbolCustom').forEach((scope) => scopes.add(scope));
   }
@@ -356,141 +257,6 @@ function createSeriesFetcher({ service, brokerOffsetMs, gapFromMs, gapToMs }) {
     cache.set(key, promise);
     return promise;
   };
-}
-
-async function replayRegularAssignment({
-  assignment,
-  snapshot,
-  fetchSeries,
-  gapFromMs,
-  gapToMs,
-}) {
-  const activeScopes = resolveActiveScopes(assignment, snapshot, 'strategy');
-  if (activeScopes.length === 0) return { signals: [], blocked: 0, evaluations: 0 };
-
-  const StrategyClass = STRATEGY_CLASSES[assignment.strategyType];
-  if (!StrategyClass) throw new Error(`Unsupported strategy: ${assignment.strategyType}`);
-
-  const { preferredScope, config } = selectScopeConfig(assignment, activeScopes);
-  const executionConfig = assignment.executionConfig || {};
-  const runtime = buildRuntimeInstrument(executionConfig, assignment.strategyType, config.parameters || {});
-  const strategy = new StrategyClass();
-  const timeframe = executionConfig.timeframe || '1h';
-  const entryTimeframe = executionConfig.entryTimeframe || null;
-  const higherTimeframe = executionConfig.higherTimeframe || null;
-  const evaluationTimeframe = getPrimaryExecutionTimeframe(executionConfig) || timeframe;
-  const timeframes = uniqueStrings([timeframe, entryTimeframe, higherTimeframe, evaluationTimeframe]);
-  const seriesByTimeframe = {};
-  for (const requestedTimeframe of timeframes) {
-    seriesByTimeframe[requestedTimeframe] = await fetchSeries(assignment.symbol, requestedTimeframe);
-  }
-
-  const evaluationCandles = seriesByTimeframe[evaluationTimeframe] || [];
-  const seen = new Set();
-  const signals = [];
-  let blocked = 0;
-  let evaluations = 0;
-
-  for (const evaluationCandle of evaluationCandles) {
-    const evaluationMs = getCandleCloseMs(evaluationCandle, evaluationTimeframe);
-    if (!Number.isFinite(evaluationMs) || evaluationMs <= gapFromMs || evaluationMs > gapToMs) continue;
-
-    const candles = getClosedWindow(seriesByTimeframe[timeframe], timeframe, evaluationMs);
-    const entryCandles = entryTimeframe
-      ? getClosedWindow(seriesByTimeframe[entryTimeframe], entryTimeframe, evaluationMs)
-      : [];
-    const higherCandles = higherTimeframe
-      ? getClosedWindow(seriesByTimeframe[higherTimeframe], higherTimeframe, evaluationMs)
-      : [];
-    if (candles.length < 50 || (entryTimeframe && entryCandles.length < 50)) continue;
-    evaluations += 1;
-
-    const indicators = indicatorService.calculateForStrategy(
-      assignment.strategyType,
-      candles,
-      runtime.resolvedParams
-    );
-    const entryIndicators = ['TrendFollowing', 'MultiTimeframe'].includes(assignment.strategyType)
-      && entryCandles.length > 0
-      ? indicatorService.calculateForStrategy(assignment.strategyType, entryCandles, runtime.resolvedParams)
-      : null;
-    setHigherTimeframeTrend(strategy, higherCandles, runtime.resolvedParams);
-
-    const result = strategy.analyze(candles, indicators, runtime.instrument, {
-      higherTfCandles: higherCandles,
-      entryCandles,
-      entryIndicators,
-      volumeFeatureSnapshot: buildVolumeFeatureSnapshot(
-        assignment.strategyType,
-        candles,
-        runtime.resolvedParams
-      ),
-      strategyParams: runtime.resolvedParams,
-    });
-    if (!result || result.signal === 'NONE') continue;
-
-    const signalTime = new Date(evaluationMs).toISOString();
-    const signalRecord = {
-      source: 'strategy',
-      scopes: activeScopes,
-      preferredScope,
-      symbol: assignment.symbol,
-      strategy: assignment.strategyType,
-      signal: result.signal,
-      timeframe: result.entryTimeframe || result.setupTimeframe || evaluationTimeframe,
-      setupTimeframe: result.setupTimeframe || timeframe,
-      entryTimeframe: result.entryTimeframe || entryTimeframe,
-      signalTime,
-      setupCandleTime: result.setupCandleTime || candles[candles.length - 1]?.time || null,
-      entryCandleTime: result.entryCandleTime || entryCandles[entryCandles.length - 1]?.time || null,
-      direction: result.signal,
-      confidence: result.confidence ?? null,
-      rawConfidence: result.confidence ?? null,
-      estimatedEntryPrice: Number(evaluationCandle.open),
-      sl: result.sl ?? null,
-      tp: result.tp ?? null,
-      reason: result.reason || '',
-      triggerReason: result.triggerReason || '',
-      marketQualityScore: result.marketQualityScore ?? null,
-      marketQualityThreshold: result.marketQualityThreshold ?? null,
-      indicatorsSnapshot: cloneValue(result.indicatorsSnapshot || null),
-      parameters: cloneValue(runtime.resolvedParams),
-      parameterSource: config.parameterSource || null,
-    };
-
-    const execution = calculateExecutionScore(signalRecord, config.executionPolicy || undefined, {
-      sameDirectionSymbolPositions: 0,
-      sameDirectionCategoryPositions: 0,
-    });
-    signalRecord.executionScore = execution.score;
-    signalRecord.executionScoreDetails = execution.details;
-    signalRecord.rawConfidence = execution.rawConfidence;
-    const minimumScore = Number(config.executionPolicy?.minExecutionScore);
-    if (Number.isFinite(minimumScore) && execution.score < minimumScore) {
-      blocked += 1;
-      continue;
-    }
-
-    const newsConfig = config.newsBlackout || null;
-    if (newsConfig?.enabled) {
-      const blackout = economicCalendarService.isInBlackout(
-        assignment.symbol,
-        new Date(evaluationMs),
-        newsConfig
-      );
-      if (blackout.blocked) {
-        blocked += 1;
-        continue;
-      }
-    }
-
-    const fingerprint = buildSignalFingerprint(signalRecord);
-    if (seen.has(fingerprint)) continue;
-    seen.add(fingerprint);
-    signals.push(signalRecord);
-  }
-
-  return { signals, blocked, evaluations };
 }
 
 async function replaySymbolCustom({
@@ -595,42 +361,39 @@ async function replaySymbolCustom({
 }
 
 function buildTelegramMessage(scan = {}) {
+  const tgFormat = require('./telegramFormat');
   const durationMinutes = Math.max(0, Math.round(Number(scan.gap?.durationMs || 0) / 60000));
+  const signalCount = scan.signals?.length || 0;
   const lines = [
-    '<b>[MISSED SIGNAL RECOVERY]</b>',
-    `<b>Status:</b> ${scan.status}`,
-    `<b>Offline:</b> ${scan.gap?.from || '--'} -> ${scan.gap?.to || '--'} (${durationMinutes}m)`,
-    `<b>Config:</b> ${scan.configSource || 'unknown'}`,
-    `<b>Checked:</b> ${scan.assignmentCount || 0} strategies | ${scan.symbolCustomCount || 0} SymbolCustom`,
-    `<b>Signals:</b> ${scan.signals?.length || 0} | <b>Filtered:</b> ${scan.blockedCount || 0} | <b>Errors:</b> ${scan.errors?.length || 0}`,
+    signalCount > 0
+      ? `\u{1F514} <b>停机期间漏掉 ${signalCount} 个入场信号</b>`
+      : `\u{26A0}\u{FE0F} <b>漏信号检查: ${scan.status === 'COMPLETE' ? '完成但有错误' : '失败'}</b>`,
+    `停机 ${tgFormat.formatMt5Time(scan.gap?.from) || '--'} → ${tgFormat.formatMt5Time(scan.gap?.to) || '--'} (${durationMinutes}分, MT5时间)`,
+    `检查 ${scan.symbolCustomCount || 0} 个 SymbolCustom | 信号 ${signalCount} | 被过滤 ${scan.blockedCount || 0} | 错误 ${scan.errors?.length || 0}`,
   ];
 
-  if (scan.signals?.length) {
-    lines.push('', '<b>Missed entry signals</b>');
+  if (signalCount) {
+    lines.push('', '<b>漏掉的信号 (K线时间, 未自动补单)</b>');
     for (const signal of scan.signals) {
       const name = signal.source === 'symbolCustom'
         ? signal.symbolCustomName
         : signal.strategy;
-      const confidence = Number.isFinite(Number(signal.confidence))
-        ? ` | Q ${Math.round(Number(signal.confidence) * (Number(signal.confidence) <= 1 ? 100 : 1))}%`
-        : '';
+      const scopes = (signal.scopes || []).map((scope) => (scope === 'live' ? '实盘' : '模拟')).join('+');
       lines.push(
-        `${signal.signalTime} | [${(signal.scopes || []).join('+').toUpperCase()}] `
-        + `${signal.symbol} ${name} ${signal.timeframe || ''} ${signal.direction}${confidence}`
+        `${String(signal.signalTime || '').replace('T', ' ').slice(0, 16)} | [${scopes}] `
+        + `${signal.symbol} ${signal.direction} ${name} ${signal.timeframe || ''}`
       );
-      if (signal.reason) lines.push(`Reason: ${signal.reason}`);
     }
-  } else if (scan.status === 'COMPLETE') {
-    lines.push('', 'No missed entry signals were found in the offline interval.');
+  } else if (scan.status === 'COMPLETE' && !scan.errors?.length) {
+    lines.push('', '停机期间没有漏掉入场信号');
   }
 
   if (scan.errors?.length) {
-    lines.push('', '<b>Errors</b>');
-    for (const error of scan.errors.slice(0, 20)) {
+    lines.push('', '<b>错误</b>');
+    for (const error of scan.errors.slice(0, 10)) {
       lines.push(`${error.target || error.scope || 'replay'}: ${error.message}`);
     }
   }
-  lines.push('', `<b>History:</b> ${scan.historyPath || '--'}`);
   return lines.join('\n');
 }
 
@@ -649,7 +412,6 @@ async function findLegacyLastSeenAt() {
 
 class MissedSignalRecoveryService {
   constructor(dependencies = {}) {
-    this.assignmentService = dependencies.assignmentService || { listActiveAssignments };
     this.SymbolCustomModel = dependencies.SymbolCustomModel || SymbolCustom;
     this.runtimeSession = dependencies.runtimeSession || runtimeSessionService;
     this.notificationHub = dependencies.notificationHub || notificationHubService;
@@ -660,15 +422,7 @@ class MissedSignalRecoveryService {
   }
 
   async buildRuntimeSnapshot() {
-    const [liveAssignments, paperAssignments, symbolCustoms] = await Promise.all([
-      this.assignmentService.listActiveAssignments({ scope: 'live' }),
-      this.assignmentService.listActiveAssignments({ scope: 'paper' }),
-      this.SymbolCustomModel.findAll({}),
-    ]);
-    const compact = [
-      ...liveAssignments.map((assignment) => compactAssignment(assignment, 'live')),
-      ...paperAssignments.map((assignment) => compactAssignment(assignment, 'paper')),
-    ];
+    const symbolCustoms = await this.SymbolCustomModel.findAll({});
 
     return {
       capturedAt: new Date().toISOString(),
@@ -679,7 +433,9 @@ class MissedSignalRecoveryService {
         symbolCustomLiveEnabled: process.env.SYMBOL_CUSTOM_LIVE_ENABLED === 'true',
         symbolCustomLiveExecutionEnabled: process.env.SYMBOL_CUSTOM_LIVE_EXECUTION_ENABLED === 'true',
       },
-      assignments: mergeAssignmentSnapshots(compact),
+      // Legacy classic-strategy assignments were removed; kept empty for
+      // compatibility with session snapshots written by older versions.
+      assignments: [],
       symbolCustoms: symbolCustoms
         .filter((item) => item.paperEnabled === true || item.liveEnabled === true)
         .map(compactSymbolCustom),
@@ -812,8 +568,10 @@ class MissedSignalRecoveryService {
       scan.status = 'FAILED';
     }
 
+    // Only bother the operator when something was actually missed or broke.
+    const worthNotifying = scan.signals.length > 0 || scan.errors.length > 0 || scan.status !== 'COMPLETE';
     try {
-      await this.notificationHub.enqueueTelegram({
+      if (worthNotifying) await this.notificationHub.enqueueTelegram({
         type: 'missed_signal_recovery',
         scope: 'runtime',
         priority: scan.signals.length > 0 ? 9 : 5,
@@ -836,13 +594,10 @@ class MissedSignalRecoveryService {
   }
 
   async _replaySnapshot({ snapshot, gapFromMs, gapToMs, errors }) {
-    const regularAssignments = (snapshot.assignments || []).filter(
-      (assignment) => resolveActiveScopes(assignment, snapshot, 'strategy').length > 0
-    );
     const symbolCustoms = (snapshot.symbolCustoms || []).filter(
       (item) => resolveActiveScopes(item, snapshot, 'symbolCustom').length > 0
     );
-    if (regularAssignments.length === 0 && symbolCustoms.length === 0) {
+    if (symbolCustoms.length === 0) {
       return {
         signals: [],
         blockedCount: 0,
@@ -856,10 +611,8 @@ class MissedSignalRecoveryService {
 
     const provider = await selectCandleProvider(snapshot, this.mt5Module);
     errors.push(...provider.errors);
-    const reference = regularAssignments[0] || symbolCustoms[0];
-    const referenceTimeframe = reference.executionConfig
-      ? (getPrimaryExecutionTimeframe(reference.executionConfig) || reference.executionConfig.timeframe || '1m')
-      : (reference.timeframes?.entryTimeframe || reference.timeframes?.setupTimeframe || '1m');
+    const reference = symbolCustoms[0];
+    const referenceTimeframe = reference.timeframes?.entryTimeframe || reference.timeframes?.setupTimeframe || '1m';
     const latest = await provider.service.getCandles(reference.symbol, referenceTimeframe, null, 5);
     const brokerOffsetMs = inferBrokerOffsetMsFromCandles(latest, referenceTimeframe, new Date(gapToMs));
     const fetchSeries = createSeriesFetcher({
@@ -872,26 +625,6 @@ class MissedSignalRecoveryService {
     const signals = [];
     let blockedCount = 0;
     let evaluationCount = 0;
-    for (const assignment of regularAssignments) {
-      try {
-        const result = await replayRegularAssignment({
-          assignment,
-          snapshot,
-          fetchSeries,
-          gapFromMs,
-          gapToMs,
-        });
-        signals.push(...result.signals);
-        blockedCount += result.blocked;
-        evaluationCount += result.evaluations;
-      } catch (error) {
-        errors.push({
-          target: `${assignment.strategyType}:${assignment.symbol}`,
-          message: error.message,
-        });
-      }
-    }
-
     for (const symbolCustom of symbolCustoms) {
       try {
         const result = await replaySymbolCustom({
@@ -917,7 +650,7 @@ class MissedSignalRecoveryService {
       signals,
       blockedCount,
       evaluationCount,
-      assignmentCount: regularAssignments.length,
+      assignmentCount: 0,
       symbolCustomCount: symbolCustoms.length,
       candleScope: provider.scope,
       brokerOffsetMs,
@@ -941,17 +674,13 @@ module.exports.MissedSignalRecoveryService = MissedSignalRecoveryService;
 module.exports._internals = {
   DEFAULT_MAX_GAP_HOURS,
   buildTelegramMessage,
-  buildRuntimeInstrument,
-  compactAssignment,
   compactSymbolCustom,
   createSeriesFetcher,
   getCandleCloseMs,
   getClosedWindow,
   getReplayTimeframeDurationMs,
   inferBrokerOffsetMsFromCandles,
-  mergeAssignmentSnapshots,
   normalizeCandles,
-  replayRegularAssignment,
   replaySymbolCustom,
   resolveActiveScopes,
 };

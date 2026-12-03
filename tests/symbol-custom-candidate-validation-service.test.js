@@ -134,7 +134,7 @@ function loadService({ symbolCustom, backtestImpl } = {}) {
   jest.doMock('../src/services/tradeExecutor', () => tradeExecutor);
   jest.doMock('../src/services/riskManager', () => riskManager);
   jest.doMock('../src/services/paperTradingService', () => paperTradingService);
-  jest.doMock('../src/services/backtestEngine', () => backtestEngine);
+  jest.doMock('../src/services/backtestEngine', () => backtestEngine, { virtual: true });
 
   return {
     service: require('../src/services/symbolCustomCandidateValidationService'),
@@ -304,23 +304,6 @@ describe('symbolCustomCandidateValidationService', () => {
     expect(validation.conclusion).toEqual(expect.objectContaining({
       reasonCode: 'PLACEHOLDER_SYMBOL_CUSTOM',
     }));
-  });
-
-  test('paper/live remains NONE for USDJPY logic', () => {
-    const UsdjpyJpyMacroReversalV1 = require('../src/symbolCustom/logics/UsdjpyJpyMacroReversalV1');
-    const logic = new UsdjpyJpyMacroReversalV1();
-    const parameters = {
-      enableBuy: true,
-      enableSell: false,
-      allowedUtcHours: '23,0,1,7,8,9,10',
-      cooldownBarsAfterAnyExit: 6,
-      cooldownBarsAfterSL: 18,
-      maxDailyLosses: 3,
-      maxDailyTrades: 6,
-    };
-
-    expect(logic.analyze({ scope: 'paper', parameters }).signal).toBe('NONE');
-    expect(logic.analyze({ scope: 'live', parameters }).signal).toBe('NONE');
   });
 
   test('does not call tradeExecutor, riskManager, paperTradingService, old backtestEngine, or six strategies', async () => {

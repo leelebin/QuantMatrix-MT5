@@ -70,11 +70,6 @@ jest.mock('../src/services/symbolCustomPaperCandleProviderService', () => ({
   getSymbolCustomLiveCandles: jest.fn(),
 }));
 
-jest.mock('../src/services/strategyEngine', () => ({
-  getStrategiesInfo: jest.fn(),
-  getRecentSignals: jest.fn(),
-}));
-
 jest.mock('../src/services/tradeExecutor', () => ({
   executeTrade: jest.fn(),
   closePosition: jest.fn(),
@@ -85,26 +80,6 @@ jest.mock('../src/services/positionMonitor', () => ({
   stop: jest.fn(),
   syncNow: jest.fn(),
   getStatus: jest.fn(),
-}));
-
-jest.mock('../src/services/assignmentRuntimeService', () => ({
-  CadenceScheduler: jest.fn().mockImplementation(() => ({
-    start: jest.fn(),
-    stop: jest.fn(),
-    isRunning: jest.fn(() => false),
-    getBucketStates: jest.fn(() => new Map()),
-  })),
-  buildAssignmentStats: jest.fn((assignments = []) => ({
-    activeAssignments: assignments.length,
-    activeSymbols: new Set(assignments.map((assignment) => assignment.symbol)).size,
-  })),
-  buildSignalScanBucketStatus: jest.fn(() => []),
-  listActiveAssignments: jest.fn(),
-}));
-
-jest.mock('../src/models/Strategy', () => ({
-  initDefaults: jest.fn(),
-  findAll: jest.fn(),
 }));
 
 jest.mock('../src/models/ExecutionAudit', () => ({
@@ -135,7 +110,6 @@ const paperTradingService = require('../src/services/paperTradingService');
 const tradingController = require('../src/controllers/tradingController');
 const mt5Service = require('../src/services/mt5Service');
 const riskManager = require('../src/services/riskManager');
-const strategyEngine = require('../src/services/strategyEngine');
 const websocketService = require('../src/services/websocketService');
 const tradeNotificationService = require('../src/services/tradeNotificationService');
 const notificationHubService = require('../src/services/notificationHubService');
@@ -143,11 +117,6 @@ const liveTradingPermissionService = require('../src/services/liveTradingPermiss
 const symbolCustomLiveRuntimeService = require('../src/services/symbolCustomLiveRuntimeService');
 const symbolCustomPaperCandleProviderService = require('../src/services/symbolCustomPaperCandleProviderService');
 const positionMonitor = require('../src/services/positionMonitor');
-const {
-  buildSignalScanBucketStatus,
-  listActiveAssignments,
-} = require('../src/services/assignmentRuntimeService');
-const Strategy = require('../src/models/Strategy');
 const ExecutionAudit = require('../src/models/ExecutionAudit');
 const { positionsDb, tradesDb } = require('../src/config/db');
 const originalTradingEnabled = process.env.TRADING_ENABLED;
@@ -378,12 +347,6 @@ describe('tradingController.startTrading', () => {
       lastSignalCount: 0,
       lastSignals: [],
     });
-    strategyEngine.getStrategiesInfo.mockReturnValue([]);
-    Strategy.initDefaults.mockResolvedValue();
-    listActiveAssignments.mockResolvedValue([
-      { symbol: 'XAUUSD', strategyType: 'TrendFollowing' },
-    ]);
-    buildSignalScanBucketStatus.mockReturnValue([{ cadenceMs: 60000, items: [] }]);
     positionMonitor.getStatus.mockReturnValue({ running: true });
   });
 
@@ -430,7 +393,7 @@ describe('tradingController.startTrading', () => {
       data: expect.objectContaining({
         liveTradingAllowed: true,
         allowLiveTradingPersisted: true,
-        activeAssignments: 1,
+        activeAssignments: 0,
         symbolCustomLiveRuntime: expect.objectContaining({
           enabled: true,
           running: true,
@@ -442,7 +405,7 @@ describe('tradingController.startTrading', () => {
       scope: 'live',
       priority: 9,
       title: 'Live trading started',
-      message: expect.stringContaining('Live Trading started'),
+      message: expect.stringContaining('实盘交易已开启'),
       immediate: true,
     }));
   });
@@ -658,7 +621,7 @@ describe('tradingController.startTrading', () => {
       scope: 'live',
       priority: 9,
       title: 'Live trading stopped',
-      message: expect.stringContaining('Live Trading stopped'),
+      message: expect.stringContaining('实盘交易已停止'),
       immediate: true,
     }));
   });
@@ -739,19 +702,6 @@ describe('tradingController.getStatus', () => {
       lastSignalCount: 0,
       lastSignals: [],
     });
-    strategyEngine.getStrategiesInfo.mockReturnValue([]);
-    strategyEngine.getRecentSignals.mockReturnValue([{ symbol: 'XAUUSD', strategy: 'TrendFollowing' }]);
-    buildSignalScanBucketStatus.mockReturnValue([{ cadenceMs: 15000, items: [] }]);
-    listActiveAssignments.mockResolvedValue([
-      { symbol: 'XAUUSD', strategyType: 'TrendFollowing' },
-      { symbol: 'EURUSD', strategyType: 'Momentum' },
-    ]);
-    Strategy.initDefaults.mockResolvedValue();
-    Strategy.findAll.mockResolvedValue([
-      { enabled: true, symbols: ['XAUUSD', 'XAUUSD', 'EURUSD'] },
-      { enabled: false, symbols: ['BTCUSD'] },
-      { enabled: true, symbols: null },
-    ]);
   });
 
   afterEach(() => {
@@ -773,8 +723,8 @@ describe('tradingController.getStatus', () => {
       data: expect.objectContaining({
         wsClients: 3,
         tradingEnabled: true,
-        activeAssignments: 2,
-        activeSymbols: 2,
+        activeAssignments: 0,
+        activeSymbols: 0,
         scope: 'live',
         connected: true,
         mt5Path: 'C:\\MT5-Live\\terminal64.exe',
@@ -796,8 +746,8 @@ describe('tradingController.getStatus', () => {
             errors: ['Live MT5 runtime expects a REAL account. Current account mode: DEMO.'],
           }),
         }),
-        signalScanBuckets: [{ cadenceMs: 15000, items: [] }],
-        scanBuckets: [{ cadenceMs: 15000, items: [] }],
+        signalScanBuckets: [],
+        scanBuckets: [],
         symbolCustomLiveRuntime: expect.objectContaining({
           enabled: true,
           running: true,
@@ -805,11 +755,10 @@ describe('tradingController.getStatus', () => {
         }),
         positionMonitor: expect.objectContaining({ running: true, lightCadenceMs: 15000, heavyCadenceMs: 60000 }),
         monitor: expect.objectContaining({ running: true }),
-        recentSignals: [{ symbol: 'XAUUSD', strategy: 'TrendFollowing' }],
+        recentSignals: [],
       }),
     }));
     expect(websocketService.getClientCount).toHaveBeenCalled();
     expect(riskManager.getRiskStatus).toHaveBeenCalled();
-    expect(listActiveAssignments).toHaveBeenCalledWith({ activeProfile: null, scope: 'live' });
   });
 });

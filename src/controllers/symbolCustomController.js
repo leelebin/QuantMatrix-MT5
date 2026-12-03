@@ -147,6 +147,18 @@ exports.scanPaperRuntimeOnce = async (req, res) => {
   }
 };
 
+exports.liveChecklist = async (req, res) => {
+  try {
+    const symbolCustomLiveChecklistService = require('../services/symbolCustomLiveChecklistService');
+    return res.json({
+      success: true,
+      data: await symbolCustomLiveChecklistService.buildChecklist(),
+    });
+  } catch (error) {
+    return handleError(res, error, 'Failed to build SymbolCustom live checklist');
+  }
+};
+
 exports.liveRuntimeStatus = async (req, res) => {
   try {
     return res.json({

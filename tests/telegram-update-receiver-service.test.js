@@ -25,7 +25,7 @@ jest.mock('../src/models/TelegramControlAudit', () => ({
 }));
 jest.mock('../src/services/tradeExecutor', () => mockTradeExecutor);
 jest.mock('../src/services/riskManager', () => mockRiskManager);
-jest.mock('../src/services/strategyEngine', () => mockStrategyEngine);
+jest.mock('../src/services/strategyEngine', () => mockStrategyEngine, { virtual: true });
 
 const TelegramControlAudit = require('../src/models/TelegramControlAudit');
 const tradeExecutor = require('../src/services/tradeExecutor');

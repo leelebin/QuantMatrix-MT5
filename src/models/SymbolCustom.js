@@ -1,5 +1,11 @@
 const { symbolCustomsDb } = require('../config/db');
 const { normalizeDirectionControlConfig } = require('../services/directionControlConfig');
+const {
+  RUN_MODES,
+  normalizeRunMode,
+  deriveRunModeFromLegacyFlags,
+  legacyFlagsForRunMode,
+} = require('../services/symbolCustomRunMode');
 
 const VALID_STATUSES = Object.freeze([
   'draft',
@@ -202,11 +208,25 @@ const SymbolCustom = {
       }
     }
 
-    for (const field of ['paperEnabled', 'liveEnabled', 'isPrimaryLive', 'allowLive']) {
-      if (!partial || source[field] !== undefined) {
-        cleaned[field] = source[field] === undefined
-          ? false
-          : normalizeBoolean(source[field], field, errors);
+    if (source.runMode !== undefined) {
+      // runMode is the single switch; the legacy booleans become its mirrors.
+      const runMode = normalizeRunMode(source.runMode);
+      if (!runMode) {
+        errors.push({ field: 'runMode', message: `Must be one of: ${RUN_MODES.join(', ')}` });
+      } else {
+        cleaned.runMode = runMode;
+        Object.assign(cleaned, legacyFlagsForRunMode(runMode));
+      }
+    } else {
+      for (const field of ['paperEnabled', 'liveEnabled', 'isPrimaryLive', 'allowLive']) {
+        if (!partial || source[field] !== undefined) {
+          cleaned[field] = source[field] === undefined
+            ? false
+            : normalizeBoolean(source[field], field, errors);
+        }
+      }
+      if (!partial) {
+        cleaned.runMode = deriveRunModeFromLegacyFlags(cleaned);
       }
     }
 
@@ -366,6 +386,11 @@ const SymbolCustom = {
     }
 
     const patch = mergePatch(existing, cleaned);
+    if (patch.runMode === undefined
+      && ['paperEnabled', 'liveEnabled', 'isPrimaryLive', 'allowLive'].some((field) => patch[field] !== undefined)) {
+      // Legacy callers that still send booleans: keep runMode in step with them.
+      patch.runMode = deriveRunModeFromLegacyFlags({ ...existing, ...patch });
+    }
     if (Object.keys(patch).length > 0) {
       await symbolCustomsDb.update(
         { _id: id },
@@ -400,10 +425,7 @@ const SymbolCustom = {
         ? overrides.symbolCustomName
         : `${existing.symbolCustomName}_COPY_${Date.now()}`,
       status: 'draft',
-      paperEnabled: false,
-      liveEnabled: false,
-      isPrimaryLive: false,
-      allowLive: false,
+      runMode: 'off',
     };
 
     return await this.create(nextPayload);

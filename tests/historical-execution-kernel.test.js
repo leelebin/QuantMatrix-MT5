@@ -64,9 +64,9 @@ describe('historicalExecutionKernel', () => {
     });
   });
 
-  test('converts US30 MT5 spread points with the explicit broker point size', () => {
+  test('converts US30 MT5 spread points with the explicit broker point size (Elev8 point 0.1)', () => {
     const spread = kernel.resolveSpreadPrice({
-      candle: { spread: 20 },
+      candle: { spread: 2 },
       instrument: getInstrument('US30'),
     });
 
@@ -78,7 +78,7 @@ describe('historicalExecutionKernel', () => {
 
   test('uses MT5 Bid-side OHLC for US30 entry quotes', () => {
     const us30 = getInstrument('US30');
-    const candle = { time: '2026-08-03T18:35:00.000Z', open: 53000, spread: 20 };
+    const candle = { time: '2026-08-03T18:35:00.000Z', open: 53000, spread: 2 };
     const costModel = { slippagePips: 0 };
 
     expect(kernel.getEntryFill({ side: 'BUY', candle, costModel, instrument: us30 })).toMatchObject({
@@ -102,7 +102,7 @@ describe('historicalExecutionKernel', () => {
       high: 104.9,
       low: 95.1,
       close: 100,
-      spread: 20,
+      spread: 2,
     }, { instrument: us30, costModel: { slippagePips: 0 } })).toMatchObject({
       exitPrice: 105,
       reason: 'INITIAL_SL_HIT',
@@ -115,14 +115,14 @@ describe('historicalExecutionKernel', () => {
       high: 104.7,
       low: 94.9,
       close: 100,
-      spread: 20,
+      spread: 2,
     }, { instrument: us30, costModel: { slippagePips: 0 } })).toBeNull();
   });
 
   test('converts a US30 SELL market exit from Bid to Ask', () => {
     expect(kernel.getMarketExitFill({
       position: { side: 'SELL' },
-      candle: { time: '2026-08-03T19:35:00.000Z', open: 53000, spread: 20 },
+      candle: { time: '2026-08-03T19:35:00.000Z', open: 53000, spread: 2 },
       priceField: 'open',
       costModel: { slippagePips: 0 },
       instrument: getInstrument('US30'),
@@ -135,7 +135,7 @@ describe('historicalExecutionKernel', () => {
 
   test('null spreadPrice does not mask available historical spread points', () => {
     expect(kernel.resolveSpreadPrice({
-      candle: { spreadPrice: null, spread: 20 },
+      candle: { spreadPrice: null, spread: 2 },
       instrument: getInstrument('US30'),
     })).toEqual({
       price: 0.2,

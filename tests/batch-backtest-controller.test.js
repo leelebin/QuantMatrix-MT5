@@ -4,7 +4,7 @@ jest.mock('../src/services/backtestEngine', () => ({
   getResultsPage: jest.fn(),
   getResult: jest.fn(),
   deleteResult: jest.fn(),
-}));
+}), { virtual: true });
 
 jest.mock('../src/services/batchBacktestService', () => ({
   startJob: jest.fn(),
@@ -27,7 +27,7 @@ jest.mock('../src/services/websocketService', () => ({
 
 jest.mock('../src/models/Strategy', () => ({
   findByName: jest.fn(),
-}));
+}), { virtual: true });
 
 jest.mock('../src/models/RiskProfile', () => ({
   getActive: jest.fn().mockResolvedValue(null),
@@ -35,7 +35,7 @@ jest.mock('../src/models/RiskProfile', () => ({
 
 jest.mock('../src/services/strategyInstanceService', () => ({
   getStrategyInstance: jest.fn(),
-}));
+}), { virtual: true });
 
 const backtestController = require('../src/controllers/backtestController');
 const backtestEngine = require('../src/services/backtestEngine');
@@ -59,24 +59,6 @@ function createRes() {
 describe('batch backtest controller', () => {
   beforeEach(() => {
     jest.clearAllMocks();
-  });
-
-  test('getResults returns compatible paginated single backtest history', async () => {
-    backtestEngine.getResultsPage.mockResolvedValue({
-      items: [{ _id: 'bt-51', symbol: 'EURUSD' }],
-      pagination: { page: 2, pageSize: 50, total: 51, totalPages: 2, hasMore: false },
-    });
-    const res = createRes();
-
-    await backtestController.getResults({ query: { page: '2', pageSize: '50' } }, res);
-
-    expect(backtestEngine.getResultsPage).toHaveBeenCalledWith({ page: '2', pageSize: '50' });
-    expect(res.payload).toEqual({
-      success: true,
-      data: [{ _id: 'bt-51', symbol: 'EURUSD' }],
-      count: 1,
-      pagination: { page: 2, pageSize: 50, total: 51, totalPages: 2, hasMore: false },
-    });
   });
 
   test('runBatchBacktest starts a job and returns its summary', async () => {

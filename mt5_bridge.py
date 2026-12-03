@@ -604,7 +604,36 @@ def query_deal_history(*args, **kwargs):
 
 
 def get_order_deals(order_ticket):
-    return query_deal_history(ticket=int(order_ticket))
+    """Deals produced by one order ticket.
+
+    MT5 build 5.0.6231 rejects history_deals_get(ticket=<order ticket>) with
+    (-2, 'Invalid params') because `ticket` there selects a deal ticket. Resolve
+    the order's position from order history, query that position's deals and
+    keep only the rows whose DEAL_ORDER equals the requested order. When the
+    order has no position (or is not in history yet) fall back to a time-range
+    query filtered the same way. A failed deal query still raises
+    DealHistoryUnavailable; an order with no fills returns an empty list.
+    """
+    ticket = int(order_ticket)
+    position_id = 0
+    dt_from = datetime(2020, 1, 1, tzinfo=timezone.utc)
+    try:
+        orders = mt5.history_orders_get(ticket=ticket)
+    except Exception:
+        orders = None
+    for order in orders or ():
+        if int(getattr(order, "ticket", 0) or 0) != ticket:
+            continue
+        position_id = int(getattr(order, "position_id", 0) or 0)
+        setup = getattr(order, "time_setup", None)
+        if isinstance(setup, (int, float)) and setup > 0:
+            dt_from = datetime.fromtimestamp(int(setup), tz=timezone.utc) - timedelta(days=2)
+        break
+    if position_id > 0:
+        deals = query_deal_history(position=position_id)
+    else:
+        deals = query_deal_history(dt_from, datetime.now(timezone.utc) + timedelta(days=2))
+    return sort_deals([d for d in deals if int(getattr(d, "order", 0) or 0) == ticket])
 
 
 def get_position_deals(position_id):
@@ -910,7 +939,7 @@ def _check_entry_deadline(params):
         raise ValueError("ENTRY_COMMAND_EXPIRED")
 
 
-def _entry_loss(request, authorization):
+def _entry_loss(request, authorization, slack=0.0):
     price, sl, tp = request["price"], request["sl"], request["tp"]
     buy = request["type"] == mt5.ORDER_TYPE_BUY
     if (not all(type(x) in (float, int) and math.isfinite(x) and x > 0 for x in (price, sl, tp, request["volume"]))
@@ -922,9 +951,28 @@ def _entry_loss(request, authorization):
     profit = mt5.order_calc_profit(request["type"], request["symbol"], request["volume"], price, sl)
     if type(profit) not in (int, float) or not math.isfinite(profit) or profit >= 0:
         raise ValueError("ENTRY_RISK_UNVERIFIED")
-    if -profit > budget + max(1e-8, budget * 1e-10):
+    if -profit > budget + slack + max(1e-8, budget * 1e-10):
         raise ValueError("ENTRY_RISK_BUDGET_EXCEEDED")
     return -profit
+
+
+def _price_on_grid(symbol_info, value):
+    """Round a price to the symbol grid the trade server stores stops on."""
+    digits = getattr(symbol_info, "digits", None) if symbol_info is not None else None
+    if type(digits) is not int or digits < 0 or digits > 10 or type(value) not in (float, int):
+        return None
+    point = getattr(symbol_info, "point", 0) or 0
+    tick = getattr(symbol_info, "trade_tick_size", 0) or 0
+    if tick > 0 and point > 0 and tick > point * 1.000001:
+        value = round(value / tick) * tick
+    return round(value, digits)
+
+
+def _same_stop(symbol_info, actual, approved):
+    if math.isclose(actual, approved, rel_tol=0, abs_tol=1e-8):
+        return True
+    rounded = _price_on_grid(symbol_info, approved)
+    return rounded is not None and math.isclose(actual, rounded, rel_tol=0, abs_tol=1e-8)
 
 
 def handle_verify_entry_protection(params):
@@ -939,14 +987,27 @@ def handle_verify_entry_protection(params):
             raise ValueError("ENTRY_POSITION_UNVERIFIED")
         position = positions[0]
         approved = authorization["request"]
+        symbol_info = mt5.symbol_info(approved["symbol"])
+        # The server keeps SL/TP on the symbol price grid, so an unrounded
+        # approved stop (51357.30032579708) is stored as 51357.3. Accept that
+        # rounding only; any other difference is still a mismatch.
         if (str(position.ticket) != position_id or position.symbol != approved["symbol"]
                 or position.type != approved["type"] or position.magic != 202400
                 or not math.isclose(position.volume, params["filledVolume"], rel_tol=1e-6, abs_tol=1e-8)
-                or not math.isclose(position.sl, approved["sl"], rel_tol=0, abs_tol=1e-8)
-                or not math.isclose(position.tp, approved["tp"], rel_tol=0, abs_tol=1e-8)):
+                or not _same_stop(symbol_info, position.sl, approved["sl"])
+                or not _same_stop(symbol_info, position.tp, approved["tp"])):
             raise ValueError("ENTRY_POSITION_PROTECTION_MISMATCH")
         actual = {**approved, "price": position.price_open, "sl": position.sl, "tp": position.tp, "volume": position.volume}
-        expected_loss = _entry_loss(actual, authorization)
+        slack = 0.0
+        if not math.isclose(position.sl, approved["sl"], rel_tol=0, abs_tol=1e-8):
+            # Allow only the extra loss created by that grid rounding.
+            at_approved = mt5.order_calc_profit(approved["type"], approved["symbol"], position.volume,
+                                                position.price_open, approved["sl"])
+            at_actual = mt5.order_calc_profit(approved["type"], approved["symbol"], position.volume,
+                                              position.price_open, position.sl)
+            if all(type(x) in (int, float) and math.isfinite(x) for x in (at_approved, at_actual)):
+                slack = max(0.0, at_approved - at_actual)
+        expected_loss = _entry_loss(actual, authorization, slack)
         _check_entry_account(authorization)
         return {"success": True, "result": {"passed": True, "positionId": position_id,
                 "sl": position.sl, "tp": position.tp, "volume": position.volume, "expectedLossAmount": expected_loss}}

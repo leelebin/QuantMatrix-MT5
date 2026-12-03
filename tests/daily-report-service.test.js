@@ -1,167 +1,110 @@
 jest.mock('../src/models/TradeLog', () => ({
-  findClosedByDate: jest.fn(),
-  findToday: jest.fn(),
+  findClosedBetween: jest.fn(),
+  findByDateRange: jest.fn(),
   getStats: jest.fn(),
 }));
 
 jest.mock('../src/services/notificationHubService', () => ({
   enqueueTelegram: jest.fn(() => Promise.resolve({ queued: 1, skipped: 0 })),
-  _internals: {
-    escapeHtml: jest.fn((value) => String(value ?? '')
-      .replace(/&/g, '&amp;')
-      .replace(/</g, '&lt;')
-      .replace(/>/g, '&gt;')),
-  },
+  _internals: { escapeHtml: (value) => String(value ?? '') },
+}));
+
+jest.mock('../src/services/liveTradeArchiveService', () => ({
+  findTrades: jest.fn(),
 }));
 
 jest.mock('../src/config/db', () => ({
-  paperPositionsDb: {
-    find: jest.fn(),
-  },
-  paperTradingStateDb: {
-    findOne: jest.fn(),
-    update: jest.fn(),
-  },
-  positionsDb: {
-    find: jest.fn(),
-  },
-  tradesDb: {
-    find: jest.fn(),
-  },
+  paperPositionsDb: { find: jest.fn() },
+  paperTradingStateDb: { findOne: jest.fn(), update: jest.fn() },
+  positionsDb: { find: jest.fn() },
+  tradesDb: { find: jest.fn() },
 }));
 
 const TradeLog = require('../src/models/TradeLog');
 const notificationHubService = require('../src/services/notificationHubService');
-const { paperPositionsDb, paperTradingStateDb } = require('../src/config/db');
+const liveTradeArchiveService = require('../src/services/liveTradeArchiveService');
+const { paperPositionsDb, paperTradingStateDb, positionsDb } = require('../src/config/db');
 const dailyReportService = require('../src/services/dailyReportService');
 
 function closedTrade(overrides = {}) {
   return {
-    symbol: 'EURUSD',
+    symbol: 'US30',
     type: 'BUY',
-    strategy: 'Momentum',
+    strategy: 'US30_PROBABILITY_RANGE_SCALPER_V1',
     profitLoss: 10,
-    profitPips: 15,
-    realizedRMultiple: 1,
     exitReason: 'TP_HIT',
-    closedAt: new Date('2026-05-19T10:00:00.000Z'),
+    closedAt: new Date('2026-11-30T10:00:00.000Z'),
     ...overrides,
   };
 }
 
-describe('dailyReportService v2', () => {
+describe('dailyReportService (MT5 day, Chinese)', () => {
   beforeEach(() => {
     jest.clearAllMocks();
-    process.env.DAILY_REPORT_SCOPE = 'paper';
-    process.env.DAILY_REPORT_INCLUDE_SYMBOLCUSTOM = 'true';
-    TradeLog.findClosedByDate.mockResolvedValue([]);
-    TradeLog.findToday.mockResolvedValue([]);
-    TradeLog.getStats.mockResolvedValue({
-      totalTrades: 0,
-      winRate: 0,
-      totalProfit: 0,
-      profitFactor: 0,
-    });
+    process.env.MT5_BROKER_TIMEZONE = 'Europe/Athens';
+    delete process.env.DAILY_REPORT_SCOPE;
+    delete process.env.DAILY_REPORT_MT5_TIME;
+    TradeLog.findClosedBetween.mockResolvedValue([]);
+    TradeLog.findByDateRange.mockResolvedValue([]);
+    TradeLog.getStats.mockResolvedValue({ totalTrades: 4, winRate: 0.5, totalProfit: -3, profitFactor: 0.8 });
+    liveTradeArchiveService.findTrades.mockResolvedValue([]);
     paperPositionsDb.find.mockResolvedValue([]);
+    positionsDb.find.mockResolvedValue([]);
     paperTradingStateDb.findOne.mockResolvedValue(null);
+    dailyReportService._setAccountInfoFnForTests(async () => ({ login: 44938841, equity: 1000, currency: 'USD' }));
+    dailyReportService.lastReportDate = null;
   });
 
   afterEach(() => {
-    delete process.env.DAILY_REPORT_SCOPE;
-    delete process.env.DAILY_REPORT_INCLUDE_SYMBOLCUSTOM;
+    dailyReportService._setAccountInfoFnForTests(null);
+    delete process.env.MT5_BROKER_TIMEZONE;
   });
 
-  test('groups SymbolCustom daily report by source, strategy, and symbol', async () => {
-    TradeLog.findClosedByDate.mockResolvedValue([
-      closedTrade({
-        symbol: 'USDJPY',
-        type: 'SELL',
-        strategy: 'SymbolCustom',
-        source: 'symbolCustom',
-        symbolCustomName: 'USDJPY_JPY_MACRO_REVERSAL_V1',
-        logicName: 'JPY_MACRO_REVERSAL',
-        candidatePreset: 'trial-ready',
-        profitLoss: 120.5,
-        profitPips: 42.3,
-        realizedRMultiple: 1.8,
-      }),
-      closedTrade({
-        symbol: 'EURUSD',
-        strategy: 'TrendFollowing',
-        profitLoss: -24,
-        profitPips: -8,
-        realizedRMultiple: -0.5,
-        exitReason: 'SL_HIT',
-      }),
-    ]);
-    TradeLog.findToday.mockResolvedValue([
-      { openedAt: '2026-05-19T03:00:00.000Z' },
-      { openedAt: '2026-05-18T23:00:00.000Z' },
-    ]);
-    TradeLog.getStats.mockResolvedValue({
-      totalTrades: 22,
-      winRate: 0.5455,
-      totalProfit: 318.7,
-      profitFactor: 1.9,
-    });
-    paperPositionsDb.find.mockResolvedValue([
-      {
-        symbol: 'USDJPY',
-        type: 'SELL',
-        source: 'symbolCustom',
-        symbolCustomName: 'USDJPY_JPY_MACRO_REVERSAL_V1',
-        unrealizedPl: 18.5,
-        currentSl: 156.2,
-        currentTp: 154.8,
-      },
-    ]);
-
-    const report = await dailyReportService.generateAndSendReport(new Date('2026-05-19T12:00:00.000Z'));
-
-    expect(report).toContain('Trading Daily Report v2');
-    expect(report).toContain('PAPER Summary');
-    expect(report).toContain('By Source');
-    expect(report).toContain('six_strategy');
-    expect(report).toContain('symbolCustom');
-    expect(report).toContain('USDJPY_JPY_MACRO_REVERSAL_V1');
-    expect(report).toContain('JPY_MACRO_REVERSAL');
-    expect(report).toContain('trial-ready');
-    expect(report).toContain('avgR +1.80');
-    expect(report).toContain('By Strategy');
-    expect(report).toContain('By Symbol');
-    expect(report).toContain('Top Winners');
-    expect(report).toContain('Top Losers');
-    expect(report).toContain('Open Positions');
-    expect(report).toContain('source symbolCustom');
-    expect(notificationHubService.enqueueTelegram).toHaveBeenCalledWith(expect.objectContaining({
-      type: 'daily_report',
-      scope: 'paper',
-      message: report,
-      immediate: true,
-    }));
+  test('uses the MT5 server day as the report window', async () => {
+    // 23:30 UTC on 11-30 is already 12-01 01:30 in MT5 (EET, UTC+2).
+    await dailyReportService.generatePreview(new Date('2026-11-30T23:30:00.000Z'));
+    const [start, end] = TradeLog.findClosedBetween.mock.calls[0];
+    expect(start.toISOString()).toBe('2026-11-30T22:00:00.000Z');
+    expect(end.toISOString()).toBe('2026-12-01T21:59:59.999Z');
   });
 
-  test('sends long daily reports through notification hub for chunking', async () => {
-    const trades = Array.from({ length: 180 }, (_, index) => closedTrade({
-      symbol: `SYM${index}`,
-      strategy: `Strategy${index}`,
-      source: 'symbolCustom',
-      symbolCustomName: `CUSTOM_${index}`,
-      logicName: `LOGIC_${index}`,
-      candidatePreset: `PRESET_${index}`,
-      profitLoss: index % 2 === 0 ? 5 + index : -index,
-      profitPips: index,
-      exitReason: index % 2 === 0 ? 'TP_HIT' : 'SL_HIT',
-    }));
-    TradeLog.findClosedByDate.mockResolvedValue(trades);
+  test('report has live and paper sections with P/L, trades and positions', async () => {
+    liveTradeArchiveService.findTrades.mockImplementation(async (query) => (
+      query.status === 'CLOSED'
+        ? [closedTrade({ profitLoss: 25.5 }), closedTrade({ profitLoss: -10, exitReason: 'SL_HIT', type: 'SELL' })]
+        : [{}, {}]
+    ));
+    positionsDb.find.mockResolvedValue([{ symbol: 'XAUUSD', type: 'BUY', lotSize: 0.01, unrealizedPl: 3.2 }]);
+    TradeLog.findClosedBetween.mockResolvedValue([closedTrade({ profitLoss: -4, strategy: 'PaperOne' })]);
 
-    const report = await dailyReportService.generateAndSendReport(new Date('2026-05-19T12:00:00.000Z'));
+    const report = await dailyReportService.generateAndSendReport(new Date('2026-11-30T12:00:00.000Z'));
 
-    expect(report.length).toBeGreaterThan(3900);
+    expect(report).toContain('每日报告 2026-11-30');
+    expect(report).toContain('实盘</b> #44938841 净值 1000.00 USD');
+    expect(report).toContain('今日平仓 2 笔 (胜 1 负 1)');
+    expect(report).toContain('今日盈亏 <b>+15.50 USD</b>');
+    expect(report).toContain('12:00 US30 BUY +25.50 USD 止盈');
+    expect(report).toContain('XAUUSD BUY 0.01手 浮动 +3.20 USD');
+    expect(report).toContain('模拟');
+    expect(report).toContain('-4.00 USD');
+    expect(report).toContain('本轮累计 4 笔');
     expect(notificationHubService.enqueueTelegram).toHaveBeenCalledWith(expect.objectContaining({
       type: 'daily_report',
       message: report,
       immediate: true,
     }));
+  });
+
+  test('scheduler fires once at the MT5 report time and skips empty weekends', async () => {
+    // 21:55 UTC = 23:55 MT5 on Monday 11-30.
+    await dailyReportService.tick(new Date('2026-11-30T21:54:00.000Z'));
+    expect(notificationHubService.enqueueTelegram).not.toHaveBeenCalled();
+    await dailyReportService.tick(new Date('2026-11-30T21:55:10.000Z'));
+    await dailyReportService.tick(new Date('2026-11-30T21:55:40.000Z'));
+    expect(notificationHubService.enqueueTelegram).toHaveBeenCalledTimes(1);
+
+    // Saturday 12-05 with nothing to report: skipped.
+    await dailyReportService.tick(new Date('2026-12-05T21:55:10.000Z'));
+    expect(notificationHubService.enqueueTelegram).toHaveBeenCalledTimes(1);
   });
 });

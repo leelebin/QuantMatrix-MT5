@@ -39,6 +39,10 @@ describe('tradeNotificationService', () => {
     jest.useFakeTimers();
     process.env.TELEGRAM_TRADE_OPEN_MERGE_WINDOW_MS = '10000';
     process.env.NOTIFICATION_SEND_INTERVAL_MS = '0';
+    process.env.MT5_BROKER_TIMEZONE = 'Europe/Athens';
+    process.env.TELEGRAM_PAPER_OPEN_ENABLED = 'true';
+    process.env.TELEGRAM_PAPER_STOP_MOVE_ENABLED = 'true';
+    process.env.TELEGRAM_DATA_SYNC_SUCCESS_ENABLED = 'true';
     notificationService.enabled = true;
     notificationService.getStatus.mockReturnValue({ telegramConfigured: true });
     notificationService.sendTelegramRaw.mockClear();
@@ -55,6 +59,9 @@ describe('tradeNotificationService', () => {
     delete process.env.TELEGRAM_TRADE_OPEN_MERGE_WINDOW_MS;
     delete process.env.NOTIFICATION_SEND_INTERVAL_MS;
     delete process.env.TELEGRAM_TRADE_OPEN_IMMEDIATE;
+    delete process.env.TELEGRAM_PAPER_OPEN_ENABLED;
+    delete process.env.TELEGRAM_PAPER_STOP_MOVE_ENABLED;
+    delete process.env.TELEGRAM_DATA_SYNC_SUCCESS_ENABLED;
   });
 
   test('paper open only sends PAPER OPEN after merge window', async () => {
@@ -65,15 +72,9 @@ describe('tradeNotificationService', () => {
 
     expect(notificationService.sendTelegramRaw).toHaveBeenCalledTimes(1);
     const message = notificationService.sendTelegramRaw.mock.calls[0][0];
-    expect(message).toContain('[PAPER OPEN]');
-    expect(message).toContain('EURUSD BUY | Momentum');
-    expect(message).toContain('Time 2026-05-06 10:00');
-    expect(message).not.toContain('Entry');
-    expect(message).not.toContain('SL');
-    expect(message).not.toContain('TP');
-    expect(message).not.toContain('Vol');
-    expect(message).not.toContain('Q 3/3');
-    expect(message).not.toContain('Reason');
+    expect(message).toContain('模拟开仓');
+    expect(message).toContain('EURUSD BUY');
+    expect(message).toContain('MT5时间 05-06 13:00');
   });
 
   test('immediate paper open sends PAPER OPEN without waiting for merge window', async () => {
@@ -83,7 +84,7 @@ describe('tradeNotificationService', () => {
       queued: true,
       sent: true,
       immediate: true,
-      message: expect.stringContaining('[PAPER OPEN]'),
+      message: expect.stringContaining('模拟开仓'),
     }));
 
     expect(notificationService.sendTelegram).not.toHaveBeenCalled();
@@ -102,11 +103,9 @@ describe('tradeNotificationService', () => {
 
     expect(notificationService.sendTelegramRaw).toHaveBeenCalledTimes(1);
     const message = notificationService.sendTelegramRaw.mock.calls[0][0];
-    expect(message).toContain('[LIVE/PAPER OPEN]');
-    expect(message).toContain('EURUSD BUY | Momentum');
-    expect(message).toContain('Time 2026-05-06 10:00');
-    expect(message).not.toContain('Entry');
-    expect(message).not.toContain('Vol');
+    expect(message).toContain('实盘开仓');
+    expect(message).toContain('EURUSD BUY');
+    expect(message).toContain('MT5时间 05-06 13:00');
   });
 
   test('same symbol strategy and side with different timeframe does not merge', async () => {
@@ -121,7 +120,7 @@ describe('tradeNotificationService', () => {
 
     expect(notificationService.sendTelegramRaw).toHaveBeenCalledTimes(2);
     const messages = notificationService.sendTelegramRaw.mock.calls.map((call) => call[0]).join('\n---\n');
-    expect(messages).toContain('EURUSD BUY | Momentum');
+    expect(messages).toContain('EURUSD BUY');
     expect(messages).not.toContain('15m');
     expect(messages).not.toContain('1h');
   });
@@ -132,7 +131,7 @@ describe('tradeNotificationService', () => {
     await advanceMergeWindow();
 
     expect(notificationService.sendTelegramRaw).toHaveBeenCalledTimes(1);
-    expect(notificationService.sendTelegramRaw.mock.calls[0][0]).toContain('[LIVE OPEN]');
+    expect(notificationService.sendTelegramRaw.mock.calls[0][0]).toContain('实盘开仓');
   });
 
   test('different symbols do not merge', async () => {
@@ -182,14 +181,14 @@ describe('tradeNotificationService', () => {
     await advanceMergeWindow();
 
     const message = notificationService.sendTelegramRaw.mock.calls[0][0];
-    expect(message).toContain('[SYMBOLCUSTOM PAPER OPEN]');
-    expect(message).toContain('EURUSD BUY | Momentum');
-    expect(message).toContain('Time 2026-05-06 10:00');
+    expect(message).toContain('模拟开仓');
+    expect(message).toContain('EURUSD BUY');
+    expect(message).toContain('MT5时间 05-06 13:00');
     expect(message).not.toContain('SymbolCustom USDJPY_JPY_MACRO_REVERSAL_V1');
     expect(message).not.toContain('Preset trial-ready');
   });
 
-  test('close notification includes open close time, price range, and exitReason only', async () => {
+  test('close notification includes MT5 time, price range, P/L and reason', async () => {
     await tradeNotificationService.notifyTradeClosed({
       scope: 'paper',
       symbol: 'EURUSD',
@@ -206,14 +205,14 @@ describe('tradeNotificationService', () => {
     });
 
     const message = notificationService.sendTelegramRaw.mock.calls[0][0];
-    expect(message).toContain('[PAPER CLOSE]');
-    expect(message).toContain('EURUSD BUY | Momentum');
-    expect(message).toContain('Time 2026-05-06 10:00 -> 12:10 | 2h 10m');
-    expect(message).toContain('Price 1.08 -> 1.09');
-    expect(message).toContain('Reason TP_HIT');
-    expect(message).not.toContain('P/L');
-    expect(message).not.toContain('Pips');
-    expect(message).not.toContain('R +');
+    expect(message).toContain('模拟平仓');
+    expect(message).toContain('EURUSD BUY');
+    expect(message).toContain('MT5时间 05-06 13:00 → 15:10 (2小时10分)');
+    expect(message).toContain('价格 1.08 → 1.09');
+    expect(message).toContain('原因 止盈');
+    expect(message).toContain('盈利 +12.34 USD');
+    expect(message).toContain('点数 +100');
+    expect(message).toContain('R +1.5');
   });
 
   test('close notification shows BE_TRIGGERED when breakeven was applied before stop exit', async () => {
@@ -233,9 +232,9 @@ describe('tradeNotificationService', () => {
     });
 
     const message = notificationService.sendTelegramRaw.mock.calls[0][0];
-    expect(message).toContain('[LIVE CLOSE]');
-    expect(message).toContain('Reason BE_TRIGGERED');
-    expect(message).not.toContain('Reason SL_HIT');
+    expect(message).toContain('实盘平仓');
+    expect(message).toContain('原因 保本止损');
+    expect(message).not.toContain('原因 止损');
   });
 
   test('close notification preserves TP reason even if breakeven was applied', async () => {
@@ -253,8 +252,8 @@ describe('tradeNotificationService', () => {
     });
 
     const message = notificationService.sendTelegramRaw.mock.calls[0][0];
-    expect(message).toContain('Reason TP_HIT');
-    expect(message).not.toContain('BE_TRIGGERED');
+    expect(message).toContain('原因 止盈');
+    expect(message).not.toContain('保本止损');
   });
 
   test('stop move notification supports BE, trailing, and generic SL moves', async () => {
@@ -289,13 +288,13 @@ describe('tradeNotificationService', () => {
     });
 
     const messages = notificationService.sendTelegramRaw.mock.calls.map((call) => call[0]).join('\n---\n');
-    expect(messages).toContain('[LIVE BE MOVE]');
-    expect(messages).toContain('XAUUSD | XAUUSD_EMA50_PULLBACK_TREND_V1');
-    expect(messages).toContain('SL 4303.8 -> 4324.69');
-    expect(messages).toContain('[PAPER SL MOVE]');
-    expect(messages).toContain('BTCUSD | Momentum');
-    expect(messages).toContain('[LIVE SL MOVE]');
-    expect(messages).toContain('EURUSD | Breakout');
+    expect(messages).toContain('实盘移到保本');
+    expect(messages).toContain('策略 XAUUSD_EMA50_PULLBACK_TREND_V1');
+    expect(messages).toContain('止损 4303.8 → 4324.69');
+    expect(messages).toContain('模拟移动止损');
+    expect(messages).toContain('BTCUSD');
+    expect(messages).toContain('实盘调整止损');
+    expect(messages).toContain('策略 Breakout');
   });
 
   test('stop move notification dedupes identical manager action', async () => {
@@ -312,7 +311,7 @@ describe('tradeNotificationService', () => {
 
     await expect(tradeNotificationService.notifyStopMoved(payload)).resolves.toEqual(expect.objectContaining({
       queued: true,
-      message: expect.stringContaining('[LIVE BE MOVE]'),
+      message: expect.stringContaining('实盘移到保本'),
     }));
     await expect(tradeNotificationService.notifyStopMoved(payload)).resolves.toEqual(expect.objectContaining({
       queued: false,
@@ -376,6 +375,36 @@ describe('tradeNotificationService', () => {
     expect(message).toContain('Cloud upload: disabled');
     expect(message).toContain('Files 49 | Size');
     expect(message).not.toContain('Error: DATA_SYNC_DISABLED');
+  });
+
+  test('paper opens and paper stop moves are skipped by default, paper closes still send', async () => {
+    delete process.env.TELEGRAM_PAPER_OPEN_ENABLED;
+    delete process.env.TELEGRAM_PAPER_STOP_MOVE_ENABLED;
+
+    await expect(tradeNotificationService.notifyTradeOpened(openEvent(), { immediate: true }))
+      .resolves.toEqual(expect.objectContaining({ queued: false, reason: 'paper_open_disabled' }));
+    await expect(tradeNotificationService.notifyStopMoved({
+      scope: 'paper', symbol: 'EURUSD', strategy: 'Momentum', oldSl: 1.08, newSl: 1.081, positionId: 'p1',
+    })).resolves.toEqual(expect.objectContaining({ queued: false, reason: 'paper_stop_move_disabled' }));
+    await tradeNotificationService.notifyTradeClosed({
+      scope: 'paper', symbol: 'EURUSD', type: 'SELL', entryPrice: 1.09, exitPrice: 1.1, profitLoss: -20,
+      exitReason: 'SL_HIT', openedAt: baseOpenedAt, closedAt: '2026-05-06T11:00:00.000Z', strategy: 'Momentum',
+    });
+
+    expect(notificationService.sendTelegramRaw).toHaveBeenCalledTimes(1);
+    const message = notificationService.sendTelegramRaw.mock.calls[0][0];
+    expect(message).toContain('模拟平仓');
+    expect(message).toContain('亏损 -20.00 USD');
+    expect(message).toContain('原因 止损');
+  });
+
+  test('live open shows entry, lot, SL, TP even when paper opens are off', async () => {
+    delete process.env.TELEGRAM_PAPER_OPEN_ENABLED;
+    await tradeNotificationService.notifyTradeOpened(openEvent({ scope: 'live' }), { immediate: true });
+    const message = notificationService.sendTelegramRaw.mock.calls[0][0];
+    expect(message).toContain('实盘开仓');
+    expect(message).toContain('入场 1.0842 | 手数 0.03');
+    expect(message).toContain('止损 1.0818 | 止盈 1.0914');
   });
 
   test('Telegram disabled does not throw', async () => {

@@ -1,6 +1,6 @@
 jest.mock('../src/config/db', () => ({}));
-jest.mock('../src/services/backtestEngine', () => ({}));
-jest.mock('../src/services/optimizerService', () => ({}));
+jest.mock('../src/services/backtestEngine', () => ({}), { virtual: true });
+jest.mock('../src/services/optimizerService', () => ({}), { virtual: true });
 jest.mock('../src/models/ResearchRun', () => ({ create: jest.fn(), update: jest.fn(), findById: jest.fn(), exposeHoldout: jest.fn() }));
 jest.mock('../src/models/SymbolCustom', () => ({ findById: jest.fn() }));
 jest.mock('../src/models/SymbolCustomOptimizerRun', () => ({ create: jest.fn(async (x) => x) }));

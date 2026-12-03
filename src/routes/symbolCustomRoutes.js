@@ -12,6 +12,7 @@ const {
   paperRuntimeStatus,
   scanPaperRuntimeOnce,
   liveRuntimeStatus,
+  liveChecklist,
   startLiveRuntime,
   stopLiveRuntime,
   scanLiveRuntimeOnce,
@@ -49,6 +50,7 @@ router.get('/report', report);
 router.get('/safety-audit', safetyAudit);
 router.get('/paper-runtime/status', paperRuntimeStatus);
 router.get('/live-runtime/status', liveRuntimeStatus);
+router.get('/live-checklist', liveChecklist);
 router.get('/optimizer/runs', listOptimizerRuns);
 router.get('/optimizer/runs/:runId', getOptimizerRunById);
 router.get('/backtest-progress/:runId', getBacktestProgress);

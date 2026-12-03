@@ -1,5 +1,4 @@
 const runner = require('../src/services/symbolCustomBacktestRunnerService');
-const UsdjpyJpyMacroReversalV1 = require('../src/symbolCustom/logics/UsdjpyJpyMacroReversalV1');
 
 function bar(index, overrides = {}) {
   return {
@@ -288,8 +287,8 @@ describe('symbolCustomBacktestRunnerService', () => {
     };
 
     const result = await runWithLogic(logic, [
-      bar(0, { close: 100, spread: 20 }),
-      bar(1, { open: 100, high: 110, low: 99, close: 109, spread: 20 }),
+      bar(0, { close: 100, spread: 2 }),
+      bar(1, { open: 100, high: 110, low: 99, close: 109, spread: 2 }),
     ], {
       symbolCustom: {
         symbol: 'US30',
@@ -313,7 +312,7 @@ describe('symbolCustomBacktestRunnerService', () => {
     expect(result.executionContract.historicalPriceBasis).toBe('bid');
     expect(result.executionContract.instrument).toEqual(expect.objectContaining({
       symbol: 'US30',
-      point: 0.01,
+      point: 0.1,
       pipSize: 0.01,
     }));
     expect(result.summary.warnings).toEqual(expect.arrayContaining([
@@ -329,7 +328,7 @@ describe('symbolCustomBacktestRunnerService', () => {
       quantity: 1,
     }, {
       close: 99,
-      spread: 20,
+      spread: 2,
     }, {});
 
     expect(unrealized).toBeCloseTo(0.8, 8);
@@ -694,51 +693,6 @@ describe('symbolCustomBacktestRunnerService', () => {
       entryHourUtc: 0,
       entryDateUtc: '2026-01-01',
     }));
-  });
-
-  test('USDJPY combined conservative raw signal passes execution gate with calculated confidence', async () => {
-    const logic = new UsdjpyJpyMacroReversalV1();
-    const candles = usdjpyReversalCandles({ direction: 'down', startHourUtc: 22 });
-    const signalBar = candles[candles.length - 1];
-    candles.push({
-      ...signalBar,
-      time: new Date(new Date(signalBar.time).getTime() + 5 * 60 * 1000).toISOString(),
-      open: signalBar.close,
-      high: signalBar.close + 0.08,
-      low: signalBar.close - 0.08,
-      close: signalBar.close,
-    });
-
-    const result = await runWithLogic(logic, candles, {
-      symbolCustom: {
-        symbol: 'USDJPY',
-        symbolCustomName: 'USDJPY_JPY_MACRO_REVERSAL_V1',
-        logicName: 'USDJPY_JPY_MACRO_REVERSAL_V1',
-        riskConfig: { maxRiskPerTradePct: 1 },
-      },
-      initialBalance: 500,
-      parameters: {
-        allowedUtcHours: '23,0,1,7,8,9,10',
-        cooldownBarsAfterAnyExit: 6,
-        cooldownBarsAfterSL: 18,
-        maxDailyLosses: 3,
-        maxDailyTrades: 6,
-        enableBuy: true,
-        enableSell: true,
-      },
-    });
-
-    expect(result.summary.rawSignals).toBeGreaterThan(0);
-    expect(result.summary.openedSignals).toBeGreaterThan(0);
-    expect(result.summary.rejectedSignals).toBe(0);
-    expect(result.trades[0]).toEqual(expect.objectContaining({
-      symbolCustomName: 'USDJPY_JPY_MACRO_REVERSAL_V1',
-      side: 'BUY',
-      confidence: expect.any(Number),
-      executionScore: expect.any(Number),
-    }));
-    expect(result.trades[0].confidence).toBeGreaterThanOrEqual(0.6);
-    expect(result.trades[0].executionScore).toBeGreaterThanOrEqual(0.6);
   });
 
   test('live-parity mode evaluates and blocks a signal on the barrier-exit candle', async () => {

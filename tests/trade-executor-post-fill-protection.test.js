@@ -35,7 +35,6 @@ jest.mock('../src/models/ExecutionAudit', () => ({
   create: jest.fn(async (payload) => payload),
 }));
 jest.mock('../src/models/RiskProfile', () => ({ getActive: jest.fn() }));
-jest.mock('../src/models/Strategy', () => ({ findByName: jest.fn() }));
 jest.mock('../src/services/websocketService', () => ({ broadcast: jest.fn() }));
 jest.mock('../src/services/tradeNotificationService', () => ({
   notifyTradeOpened: jest.fn(),
@@ -65,7 +64,6 @@ const riskManager = require('../src/services/riskManager');
 const { positionsDb, tradesDb } = require('../src/config/db');
 const ExecutionAudit = require('../src/models/ExecutionAudit');
 const RiskProfile = require('../src/models/RiskProfile');
-const Strategy = require('../src/models/Strategy');
 const tradeExecutor = require('../src/services/tradeExecutor');
 
 function expectPendingPosition(expected) {
@@ -443,10 +441,6 @@ describe('tradeExecutor post-fill protection', () => {
   test.each([
     ['RiskProfile.getActive', () => {
       RiskProfile.getActive.mockRejectedValueOnce(new Error('risk profile read failed'));
-    }],
-    ['Strategy.findByName', () => {
-      RiskProfile.getActive.mockResolvedValueOnce({ _id: 'risk-profile-1' });
-      Strategy.findByName.mockRejectedValueOnce(new Error('strategy read failed'));
     }],
   ])('fails closed when %s throws after a confirmed safe fill', async (_, arrangeFailure) => {
     mt5Service.getPrice.mockResolvedValue({ bid: 99.8, ask: 100 });

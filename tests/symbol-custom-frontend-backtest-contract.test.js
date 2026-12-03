@@ -42,13 +42,13 @@ const SYMBOL_CUSTOM_LOGICS_DIRECTORY = path.join(
   'symbolCustom',
   'logics'
 );
+// Nas100TrendPullbackContinuationV1 is kept only as the base class of NAS100 ORM V4 (its own config was archived 2026-11-30).
 const NON_CONCRETE_LOGIC_FILES = Object.freeze([
-  'IndexOpeningRangeMomentumBase.js',
-  'OilBreakoutRetestBase.js',
+  'Nas100TrendPullbackContinuationV1.js',
 ]);
 const REJECTED_RESEARCH_DISPLAY_PREFIX = /^\[(?:Rejected Research|Permanent Reject)\]/;
 const REJECTED_RESEARCH_EVIDENCE_MARKER = 'REJECTED_RESEARCH_IDENTITY';
-const EXPECTED_REJECTED_RESEARCH_DEFAULT_COUNT = 9;
+const EXPECTED_REJECTED_RESEARCH_DEFAULT_COUNT = 1;
 
 function clone(value) {
   return JSON.parse(JSON.stringify(value));
@@ -61,9 +61,6 @@ function effectiveLogicName(draft = {}) {
 const defaultDrafts = getDefaultSymbolCustomDrafts();
 const executableDrafts = defaultDrafts.filter(
   (draft) => effectiveLogicName(draft) !== PLACEHOLDER_SYMBOL_CUSTOM
-);
-const placeholderDrafts = defaultDrafts.filter(
-  (draft) => effectiveLogicName(draft) === PLACEHOLDER_SYMBOL_CUSTOM
 );
 
 describe('all default SymbolCustom drafts share the frontend backtest contract', () => {
@@ -105,7 +102,6 @@ describe('all default SymbolCustom drafts share the frontend backtest contract',
 
     expect(new Set(configuredNames).size).toBe(configuredNames.length);
     expect(executableDrafts.length).toBeGreaterThan(0);
-    expect(placeholderDrafts.length).toBeGreaterThan(0);
 
     defaultDrafts.forEach((draft) => {
       if (draft.logicName && draft.registryLogicName) {
@@ -235,29 +231,6 @@ describe('all default SymbolCustom drafts share the frontend backtest contract',
       });
       expect(persistedRecord).toEqual(persistedSnapshot);
       expect(draft).toEqual(draftSnapshot);
-    }
-  );
-
-  test.each(placeholderDrafts.map((draft) => [draft.symbolCustomName, draft]))(
-    '%s remains a non-selectable placeholder',
-    (_symbolCustomName, draft) => {
-      const persistedRecord = {
-        ...clone(draft),
-        _id: `persisted-${draft.symbolCustomName}`,
-        schemaSyncStatus: {
-          registered: true,
-        },
-      };
-
-      expect(getSymbolCustomSelectionState(
-        [persistedRecord],
-        persistedRecord._id
-      )).toEqual(expect.objectContaining({
-        rows: [],
-        selectedRecord: null,
-        runEnabled: false,
-        warning: 'Placeholder only. No active backtest logic.',
-      }));
     }
   );
 

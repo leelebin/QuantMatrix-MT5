@@ -6,7 +6,17 @@
   }
 }(typeof self !== 'undefined' ? self : this, function createSymbolCustomManagerUtils() {
   const PLACEHOLDER_SYMBOL_CUSTOM = 'PLACEHOLDER_SYMBOL_CUSTOM';
-  const PHASE_1_LIVE_WARNING = 'SymbolCustom live execution is active only when live runtime is enabled and this record has liveEnabled=true, allowLive=true, isPrimaryLive=true, and passes runtime safety gates.';
+  const PHASE_1_LIVE_WARNING = 'Run mode "live" sends real orders once Start Trading is pressed. It needs status validated or live_ready, and only one live config per symbol (the previous one drops back to paper). Check the pre-trade checklist below.';
+  const RUN_MODES = ['off', 'paper', 'live'];
+
+  function getRunMode(record) {
+    const source = record || {};
+    const mode = String(source.runMode || '').trim().toLowerCase();
+    if (RUN_MODES.includes(mode)) return mode;
+    if (source.liveEnabled === true && source.allowLive === true && source.isPrimaryLive === true) return 'live';
+    if (source.paperEnabled === true) return 'paper';
+    return 'off';
+  }
   const SYMBOL_CUSTOM_MT5_NOT_CONNECTED = 'SYMBOL_CUSTOM_MT5_NOT_CONNECTED';
   const SYMBOL_CUSTOM_MT5_NOT_CONNECTED_MESSAGE = 'MT5 is not connected. Please connect MT5 first before running historical SymbolCustom backtest.';
   const SYMBOL_CUSTOM_MT5_NOT_CONNECTED_HINT = 'Go to Dashboard/Diagnostics and connect MT5, then retry.';
@@ -218,7 +228,8 @@
 
   function shouldShowLiveWarning(value) {
     if (typeof value === 'boolean') return value === true;
-    return Boolean(value && (value.liveEnabled === true || value.allowLive === true));
+    if (typeof value === 'string') return value === 'live';
+    return Boolean(value && (value.runMode === 'live' || value.liveEnabled === true || value.allowLive === true));
   }
 
   function getSchemaFieldKey(field) {
@@ -349,7 +360,7 @@
       filters: 'Spread <= 60 points or <= 5% ATR, ATR spike guard <= 2.8x',
       candidatePreset: XAUUSD_EMA50_PULLBACK_TREND_PRESET,
       candidatePresetApplied: hasXauusdEma50PullbackParameters(record),
-      status: 'Live-ready research strategy after validation; runtime still requires liveEnabled, allowLive, isPrimaryLive, and safety gates',
+      status: 'Live-ready research strategy after validation; live needs run mode "live" and Start Trading',
       note: 'The UI profile is informational. Enable live only after validation and runtime safety review.',
     };
   }
@@ -378,8 +389,9 @@
       liveEnabled: record.liveEnabled === true,
       allowLive: record.allowLive === true,
       isPrimaryLive: record.isPrimaryLive === true,
-      liveReadySwitches: record.liveEnabled === true && record.allowLive === true && record.isPrimaryLive === true,
-      note: 'Paper uses paperEnabled plus SYMBOL_CUSTOM_PAPER_ENABLED. Live uses liveEnabled, allowLive, isPrimaryLive, runtime env, and safety gates.',
+      liveReadySwitches: getRunMode(record) === 'live',
+      runMode: getRunMode(record),
+      note: 'One switch per config: run mode off / paper / live. Live also keeps a paper shadow running.',
     };
   }
 
@@ -485,10 +497,6 @@
       description: normalizeString(source.description),
       hypothesis: normalizeString(source.hypothesis),
       status: normalizeString(source.status) || 'draft',
-      paperEnabled: source.paperEnabled === true,
-      liveEnabled: source.liveEnabled === true,
-      allowLive: source.allowLive === true,
-      isPrimaryLive: source.isPrimaryLive === true,
       timeframes: {
         setupTimeframe: normalizeString(source.setupTimeframe),
         entryTimeframe: normalizeString(source.entryTimeframe),
@@ -497,6 +505,15 @@
       designNotes: normalizeString(source.designNotes),
       aiResearchSummary: normalizeString(source.aiResearchSummary),
     };
+
+    if (source.runMode !== undefined) {
+      payload.runMode = RUN_MODES.includes(normalizeString(source.runMode)) ? normalizeString(source.runMode) : 'off';
+    } else {
+      payload.paperEnabled = source.paperEnabled === true;
+      payload.liveEnabled = source.liveEnabled === true;
+      payload.allowLive = source.allowLive === true;
+      payload.isPrimaryLive = source.isPrimaryLive === true;
+    }
 
     if (source.logicName !== undefined) {
       payload.logicName = normalizeString(source.logicName) || PLACEHOLDER_SYMBOL_CUSTOM;
@@ -602,6 +619,8 @@
   return {
     PLACEHOLDER_SYMBOL_CUSTOM,
     PHASE_1_LIVE_WARNING,
+    RUN_MODES,
+    getRunMode,
     SYMBOL_CUSTOM_MT5_NOT_CONNECTED,
     SYMBOL_CUSTOM_MT5_NOT_CONNECTED_MESSAGE,
     SYMBOL_CUSTOM_MT5_NOT_CONNECTED_HINT,

@@ -350,4 +350,31 @@ describe('SymbolCustom model', () => {
     }));
     await expect(SymbolCustom.findById(created._id)).resolves.toBeNull();
   });
+  test('runMode sets the legacy flags as mirrors and legacy updates keep runMode in step', async () => {
+    const { SymbolCustom } = loadSymbolCustomModel();
+
+    const created = await SymbolCustom.create({
+      symbol: 'XAUUSD',
+      symbolCustomName: 'XAUUSD_RunMode',
+      status: 'live_ready',
+      runMode: 'live',
+    });
+    expect(created).toEqual(expect.objectContaining({
+      runMode: 'live', paperEnabled: true, liveEnabled: true, allowLive: true, isPrimaryLive: true,
+    }));
+
+    const paper = await SymbolCustom.update(created._id, { runMode: 'paper' });
+    expect(paper).toEqual(expect.objectContaining({
+      runMode: 'paper', paperEnabled: true, liveEnabled: false, allowLive: false, isPrimaryLive: false,
+    }));
+
+    const legacyOff = await SymbolCustom.update(created._id, { paperEnabled: false });
+    expect(legacyOff.runMode).toBe('off');
+
+    await expect(SymbolCustom.create({ symbol: 'XAUUSD', symbolCustomName: 'Bad', runMode: 'maybe' }))
+      .rejects.toMatchObject({ statusCode: 400 });
+
+    const legacyCreated = await SymbolCustom.create({ symbol: 'XAUUSD', symbolCustomName: 'Legacy', paperEnabled: true });
+    expect(legacyCreated.runMode).toBe('paper');
+  });
 });

@@ -9,6 +9,93 @@ const IS_TEST_ENV = process.env.NODE_ENV === 'test' || typeof process.env.JEST_W
 
 let initialized = false;
 
+// Repeat suppression: the same message (digits ignored) is written once per
+// window; later copies are counted and summarised as one "[REPEAT]" line.
+// A runtime error that fires every scan used to add ~1,400 identical lines a
+// day and buried everything else in error.log.
+const REPEAT_WINDOW_MS = 15 * 60 * 1000;
+const REPEAT_ALERT_THRESHOLD = 20;
+const MAX_TRACKED_KEYS = 500;
+
+function normalizeRepeatKey(text) {
+  return String(text || '').replace(/\d+(\.\d+)?/g, '#').slice(0, 400);
+}
+
+function createRepeatFilter({ windowMs = REPEAT_WINDOW_MS, alertThreshold = REPEAT_ALERT_THRESHOLD, onAlert = null } = {}) {
+  const entries = new Map();
+
+  function summaryLine(entry, nowIso) {
+    const minutes = Math.max(1, Math.round((entry.lastAt - entry.firstAt) / 60000));
+    return `${nowIso} [REPEAT] x${entry.suppressed} more in ${minutes}m: ${entry.sample}`;
+  }
+
+  // Returns the lines that should actually be written for this message.
+  function accept(body, nowMs = Date.now()) {
+    const key = normalizeRepeatKey(body);
+    const nowIso = new Date(nowMs).toISOString();
+    const entry = entries.get(key);
+    if (entry && nowMs - entry.firstAt < windowMs) {
+      entry.suppressed += 1;
+      entry.lastAt = nowMs;
+      if (!entry.alerted && onAlert && entry.suppressed + 1 >= alertThreshold) {
+        entry.alerted = true;
+        try { onAlert({ text: body, count: entry.suppressed + 1, windowMinutes: Math.round(windowMs / 60000) }); } catch (_) {}
+      }
+      return [];
+    }
+    const lines = [];
+    if (entry && entry.suppressed > 0) lines.push(summaryLine(entry, nowIso));
+    if (!entry && entries.size >= MAX_TRACKED_KEYS) {
+      const oldestKey = entries.keys().next().value;
+      entries.delete(oldestKey);
+    }
+    entries.delete(key);
+    entries.set(key, { firstAt: nowMs, lastAt: nowMs, suppressed: 0, sample: body, alerted: false });
+    lines.push(`${nowIso} ${body}`);
+    return lines;
+  }
+
+  // Emits summaries for windows that closed without a new copy arriving.
+  function flush(nowMs = Date.now()) {
+    const lines = [];
+    const nowIso = new Date(nowMs).toISOString();
+    for (const [key, entry] of entries) {
+      if (nowMs - entry.firstAt < windowMs) continue;
+      if (entry.suppressed > 0) lines.push(summaryLine(entry, nowIso));
+      entries.delete(key);
+    }
+    return lines;
+  }
+
+  return { accept, flush };
+}
+
+function notifyRepeatedError(details) {
+  try {
+    require('./criticalAlertService').onRepeatedError(details);
+  } catch (_) {}
+}
+
+const repeatFilters = {
+  'system.log': createRepeatFilter(),
+  'error.log': createRepeatFilter({ onAlert: notifyRepeatedError }),
+};
+
+function writeFiltered(fileName, body) {
+  const filter = repeatFilters[fileName];
+  if (!filter) {
+    writeLine(fileName, `${new Date().toISOString()} ${body}`);
+    return;
+  }
+  for (const line of filter.accept(body)) writeLine(fileName, line);
+}
+
+function flushRepeats() {
+  for (const [fileName, filter] of Object.entries(repeatFilters)) {
+    for (const line of filter.flush()) writeLine(fileName, line);
+  }
+}
+
 function ensureDir() {
   if (!fs.existsSync(LOG_DIR)) {
     fs.mkdirSync(LOG_DIR, { recursive: true });
@@ -62,14 +149,13 @@ function fmtPayload(payload) {
 }
 
 function system(message, payload) {
-  const line = `${new Date().toISOString()} [SYS] ${message} ${fmtPayload(payload)}`.trim();
-  writeLine('system.log', line);
+  writeFiltered('system.log', `[SYS] ${message} ${fmtPayload(payload)}`.trim());
 }
 
 function error(message, payload) {
-  const line = `${new Date().toISOString()} [ERR] ${message} ${fmtPayload(payload)}`.trim();
-  writeLine('error.log', line);
-  writeLine('system.log', line);
+  const body = `[ERR] ${message} ${fmtPayload(payload)}`.trim();
+  writeFiltered('error.log', body);
+  writeFiltered('system.log', body);
 }
 
 function signalAudit(record) {
@@ -95,16 +181,19 @@ function install() {
 
   const mirror = (level, origFn) => (...args) => {
     try {
-      const line =
-        `${new Date().toISOString()} [${level}] ` +
+      const body =
+        `[${level}] ` +
         args
           .map((a) => (typeof a === 'string' ? a : fmtPayload(a)))
           .join(' ');
-      writeLine('system.log', line);
-      if (level === 'ERROR') writeLine('error.log', line);
+      writeFiltered('system.log', body);
+      if (level === 'ERROR') writeFiltered('error.log', body);
     } catch (_) {}
     origFn(...args);
   };
+
+  const flushTimer = setInterval(flushRepeats, 5 * 60 * 1000);
+  if (typeof flushTimer.unref === 'function') flushTimer.unref();
 
   console.log = mirror('LOG', origLog);
   console.warn = mirror('WARN', origWarn);
@@ -118,4 +207,5 @@ module.exports = {
   signalAudit,
   executionAudit,
   LOG_DIR,
+  _internals: { createRepeatFilter, normalizeRepeatKey },
 };

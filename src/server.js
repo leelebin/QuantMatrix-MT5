@@ -25,12 +25,8 @@ const {
   tradingRoutes,
   positionRoutes,
   tradeRoutes,
-  strategyRoutes,
-  strategyInstanceRoutes,
-  symbolPlaybookRoutes,
   symbolCustomRoutes,
   backtestRoutes,
-  optimizerRoutes,
   notificationRoutes,
   telegramControlRoutes,
   paperTradingRoutes,
@@ -46,12 +42,8 @@ const {
   tradingRoutes: require('./routes/tradingRoutes'),
   positionRoutes: require('./routes/positionRoutes'),
   tradeRoutes: require('./routes/tradeRoutes'),
-  strategyRoutes: require('./routes/strategyRoutes'),
-  strategyInstanceRoutes: require('./routes/strategyInstanceRoutes'),
-  symbolPlaybookRoutes: require('./routes/symbolPlaybookRoutes'),
   symbolCustomRoutes: require('./routes/symbolCustomRoutes'),
   backtestRoutes: require('./routes/backtestRoutes'),
-  optimizerRoutes: require('./routes/optimizerRoutes'),
   notificationRoutes: require('./routes/notificationRoutes'),
   telegramControlRoutes: require('./routes/telegramControlRoutes'),
   paperTradingRoutes: require('./routes/paperTradingRoutes'),
@@ -64,14 +56,11 @@ const {
 }));
 
 const {
-  Strategy,
-  StrategyInstance,
   websocketService,
   notificationService,
   notificationHubService,
   fileLogger,
   remoteAccessService,
-  strategyEngine,
   economicCalendarService,
   resourceMonitorService,
   dataSyncSchedulerService,
@@ -88,14 +77,11 @@ const {
   symbolCustomPaperCandleProviderService,
   symbolCustomBacktestQueueService
 } = bootProfiler.measure('runtime:load', () => ({
-  Strategy: require('./models/Strategy'),
-  StrategyInstance: require('./models/StrategyInstance'),
   websocketService: require('./services/websocketService'),
   notificationService: require('./services/notificationService'),
   notificationHubService: require('./services/notificationHubService'),
   fileLogger: require('./services/fileLogger'),
   remoteAccessService: require('./services/remoteAccessService'),
-  strategyEngine: require('./services/strategyEngine'),
   economicCalendarService: require('./services/economicCalendarService'),
   resourceMonitorService: require('./services/resourceMonitorService'),
   dataSyncSchedulerService: require('./services/dataSyncSchedulerService'),
@@ -201,12 +187,8 @@ bootProfiler.measure('routes:init', () => {
   app.use('/api/trading', tradingRoutes);
   app.use('/api/positions', positionRoutes);
   app.use('/api/trades', tradeRoutes);
-  app.use('/api/strategies', strategyRoutes);
-  app.use('/api/strategy-instances', strategyInstanceRoutes);
-  app.use('/api/symbol-playbooks', symbolPlaybookRoutes);
   app.use('/api/symbol-customs', symbolCustomRoutes);
   app.use('/api/backtest', backtestRoutes);
-  app.use('/api/optimizer', optimizerRoutes);
   app.use('/api/notifications', notificationRoutes);
   app.use('/api/telegram-control', telegramControlRoutes);
   app.use('/api/paper-trading', paperTradingRoutes);
@@ -284,9 +266,6 @@ async function startServer() {
   try {
     await bootProfiler.measureAsync('db:init', async () => connectDB());
     await bootProfiler.measureAsync('runtime:init', async () => {
-      await Strategy.initDefaults(strategyEngine.getStrategiesInfo());
-      await StrategyInstance.migrateFromLegacy();
-      await StrategyInstance.migrateScopedEnabledDefaults();
       if (process.env.NODE_ENV !== 'test') {
         try {
           runtimeSessionStartupContext = await missedSignalRecoveryService.prepareRuntimeSession();
@@ -363,30 +342,24 @@ async function startServer() {
       });
 
       bootProfiler.measure('symbolCustom:init', () => {
-        if (process.env.SYMBOL_CUSTOM_PAPER_ENABLED === 'true') {
-          try {
-            symbolCustomPaperRuntimeService.start({
-              getCandlesFn: symbolCustomPaperCandleProviderService.getSymbolCustomPaperCandles,
-            });
-            console.log('[SymbolCustom] Paper runtime started');
-          } catch (error) {
-            console.error(`[SymbolCustom] Paper runtime failed to start: ${error.message}`);
-          }
-        } else {
-          console.log('[SymbolCustom] Paper runtime disabled');
+        // Both runtimes always start. Each config's runMode (off / paper / live)
+        // decides what they scan; Start Trading decides whether live orders go out.
+        try {
+          symbolCustomPaperRuntimeService.start({
+            getCandlesFn: symbolCustomPaperCandleProviderService.getSymbolCustomPaperCandles,
+          });
+          console.log('[SymbolCustom] Paper runtime started');
+        } catch (error) {
+          console.error(`[SymbolCustom] Paper runtime failed to start: ${error.message}`);
         }
-        if (process.env.SYMBOL_CUSTOM_LIVE_ENABLED === 'true') {
-          try {
-            symbolCustomLiveRuntimeService.start({
-              getCandlesFn: symbolCustomPaperCandleProviderService.getSymbolCustomLiveCandles,
-            });
-            console.log('[SymbolCustom] Live runtime started');
-            notifySymbolCustomLiveRuntimeBoot();
-          } catch (error) {
-            console.error(`[SymbolCustom] Live runtime failed to start: ${error.message}`);
-          }
-        } else {
-          console.log('[SymbolCustom] Live runtime disabled');
+        try {
+          symbolCustomLiveRuntimeService.start({
+            getCandlesFn: symbolCustomPaperCandleProviderService.getSymbolCustomLiveCandles,
+          });
+          console.log('[SymbolCustom] Live runtime started');
+          // Live entry state is part of the heartbeat startup summary now.
+        } catch (error) {
+          console.error(`[SymbolCustom] Live runtime failed to start: ${error.message}`);
         }
       });
       bootProfiler.measure('heartbeat:init', () => {
@@ -394,6 +367,22 @@ async function startServer() {
           runtimeHeartbeatService.start();
         } catch (error) {
           console.error(`[Heartbeat] Failed to start: ${error.message}`);
+        }
+      });
+      bootProfiler.measure('memoryHousekeeping:init', () => {
+        try {
+          require('./services/memoryHousekeepingService').start();
+        } catch (error) {
+          console.error(`[Housekeeping] Failed to start: ${error.message}`);
+        }
+      });
+      bootProfiler.measure('dailyReport:init', () => {
+        try {
+          if (notificationService.getStatus().telegramConfigured) {
+            require('./services/dailyReportService').start();
+          }
+        } catch (error) {
+          console.error(`[DailyReport] Failed to start: ${error.message}`);
         }
       });
       bootProfiler.measure('telegramControl:init', () => {
@@ -433,16 +422,14 @@ function notifySymbolCustomLiveRuntimeBoot() {
   try {
     const tradingEnabled = process.env.TRADING_ENABLED === 'true';
     const allowLive = String(process.env.ALLOW_LIVE_TRADING || '').toLowerCase() === 'true';
-    const executionEnabled = process.env.SYMBOL_CUSTOM_LIVE_EXECUTION_ENABLED === 'true';
     const { resolveEntryMode } = require('./services/riskLocalLedgerProjection');
     const lines = [
       '<b>System: LIVE RUNTIME</b>',
       '',
       'SymbolCustom live runtime started with the server',
-      `Live entries: ${tradingEnabled && allowLive && executionEnabled ? 'enabled' : 'BLOCKED'}`,
-      `TRADING_ENABLED: ${tradingEnabled}`,
+      `Live entries: ${tradingEnabled && allowLive ? 'enabled' : 'BLOCKED'}`,
+      `Start Trading pressed: ${tradingEnabled}`,
       `ALLOW_LIVE_TRADING: ${allowLive}`,
-      `SYMBOL_CUSTOM_LIVE_EXECUTION_ENABLED: ${executionEnabled}`,
       `Risk accounting entry mode: ${resolveEntryMode()}`,
     ];
     if (!tradingEnabled) lines.push('Press Start Live Trading to enable live entries.');
@@ -470,6 +457,7 @@ async function shutdown(signal) {
     console.warn(`[Heartbeat] Failed to send server stopping alert: ${error.message}`);
   }
   runtimeHeartbeatService.stop();
+  require('./services/memoryHousekeepingService').stop();
   try {
     await runtimeSessionService.endSession(signal);
   } catch (error) {

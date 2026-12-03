@@ -15,7 +15,6 @@ const positionMonitor = require('./positionMonitor');
 const { positionsDb, tradesDb } = require('../config/db');
 const ExecutionAudit = require('../models/ExecutionAudit');
 const RiskProfile = require('../models/RiskProfile');
-const Strategy = require('../models/Strategy');
 const {
   buildClosedTradeSnapshot,
   buildPostFillProtectionReceipt,
@@ -1012,6 +1011,13 @@ class TradeExecutor {
       const priceData = await mt5Service.getPrice(signal.symbol);
       const quotedEntryPrice = signal.signal === 'BUY' ? priceData.ask : priceData.bid;
       signal.entryPrice = quotedEntryPrice;
+      if (typeof mt5Service.normalizeProtectivePrices === 'function') {
+        const protective = await mt5Service.normalizeProtectivePrices(signal.symbol, signal.sl, signal.tp);
+        if (protective?.normalized) {
+          signal.sl = protective.sl;
+          signal.tp = protective.tp;
+        }
+      }
 
       // Validate through risk manager
       let riskCheck = capRequestedVolume(await riskManager.validateTrade(signal, accountInfo), requestedVolume);
@@ -1754,7 +1760,7 @@ class TradeExecutor {
           : riskCheck.plannedRiskAmount;
       const activeProfile = await RiskProfile.getActive();
       const activeRiskProfileFields = buildActiveRiskProfileFields(activeProfile);
-      const strategyRecord = signal.strategy ? await Strategy.findByName(signal.strategy) : null;
+      const strategyRecord = null; // legacy Strategy records removed; SymbolCustom names never matched one
       const breakevenConfig = signal.effectiveBreakeven
         || signal.effectiveTradeManagement?.breakeven
         || breakevenService.resolveEffectiveBreakeven(activeProfile, strategyRecord);

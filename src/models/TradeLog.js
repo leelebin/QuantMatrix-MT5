@@ -153,6 +153,18 @@ const TradeLog = {
   },
 
   /**
+   * Get closed trade logs whose close time falls in [startDate, endDate]
+   */
+  async findClosedBetween(startDate, endDate) {
+    return await tradeLogDb
+      .find({
+        closedAt: { $gte: startDate, $lte: endDate },
+        status: 'CLOSED',
+      })
+      .sort({ closedAt: -1 });
+  },
+
+  /**
    * Get today's trade logs
    */
   async findToday() {

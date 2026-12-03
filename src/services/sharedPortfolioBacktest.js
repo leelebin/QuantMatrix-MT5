@@ -18,30 +18,18 @@
  * per-trade P/L computation as the single-sleeve engine.
  */
 
-const backtestEngine = require('./backtestEngine');
-const coreManagement = require('./coreBacktestManagementService');
-const coreExecutionPolicy = require('./coreBacktestExecutionPolicy');
-const breakevenService = require('./breakevenService');
-const { getInstrument } = require('../config/instruments');
 const { valuationEvidence } = require('../utils/brokerValuationContract');
-const { resolveStrategyParameters } = require('../config/strategyParameters');
-const {
-  getStrategyExecutionConfig,
-  getForcedTimeframeExecutionConfig,
-} = require('../config/strategyExecution');
 const { getSymbolCustomLogic } = require('../symbolCustom/registry');
 const symbolCustomRunner = require('./symbolCustomBacktestRunnerService');
 const symbolCustomBacktestManagement = require('./symbolCustomBacktestManagementService');
 const { resolveDirectionControlConfig } = require('./directionControlConfig');
 const { buildDirectionControlSummary } = require('./directionControlSummary');
-const instrumentValuation = require('../utils/instrumentValuation');
 const backtestCostModel = require('../utils/backtestCostModel');
 const historicalExecutionKernel = require('./historicalExecutionKernel');
 const { getTimeframeMs } = require('./backtestDataQualityService');
 const { createDailyStopTracker, recordDailyStopOutcome, summarizeDailyStopTracker,
   EXECUTION_MODE_LIVE_PARITY } = require('./symbolCustomExecutionEligibilityService');
 
-const WARMUP = 250;
 const DEFAULT_BACKTEST_INITIAL_BALANCE = 500;
 const DEFAULT_MAX_CONCURRENT_POSITIONS = 10;
 const MAX_EQUITY_POINTS = 2000;
@@ -85,9 +73,38 @@ function cloneValue(value) {
   return JSON.parse(JSON.stringify(value));
 }
 
+// Same classification the classic backtest engine used: protective-stop exits
+// (breakeven/trailing) within a small epsilon count as neutral.
+const BREAKEVEN_NEUTRAL_R_EPSILON = 0.05;
+const BREAKEVEN_NEUTRAL_PIPS_EPSILON = 1;
+const PROTECTIVE_STOP_REASONS = new Set([
+  'BREAKEVEN_SL_HIT',
+  'TRAILING_SL_HIT',
+  'PROTECTIVE_SL_HIT',
+  'BREAKEVEN',
+  'TRAILING_STOP',
+]);
+
+function isProtectiveStopTrade(trade) {
+  if (!trade) return false;
+  if (PROTECTIVE_STOP_REASONS.has(trade.exitReason)) return true;
+  if (trade.exitReason === 'TP_HIT') return false;
+  return Boolean(trade.breakevenActivated || trade.trailingActivated);
+}
+
 function classifyTradeOutcome(trade, basis = 'net') {
-  if (typeof backtestEngine._classifyTradeOutcome === 'function') {
-    return backtestEngine._classifyTradeOutcome(trade, basis);
+  if (!trade) return 'neutral';
+  if (isProtectiveStopTrade(trade)) {
+    const realizedR = Number(trade.realizedRMultiple);
+    if (Number.isFinite(realizedR)) {
+      if (Math.abs(realizedR) <= BREAKEVEN_NEUTRAL_R_EPSILON) return 'neutral';
+      return realizedR > 0 ? 'win' : 'loss';
+    }
+    const profitPips = Number(trade.profitPips);
+    if (Number.isFinite(profitPips)) {
+      if (Math.abs(profitPips) <= BREAKEVEN_NEUTRAL_PIPS_EPSILON) return 'neutral';
+      return profitPips > 0 ? 'win' : 'loss';
+    }
   }
   const value = basis === 'net'
     ? Number(trade && trade.profitLoss)
@@ -164,141 +181,6 @@ function markToMarketSymbolCustomPosition(position, latest, costModel = {}, opti
   const close = symbolCustomRunner.toNumber(latest.close, null);
   if (!Number.isFinite(close)) return 0;
   return symbolCustomRunner.calculateUnrealizedPnl(position, latest, costModel, options);
-}
-
-function buildComboState({
-  combo,
-  candles,
-  higherTfCandles,
-  lowerTfCandles,
-  strategyInstance,
-  storedStrategyParameters,
-  breakevenConfig,
-  forcedTimeframe,
-  requestCostModel = null,
-  costScenario = 'baseline',
-}) {
-  const instrument = getInstrument(combo.symbol);
-  if (!instrument) {
-    throw new Error(`Unknown symbol: ${combo.symbol}`);
-  }
-
-  const executionConfig = forcedTimeframe
-    ? getForcedTimeframeExecutionConfig(combo.symbol, combo.strategy, forcedTimeframe)
-    : getStrategyExecutionConfig(combo.symbol, combo.strategy);
-
-  const resolvedParams = strategyInstance?.parameters || resolveStrategyParameters({
-    strategyType: combo.strategy,
-    instrument,
-    storedParameters: storedStrategyParameters || {},
-    overrides: null,
-  });
-
-  const tradingInstrument = backtestEngine._buildTradingInstrument(
-    instrument,
-    resolvedParams,
-    combo.strategy,
-    forcedTimeframe ? executionConfig : null
-  );
-  const { costModel: baseCostModel, sources: costModelSources } = backtestCostModel.resolveCostModel({
-    instrumentCostModel: instrument.costModel || null,
-    strategyCostModel: resolvedParams && resolvedParams.costModel ? resolvedParams.costModel : null,
-    requestCostModel,
-  });
-  const resolvedCostModel = historicalExecutionKernel.buildScenarioCostModel(baseCostModel, costScenario).costModel;
-
-  const effectiveBreakeven = strategyInstance?.effectiveBreakeven
-    || strategyInstance?.effectiveTradeManagement?.breakeven
-    || (breakevenConfig
-    ? breakevenService.normalizeBreakevenConfig(breakevenConfig, {
-        partial: false,
-        defaults: breakevenService.DEFAULT_BREAKEVEN_CONFIG,
-        baseConfig: breakevenService.DEFAULT_BREAKEVEN_CONFIG,
-      })
-    : breakevenService.getDefaultBreakevenConfig());
-
-  const strategy = backtestEngine._createStrategy(combo.strategy);
-  const fullIndicators = backtestEngine._buildIndicators(candles, resolvedParams, combo.strategy);
-  const preparedIndicators = backtestEngine._prepareIndicatorSeries(fullIndicators, candles.length);
-  const fullVolumeFeatureSeries = backtestEngine._buildVolumeFeatureSeries(
-    candles,
-    resolvedParams,
-    combo.strategy
-  );
-  const candleTimes = candles.map((candle) => toTimeMs(candle.time));
-  const lowerTfTimes = lowerTfCandles ? lowerTfCandles.map((c) => toTimeMs(c.time)) : null;
-  const needsEntryIndicators = backtestEngine._strategyNeedsEntryIndicators(combo.strategy);
-  const fullLowerIndicators = lowerTfCandles && tradingInstrument.entryTimeframe && needsEntryIndicators
-    ? backtestEngine._buildIndicators(lowerTfCandles, resolvedParams, combo.strategy)
-    : null;
-  const preparedLowerIndicators = fullLowerIndicators
-    ? backtestEngine._prepareIndicatorSeries(fullLowerIndicators, lowerTfCandles.length)
-    : null;
-  const higherTfTimes = higherTfCandles ? higherTfCandles.map((c) => toTimeMs(c.time)) : null;
-  const higherTrendSeries = backtestEngine._buildHigherTimeframeTrendSeries(
-    higherTfCandles,
-    resolvedParams
-  );
-
-  const valuation = instrumentValuation.getValuationContext(tradingInstrument);
-  const costModelSpreadPips = Number.isFinite(resolvedCostModel.spreadPips) ? resolvedCostModel.spreadPips : null;
-  const costModelSlippagePips = Number.isFinite(resolvedCostModel.slippagePips) ? resolvedCostModel.slippagePips : null;
-  const effectiveSpreadPips = costModelSpreadPips !== null
-    ? costModelSpreadPips
-    : (valuation.spreadPips || 0);
-  const effectiveSlippagePips = costModelSlippagePips !== null
-    ? costModelSlippagePips
-    : 0.5;
-  const spread = effectiveSpreadPips * valuation.pipSize;
-  const slippage = effectiveSlippagePips * valuation.pipSize;
-
-  return {
-    combo,
-    strategyInstance: strategyInstance || null,
-    instrument,
-    executionConfig,
-    resolvedParams,
-    tradingInstrument,
-    effectiveBreakeven,
-    executionPolicy: coreExecutionPolicy.resolvePolicy(strategyInstance?.executionPolicy || combo.options?.executionPolicy || combo.executionPolicy),
-    lastTradeByType: new Map(),
-    lastLossTrade: null,
-    strategy,
-    candles,
-    candleTimes,
-    higherTfCandles,
-    higherTfTimes,
-    higherTrendSeries,
-    higherHistoryWindowState: higherTfCandles ? backtestEngine._createRollingArrayWindowState(higherTfCandles) : null,
-    lowerTfCandles,
-    lowerTfTimes,
-    fullIndicators,
-    preparedIndicators,
-    fullVolumeFeatureSeries,
-    fullLowerIndicators,
-    preparedLowerIndicators,
-    needsEntryIndicators,
-    valuation,
-    costModel: resolvedCostModel,
-    costModelSources,
-    directionControlConfig: resolveDirectionControlConfig({ strategyInstance }),
-    spread,
-    slippage,
-    historyWindowState: backtestEngine._createRollingArrayWindowState(candles),
-    indicatorWindowState: backtestEngine._createRollingIndicatorWindowState(preparedIndicators),
-    lowerHistoryWindowState: lowerTfCandles && tradingInstrument.entryTimeframe
-      ? backtestEngine._createRollingArrayWindowState(lowerTfCandles)
-      : null,
-    lowerIndicatorWindowState: preparedLowerIndicators
-      ? backtestEngine._createRollingIndicatorWindowState(preparedLowerIndicators)
-      : null,
-    lowerCursor: -1,
-    higherCursor: -1,
-    openPosition: null,
-    pendingEntry: null,
-    pendingClose: null,
-    disabled: false,
-  };
 }
 
 function buildSymbolCustomComboState({
@@ -395,19 +277,7 @@ function markToMarketEquity(state) {
         spreadMultiplier: state.scenarioConfig.spreadMultiplier,
         slippageMultiplier: state.scenarioConfig.slippageMultiplier,
       });
-      return;
     }
-    if (typeof backtestEngine._calculateUnrealizedPnl === 'function') {
-      eq += backtestEngine._calculateUnrealizedPnl(pos, latest, s.tradingInstrument, state.scenarioConfig);
-      return;
-    }
-    eq += instrumentValuation.calculateGrossProfitLoss({
-      type: pos.type,
-      entryPrice: pos.entryPrice,
-      exitPrice: latest.close,
-      lotSize: pos.lotSize,
-      instrument: s.tradingInstrument,
-    });
   });
   return eq;
 }
@@ -455,31 +325,7 @@ function closePositionForCombo(state, comboIdx, exitPrice, reason, exitTime, exi
     if (state.balance > state.peakBalance) state.peakBalance = state.balance;
     return trade;
   }
-
-  if (typeof backtestEngine._updateDirectionControlPostTriggerExcursion === 'function') {
-    backtestEngine._updateDirectionControlPostTriggerExcursion(
-      s.openPosition,
-      exitBar || state.latestCandleBySymbol[s.combo.symbol] || { time: exitTime, high: exitPrice, low: exitPrice, close: exitPrice }
-    );
-  }
-  const trade = backtestEngine._closeTrade(
-    s.openPosition,
-    exitPrice,
-    reason,
-    exitTime,
-    s.tradingInstrument
-  );
-  trade.symbol = s.combo.symbol;
-  trade.strategy = s.combo.strategy;
-  trade.comboIndex = comboIdx;
-  if (trade.type) s.lastTradeByType.set(trade.type, trade);
-  if (Number(trade.profitLoss) < 0 && trade.exitTime) s.lastLossTrade = trade;
-  state.balance += trade.settlementPnl ?? trade.profitLoss;
-  state.trades.push(trade);
-  state.openPositionComboIdx.delete(comboIdx);
-  s.openPosition = null;
-  if (state.balance > state.peakBalance) state.peakBalance = state.balance;
-  return trade;
+  return null;
 }
 
 function triggerBustAndHalt(state, ruinThreshold, currentCandleTime, eventIndex, totalEvents) {
@@ -496,7 +342,7 @@ function triggerBustAndHalt(state, ruinThreshold, currentCandleTime, eventIndex,
           candle: latest,
           priceField: 'close',
           costModel: s.costModel,
-          instrument: s.kind === 'symbolCustom' ? s.instrument : s.tradingInstrument,
+          instrument: s.instrument,
           spreadMultiplier: state.scenarioConfig.spreadMultiplier,
           slippageMultiplier: state.scenarioConfig.slippageMultiplier,
         });
@@ -800,138 +646,6 @@ async function processSymbolCustomEvent(state, comboIdx, barIdx, phase = 'close'
   recordEquityPoint(state, eventTime, markToMarketEquity(state));
 }
 
-function evaluateCoreEntryPolicy(state, s, signal, candleTime) {
-  let sameDirectionSymbolPositions = 0;
-  let sameDirectionCategoryPositions = 0;
-  for (const idx of state.openPositionComboIdx) {
-    const other = state.combos[idx];
-    const rawSide = String(other.openPosition?.type || other.openPosition?.side || '').toUpperCase();
-    const side = rawSide === 'LONG' ? 'BUY' : rawSide === 'SHORT' ? 'SELL' : rawSide;
-    if (side !== signal.signal) continue;
-    if (other.combo.symbol === s.combo.symbol) sameDirectionSymbolPositions += 1;
-    const category = (other.tradingInstrument || other.instrument)?.category;
-    if (s.tradingInstrument.category && category === s.tradingInstrument.category) sameDirectionCategoryPositions += 1;
-  }
-  const gate = coreExecutionPolicy.evaluate({ signal, policy: s.executionPolicy, candleTime,
-    timeframe: s.executionConfig.timeframe, lastTradeByType: s.lastTradeByType, lastLossTrade: s.lastLossTrade,
-    sameDirectionSymbolPositions, sameDirectionCategoryPositions });
-  if (!gate.allowed) state.rejectedSignals[gate.reason] = (state.rejectedSignals[gate.reason] || 0) + 1;
-  return gate;
-}
-
-function executeCorePendingEntry(state, s, comboIdx, barIdx, currentCandle) {
-  const pending = s.pendingEntry;
-  if (!pending || s.openPosition || (pending.executeTime != null
-    ? toTimeMs(currentCandle.time) < pending.executeTime
-    : barIdx < pending.executeIndex)) return;
-  s.pendingEntry = null;
-  if (state.openPositionComboIdx.size >= state.maxConcurrentPositions) {
-    state.rejectedSignals.noCapacity += 1;
-    return;
-  }
-  const gate = evaluateCoreEntryPolicy(state, s, pending.result, pending.signalCandle.time);
-  if (!gate.allowed) return;
-  const fill = historicalExecutionKernel.getEntryFill({
-    side: pending.result.signal,
-    candle: currentCandle,
-    costModel: s.costModel,
-    instrument: s.tradingInstrument,
-    spreadMultiplier: state.scenarioConfig.spreadMultiplier,
-    slippageMultiplier: state.scenarioConfig.slippageMultiplier,
-  });
-  if (!fill) {
-    state.rejectedSignals.zeroSize += 1;
-    return;
-  }
-  const entryPrice = fill.price;
-  const sl = Number(pending.result.sl);
-  const tp = Number(pending.result.tp);
-  if (!Number.isFinite(sl) || !Number.isFinite(tp)
-    || (pending.result.signal === 'BUY' ? !(sl < entryPrice && entryPrice < tp) : !(tp < entryPrice && entryPrice < sl))) {
-    state.rejectedSignals.zeroSize += 1;
-    return;
-  }
-  const lotSize = instrumentValuation.calculateLotSize({
-    entryPrice,
-    slPrice: pending.result.sl,
-    balance: state.balance,
-    riskPercent: s.tradingInstrument.riskParams.riskPercent,
-    instrument: s.tradingInstrument,
-  });
-  if (!(lotSize > 0) || !Number.isFinite(lotSize) || state.balance <= 0) {
-    state.rejectedSignals.zeroSize += 1;
-    return;
-  }
-  const plannedRiskAmount = parseFloat(instrumentValuation.calculatePlannedRiskAmount({
-    entryPrice,
-    slPrice: pending.result.sl,
-    lotSize,
-    instrument: s.tradingInstrument,
-  }).toFixed(4));
-  const currentAtr = pending.ind?.atr?.length
-    ? pending.ind.atr[pending.ind.atr.length - 1]
-    : 0;
-  const exitPlan = backtestEngine._resolveBacktestExitPlan(pending.result, s.effectiveBreakeven);
-  s.openPosition = {
-    id: state.trades.length + state.openPositionComboIdx.size + 1,
-    symbol: s.combo.symbol,
-    strategy: s.combo.strategy,
-    strategyInstanceId: s.strategyInstance?._id || null,
-    type: pending.result.signal,
-    side: pending.result.signal,
-    entryPrice,
-    entryTime: currentCandle.time,
-    entryIndex: barIdx,
-    sl: pending.result.sl,
-    tp: pending.result.tp,
-    currentSl: pending.result.sl,
-    breakevenActivated: false,
-    trailingActivated: false,
-    breakevenPhase: null,
-    lotSize,
-    originalLotSize: lotSize,
-    partialFills: [],
-    realizedPnl: 0,
-    exitPlan,
-    exitPlanSnapshot: cloneValue(exitPlan),
-    originalSl: pending.result.sl,
-    maxFavourablePrice: entryPrice,
-    maxAdversePrice: entryPrice,
-    structureAnchor: typeof backtestEngine._resolveBacktestStructureAnchor === 'function'
-      ? backtestEngine._resolveBacktestStructureAnchor(pending.result) : null,
-    plannedRiskAmount,
-    atrAtEntry: currentAtr,
-    breakevenConfig: s.effectiveBreakeven,
-    costModel: s.costModel,
-    costModelSources: [...(s.costModelSources || []), fill.spreadSource].filter(Boolean),
-    executionCost: {
-      ...fill,
-      spreadPrice: fill.spreadPrice,
-      slippagePrice: fill.slippagePrice,
-      spreadSource: fill.spreadSource,
-    },
-    executionPolicy: cloneValue(s.executionPolicy),
-    executionScore: gate.executionScore.score,
-    executionScoreDetails: gate.executionScore.details,
-    indicatorsSnapshot: pending.result.indicatorsSnapshot,
-    entryThesisLevels: typeof backtestEngine._resolveBacktestEntryThesisLevels === 'function'
-      ? backtestEngine._resolveBacktestEntryThesisLevels(pending.result)
-      : {},
-    reason: pending.result.reason,
-    entryReason: pending.result.entryReason || [pending.result.reason, pending.result.triggerReason].filter(Boolean).join(' | ') || pending.result.reason,
-    setupReason: pending.result.setupReason || pending.result.reason || '',
-    triggerReason: pending.result.triggerReason || '',
-    setupTimeframe: pending.result.setupTimeframe || s.executionConfig.timeframe,
-    entryTimeframe: pending.result.entryTimeframe || null,
-    setupCandleTime: pending.result.setupCandleTime || pending.signalCandle.time,
-    entryCandleTime: pending.result.entryCandleTime || pending.result.setupCandleTime || pending.signalCandle.time,
-    managementEvents: [],
-    directionControlEvents: [],
-    directionControl: null,
-  };
-  state.openPositionComboIdx.add(comboIdx);
-}
-
 async function processEvent(state, comboIdx, barIdx, phase = 'decision', eventTime = null, executionIndex = null) {
   const s = state.combos[comboIdx];
   if (phase === 'finalize') {
@@ -939,7 +653,7 @@ async function processEvent(state, comboIdx, barIdx, phase = 'decision', eventTi
     if (s.openPosition && lastBar) {
       const fill = historicalExecutionKernel.getMarketExitFill({ position: s.openPosition, candle: lastBar,
         priceField: 'close', costModel: s.costModel,
-        instrument: s.kind === 'symbolCustom' ? s.instrument : s.tradingInstrument,
+        instrument: s.instrument,
         spreadMultiplier: state.scenarioConfig.spreadMultiplier, slippageMultiplier: state.scenarioConfig.slippageMultiplier });
       const trade = closePositionForCombo(state, comboIdx, fill.price, 'END_OF_DATA', symbolCustomRunner.getBarTime(lastBar), lastBar);
       if (trade) trade.exitExecution = fill;
@@ -953,160 +667,6 @@ async function processEvent(state, comboIdx, barIdx, phase = 'decision', eventTi
     await processSymbolCustomEvent(state, comboIdx, barIdx, phase, eventTime);
     return;
   }
-  if (s.disabled) return;
-  if (phase !== 'decision') {
-    const series = s.lowerTfCandles && s.tradingInstrument.entryTimeframe ? s.lowerTfCandles : s.candles;
-    const executionBar = series[executionIndex];
-    const quote = phase === 'open'
-      ? { ...executionBar, high: executionBar.open, low: executionBar.open, close: executionBar.open }
-      : executionBar;
-    state.latestCandleBySymbol[s.combo.symbol] = quote;
-    s.lastExecutionBar = quote;
-    if (phase === 'open') executeCorePendingEntry(state, s, comboIdx, executionIndex, executionBar);
-    if (s.openPosition) {
-      const executionOptions = {
-        instrument: s.tradingInstrument, costModel: s.costModel,
-        spreadMultiplier: state.scenarioConfig.spreadMultiplier, slippageMultiplier: state.scenarioConfig.slippageMultiplier,
-      };
-      const opening = phase === 'open' ? coreManagement.evaluateOpen({ position: s.openPosition,
-        candle: executionBar, instrument: s.tradingInstrument, options: executionOptions }) : null;
-      state.balance += opening?.balanceDelta || 0;
-      const hit = opening?.close || backtestEngine._checkSlTp(s.openPosition, quote, executionOptions);
-      if (hit) {
-        const trade = closePositionForCombo(state, comboIdx, hit.exitPrice, hit.reason, executionBar.time);
-        if (trade) { trade.exitExecution = hit; trade.barrierAmbiguous = hit.ambiguous === true; trade.gapExit = hit.gap === true; }
-        s.lastBarrierExitMs = toTimeMs(executionBar.time);
-      } else if (phase === 'close') {
-        if (typeof backtestEngine._updateBacktestPositionExcursions === 'function') {
-          backtestEngine._updateBacktestPositionExcursions(s.openPosition,
-            historicalExecutionKernel.resolveExitQuoteCandle(s.openPosition, executionBar, executionOptions));
-        }
-      }
-    }
-    recordEquityPoint(state, eventTime || executionBar.time, markToMarketEquity(state));
-    return;
-  }
-  const currentCandle = s.candles[barIdx];
-  const currentTimeMs = s.candleTimes[barIdx];
-  const primaryDurationMs = getTimeframeMs(s.executionConfig.timeframe);
-  const signalReadyTime = currentTimeMs + primaryDurationMs;
-  const entryDurationMs = getTimeframeMs(s.tradingInstrument.entryTimeframe || s.executionConfig.timeframe);
-
-
-  if (s.lowerTfCandles && s.tradingInstrument.entryTimeframe) {
-    while (
-      s.lowerCursor + 1 < s.lowerTfTimes.length
-      && s.lowerTfTimes[s.lowerCursor + 1] + entryDurationMs <= signalReadyTime
-    ) {
-      s.lowerCursor += 1;
-    }
-  }
-
-  let higherHistoricalCandles = null;
-  if (s.higherTfCandles) {
-    while (
-      s.higherCursor + 1 < s.higherTfTimes.length
-      && s.higherTfTimes[s.higherCursor + 1] + getTimeframeMs(s.tradingInstrument.higherTimeframe) <= signalReadyTime
-    ) {
-      s.higherCursor += 1;
-    }
-    higherHistoricalCandles = backtestEngine._advanceRollingArrayWindowState(s.higherHistoryWindowState, s.higherCursor);
-    if (s.strategy.setHigherTimeframeTrend) backtestEngine._applyHigherTimeframeTrend(
-      s.strategy,
-      s.higherTfCandles,
-      s.higherTrendSeries,
-      s.higherCursor
-    );
-  }
-
-  const exitedThisBar = Number.isFinite(s.lastBarrierExitMs)
-    && s.lastBarrierExitMs >= currentTimeMs && s.lastBarrierExitMs < signalReadyTime;
-  const historicalCandles = backtestEngine._advanceRollingArrayWindowState(s.historyWindowState, barIdx);
-  const ind = backtestEngine._advanceRollingIndicatorWindowState(s.indicatorWindowState, barIdx);
-  if (s.openPosition) {
-    await coreManagement.evaluateClose({ position: s.openPosition, strategy: s.strategy, candles: historicalCandles,
-      indicators: ind, instrument: s.tradingInstrument, candle: currentCandle, nowMs: signalReadyTime,
-      options: { spreadMultiplier: state.scenarioConfig.spreadMultiplier },
-      adjustStop: backtestEngine._simulateTrailingStop.bind(backtestEngine) });
-    if (typeof backtestEngine._evaluateBacktestDirectionControlAudit === 'function') {
-      backtestEngine._evaluateBacktestDirectionControlAudit({
-        position: s.openPosition,
-        config: s.directionControlConfig,
-        candles: s.candles,
-        currentBar: currentCandle,
-        currentIndex: barIdx,
-        indicators: ind,
-        strategyType: s.combo.strategy,
-        strategyInstance: s.strategyInstance,
-        symbol: s.combo.symbol,
-      });
-    }
-  }
-
-  if (!exitedThisBar && !s.openPosition && !s.pendingEntry && barIdx + 1 < s.candles.length && state.balance > 0) {
-    let lowerHistoricalCandles = null;
-    let lowerInd = null;
-    if (s.lowerTfCandles && s.tradingInstrument.entryTimeframe && s.lowerCursor >= 0) {
-      lowerHistoricalCandles = backtestEngine._advanceRollingArrayWindowState(
-        s.lowerHistoryWindowState,
-        s.lowerCursor
-      );
-      if (s.preparedLowerIndicators) {
-        lowerInd = backtestEngine._advanceRollingIndicatorWindowState(
-          s.lowerIndicatorWindowState,
-          s.lowerCursor
-        );
-      }
-      if (s.needsEntryIndicators && lowerHistoricalCandles.length > 1) {
-        lowerInd = lowerInd || {};
-      }
-    }
-
-    let result = null;
-    try {
-      result = s.strategy.analyze(historicalCandles, ind, s.tradingInstrument, {
-        higherTfCandles: higherHistoricalCandles,
-        entryCandles: lowerHistoricalCandles,
-        entryIndicators: s.needsEntryIndicators ? lowerInd : null,
-        volumeFeatureSnapshot: s.fullVolumeFeatureSeries ? s.fullVolumeFeatureSeries[barIdx] : null,
-        strategyParams: s.resolvedParams,
-      });
-    } catch (err) {
-      s.disabled = true;
-      state.errors.push({
-        symbol: s.combo.symbol,
-        strategy: s.combo.strategy,
-        message: err.message,
-      });
-      return;
-    }
-
-    if (result && result.signal && result.signal !== 'NONE') {
-      if (state.openPositionComboIdx.size >= state.maxConcurrentPositions) {
-        state.rejectedSignals.noCapacity += 1;
-      } else {
-        const executionCandles = s.lowerTfCandles && s.tradingInstrument.entryTimeframe ? s.lowerTfCandles : s.candles;
-        const nextEntry = historicalExecutionKernel.findFirstCandleAtOrAfter(executionCandles, signalReadyTime,
-          0, state.entryDelayBars);
-        const simulationEndMs = toTimeMs(s.candles[s.candles.length - 1].time) + primaryDurationMs;
-        if (!nextEntry || toTimeMs(nextEntry.candle.time) >= simulationEndMs) return;
-        const gate = evaluateCoreEntryPolicy(state, s, result, currentCandle.time);
-        if (!gate.allowed) return;
-        s.pendingEntry = {
-          result: cloneValue(result),
-          ind: cloneValue(ind),
-          signalCandle: cloneValue(currentCandle),
-          signalIndex: barIdx,
-          executeIndex: nextEntry.index,
-          executeTime: toTimeMs(nextEntry.candle.time),
-        };
-      }
-    }
-  }
-
-  const mtm = markToMarketEquity(state);
-  recordEquityPoint(state, eventTime || currentCandle.time, mtm);
-
 }
 
 function buildContributions(trades) {
@@ -1339,10 +899,7 @@ async function runSharedPortfolioBacktest({
   ruinThreshold = 0,
   start,
   endExclusive,
-  fetchCandles,
   fetchSymbolCustomCandles = null,
-  strategyInstancesByCombination,
-  forcedTimeframe = null,
   maxConcurrentPositions = null,
   onProgress = null,
   costModel: requestCostModel = null,
@@ -1365,9 +922,6 @@ async function runSharedPortfolioBacktest({
     return { ...combo, options: { ...combo.options,
       ...require('../utils/brokerValuationContract').freezeValuationOptions(combo.symbol, combo.options) } };
   });
-  if (typeof fetchCandles !== 'function') {
-    throw new Error('fetchCandles function is required.');
-  }
 
   const safeInitialBalance = initialBalance != null && Number.isFinite(Number(initialBalance))
     ? Number(initialBalance) : DEFAULT_BACKTEST_INITIAL_BALANCE;
@@ -1495,120 +1049,13 @@ async function runSharedPortfolioBacktest({
       continue;
     }
 
-    const baseExec = forcedTimeframe
-      ? getForcedTimeframeExecutionConfig(combo.symbol, combo.strategy, forcedTimeframe)
-      : getStrategyExecutionConfig(combo.symbol, combo.strategy);
-    if (!baseExec) {
-      skipped.push({
-        symbol: combo.symbol,
-        strategy: combo.strategy,
-        status: 'error',
-        reason: 'Unknown symbol',
-      });
-      continue;
-    }
-
-    try {
-      const primary = await fetchCandles(combo.symbol, baseExec.timeframe, 'primary');
-      if (primary?.snapshot?.validity?.valid === false) {
-        const error = new Error(primary.snapshot.validity.errors?.[0]?.message || 'Dataset failed strict integrity gate');
-        error.resultStatus = 'invalid_data';
-        throw error;
-      }
-      if (
-        !primary
-        || !primary.candles
-        || primary.candles.length < WARMUP + 2
-        || primary.inRangeCandles.length < 50
-      ) {
-        skipped.push({
-          symbol: combo.symbol,
-          strategy: combo.strategy,
-          status: 'insufficient_data',
-          timeframe: baseExec.timeframe,
-          reason: `Insufficient historical data: ${primary?.inRangeCandles?.length || 0} candles in range`,
-        });
-        continue;
-      }
-
-      let higher = null;
-      let higherWindow = null;
-      if (baseExec.higherTimeframe) {
-        higherWindow = await fetchCandles(combo.symbol, baseExec.higherTimeframe, 'higher');
-        if (higherWindow?.snapshot?.validity?.valid === false) {
-          const error = new Error(higherWindow.snapshot.validity.errors?.[0]?.message || 'Higher timeframe dataset failed strict integrity gate');
-          error.resultStatus = 'invalid_data';
-          throw error;
-        }
-        higher = higherWindow ? higherWindow.candles : null;
-      }
-      let lower = null;
-      let lowerWindow = null;
-      if (baseExec.entryTimeframe) {
-        lowerWindow = await fetchCandles(combo.symbol, baseExec.entryTimeframe, 'entry');
-        if (lowerWindow?.snapshot?.validity?.valid === false) {
-          const error = new Error(lowerWindow.snapshot.validity.errors?.[0]?.message || 'Entry timeframe dataset failed strict integrity gate');
-          error.resultStatus = 'invalid_data';
-          throw error;
-        }
-        lower = lowerWindow ? lowerWindow.candles : null;
-      }
-
-      const comboState = buildComboState({
-        combo,
-        candles: endExclusive ? primary.candles.filter((bar) => toTimeMs(bar.time) < toTimeMs(endExclusive)) : primary.candles,
-        higherTfCandles: higher,
-        lowerTfCandles: lower,
-        strategyInstance: strategyInstancesByCombination
-          ? strategyInstancesByCombination.get(`${combo.symbol}:${combo.strategy}`)
-          : null,
-        storedStrategyParameters: null,
-        breakevenConfig: null,
-        forcedTimeframe,
-        requestCostModel,
-        costScenario,
-      });
-      prepared.push({ comboState, primaryCandles: primary.candles });
-      state.combos.push(comboState);
-      readiedCombos.push(combo);
-      const snapshotWindows = [primary, higherWindow, lowerWindow].filter(Boolean);
-      readiedComboInfo.push({
-        symbol: combo.symbol,
-        strategy: combo.strategy,
-        timeframe: comboState.executionConfig.timeframe,
-        higherTimeframe: comboState.executionConfig.higherTimeframe || null,
-        entryTimeframe: comboState.executionConfig.entryTimeframe || null,
-        forcedTimeframe: forcedTimeframe || null,
-        higherTimeframeDisabled: comboState.executionConfig.higherTimeframeDisabled || null,
-        entryTimeframeDisabled: comboState.executionConfig.entryTimeframeDisabled || null,
-        costModelUsed: {
-          costModel: comboState.costModel,
-          sources: comboState.costModelSources,
-        },
-        validity: { valid: true, status: 'valid' },
-        dataSnapshot: {
-          snapshotIds: snapshotWindows.map((window) => window.snapshot?.snapshotId).filter(Boolean),
-        },
-        simulationContract: { version: historicalExecutionKernel.SIMULATION_CONTRACT_VERSION },
-      });
-
-      if (typeof onProgress === 'function') {
-        onProgress({
-          phase: 'prepare',
-          preparedCount: prepared.length,
-          totalCombinations: combinations.length,
-          currentSymbol: combo.symbol,
-          currentStrategy: combo.strategy,
-        });
-      }
-    } catch (err) {
-      skipped.push({
-        symbol: combo.symbol,
-        strategy: combo.strategy,
-        status: err.resultStatus || 'error',
-        reason: err.message,
-      });
-    }
+    // Classic-strategy combinations were removed with the classic backtest engine.
+    skipped.push({
+      symbol: combo.symbol,
+      strategy: combo.strategy,
+      status: 'error',
+      reason: 'Classic strategies were removed; only SymbolCustom combinations are supported',
+    });
   }
 
   if (state.combos.length === 0) {
@@ -1618,38 +1065,19 @@ async function runSharedPortfolioBacktest({
   const events = [];
   for (let cIdx = 0; cIdx < state.combos.length; cIdx++) {
     const s = state.combos[cIdx];
-    const startBarIndex = Number.isInteger(s.startBarIndex) ? s.startBarIndex : WARMUP;
-    const primaryTimeframe = s.kind === 'symbolCustom'
-      ? s.symbolCustom.timeframes?.entryTimeframe || s.parameters.entryTimeframe || '1m'
-      : s.executionConfig.timeframe;
+    const startBarIndex = Number.isInteger(s.startBarIndex) ? s.startBarIndex : 0;
+    const primaryTimeframe = s.symbolCustom.timeframes?.entryTimeframe || s.parameters.entryTimeframe || '1m';
     const primaryMs = getTimeframeMs(primaryTimeframe);
     const endMs = endExclusive ? toTimeMs(endExclusive) : Infinity;
     const firstExecutionMs = Math.max(tradeStartMs ?? -Infinity, s.candleTimes[startBarIndex] ?? Infinity);
     let lastExecutionCloseMs = null;
-    if (s.kind === 'symbolCustom') {
-      s.entryHistory = s.candles.filter((bar) => toTimeMs(symbolCustomRunner.getBarTime(bar)) < firstExecutionMs);
-      for (let bar = startBarIndex; bar < s.candles.length; bar++) {
-        const openMs = s.candleTimes[bar];
-        if (openMs < firstExecutionMs || openMs + primaryMs > endMs) continue;
-        events.push({ timeMs: openMs, comboIdx: cIdx, barIdx: bar, phase: 'open' });
-        events.push({ timeMs: openMs + primaryMs, comboIdx: cIdx, barIdx: bar, phase: 'close' });
-        lastExecutionCloseMs = openMs + primaryMs;
-      }
-    } else {
-      for (let bar = startBarIndex; bar < s.candles.length; bar++) {
-        const openMs = s.candleTimes[bar];
-        if (openMs < firstExecutionMs || openMs + primaryMs > endMs) continue;
-        events.push({ timeMs: openMs + primaryMs, comboIdx: cIdx, barIdx: bar, phase: 'decision' });
-      }
-      const series = s.lowerTfCandles && s.tradingInstrument.entryTimeframe ? s.lowerTfCandles : s.candles;
-      const executionMs = getTimeframeMs(s.tradingInstrument.entryTimeframe || primaryTimeframe);
-      for (let bar = 0; bar < series.length; bar++) {
-        const openMs = toTimeMs(series[bar].time);
-        if (openMs < firstExecutionMs || openMs + executionMs > endMs) continue;
-        events.push({ timeMs: openMs, comboIdx: cIdx, barIdx: bar, executionIndex: bar, phase: 'open' });
-        events.push({ timeMs: openMs + executionMs, comboIdx: cIdx, barIdx: bar, executionIndex: bar, phase: 'close' });
-        lastExecutionCloseMs = openMs + executionMs;
-      }
+    s.entryHistory = s.candles.filter((bar) => toTimeMs(symbolCustomRunner.getBarTime(bar)) < firstExecutionMs);
+    for (let bar = startBarIndex; bar < s.candles.length; bar++) {
+      const openMs = s.candleTimes[bar];
+      if (openMs < firstExecutionMs || openMs + primaryMs > endMs) continue;
+      events.push({ timeMs: openMs, comboIdx: cIdx, barIdx: bar, phase: 'open' });
+      events.push({ timeMs: openMs + primaryMs, comboIdx: cIdx, barIdx: bar, phase: 'close' });
+      lastExecutionCloseMs = openMs + primaryMs;
     }
     if (lastExecutionCloseMs != null) events.push({ timeMs: lastExecutionCloseMs, comboIdx: cIdx, phase: 'finalize' });
   }
@@ -1707,7 +1135,7 @@ async function runSharedPortfolioBacktest({
             candle: lastCandle,
             priceField: 'close',
             costModel: s.costModel,
-            instrument: s.kind === 'symbolCustom' ? s.instrument : s.tradingInstrument,
+            instrument: s.instrument,
             spreadMultiplier: state.scenarioConfig.spreadMultiplier,
             slippageMultiplier: state.scenarioConfig.slippageMultiplier,
           });
@@ -1769,8 +1197,6 @@ async function runSharedPortfolioBacktest({
       version: historicalExecutionKernel.SIMULATION_CONTRACT_VERSION,
       decision: 'closed_candle',
       portfolioEventTiming: 'close_then_decision_then_open_v1',
-      coreManagement: coreManagement.CONTRACT,
-      coreEntryPolicy: coreExecutionPolicy.VERSION,
       entry: 'next_entry_candle_open',
       entryDelayBars: state.entryDelayBars,
       intrabarConflict: 'sl_first',

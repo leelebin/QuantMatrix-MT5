@@ -82,7 +82,7 @@ jest.mock('../src/services/riskManager', () => ({
 
 jest.mock('../src/services/strategyInstanceService', () => ({
   getStrategyInstance: jest.fn(),
-}));
+}), { virtual: true });
 
 jest.mock('../src/services/strategyEngine', () => ({
   strategies: {
@@ -92,7 +92,7 @@ jest.mock('../src/services/strategyEngine', () => ({
   },
   getStrategiesInfo: jest.fn(),
   analyzeAll: jest.fn(),
-}));
+}), { virtual: true });
 
 jest.mock('../src/models/TradeLog', () => ({
   logOpen: jest.fn(),

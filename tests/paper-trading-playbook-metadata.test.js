@@ -41,7 +41,7 @@ jest.mock('../src/models/RiskProfile', () => ({
 jest.mock('../src/models/Strategy', () => ({
   findByName: jest.fn(),
   initDefaults: jest.fn(),
-}));
+}), { virtual: true });
 
 jest.mock('../src/services/riskManager', () => ({
   validateTrade: jest.fn(),
@@ -65,7 +65,7 @@ jest.mock('../src/services/tradeNotificationService', () => ({
 jest.mock('../src/services/strategyEngine', () => ({
   getStrategiesInfo: jest.fn(() => []),
   analyzeAll: jest.fn(),
-}));
+}), { virtual: true });
 
 jest.mock('../src/services/breakevenService', () => ({
   resolveEffectiveBreakeven: jest.fn(() => ({ enabled: true, triggerAtrMultiple: 1 })),
@@ -101,7 +101,7 @@ jest.mock('../src/services/strategyDailyStopService', () => ({
 
 jest.mock('../src/services/strategyInstanceService', () => ({
   getStrategyInstance: jest.fn(),
-}));
+}), { virtual: true });
 
 jest.mock('../src/services/assignmentRuntimeService', () => ({
   buildSignalScanBucketStatus: jest.fn(() => []),
@@ -112,7 +112,7 @@ jest.mock('../src/services/assignmentRuntimeService', () => ({
   listActiveAssignments: jest.fn(() => []),
   resolveCategoryContext: jest.fn(() => ({ category: 'forex', rawCategory: 'forex_major', categoryFallback: false })),
   toIsoOrNull: jest.fn((value) => (value ? new Date(value).toISOString() : null)),
-}));
+}), { virtual: true });
 
 const { paperPositionsDb, tradeLogDb } = require('../src/config/db');
 const RiskProfile = require('../src/models/RiskProfile');

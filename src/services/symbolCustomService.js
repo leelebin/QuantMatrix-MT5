@@ -1,6 +1,7 @@
 const SymbolCustom = require('../models/SymbolCustom');
 const { getSymbolCustomLogic } = require('../symbolCustom/registry');
 const symbolCustomBacktestEligibilityService = require('./symbolCustomBacktestEligibilityService');
+const symbolCustomRunMode = require('./symbolCustomRunMode');
 
 const SYMBOL_CUSTOM_LIVE_RUNTIME_SAFETY_GATED = 'SYMBOL_CUSTOM_LIVE_RUNTIME_SAFETY_GATED';
 const SYMBOL_CUSTOM_LIVE_NOT_SUPPORTED_IN_PHASE_1 = SYMBOL_CUSTOM_LIVE_RUNTIME_SAFETY_GATED;
@@ -149,12 +150,37 @@ async function enforceSinglePrimaryLive(symbol, primaryId, options = {}) {
     return;
   }
 
+  // Only one live config per symbol: any other live config on the same symbol
+  // drops back to paper so it keeps being observed.
   const records = await SymbolCustom.findBySymbol(symbol);
   await Promise.all(
     records
-      .filter((record) => record._id !== primaryId && record.isPrimaryLive === true)
-      .map((record) => SymbolCustom.update(record._id, { isPrimaryLive: false }))
+      .filter((record) => record._id !== primaryId && symbolCustomRunMode.runsLive(record))
+      .map((record) => SymbolCustom.update(record._id, { runMode: symbolCustomRunMode.RUN_MODE_PAPER }))
   );
+}
+
+function resolveNextRunMode(existing = {}, payload = {}) {
+  if (payload.runMode !== undefined) {
+    return symbolCustomRunMode.normalizeRunMode(payload.runMode);
+  }
+  if (symbolCustomRunMode.LEGACY_FLAG_FIELDS.some((field) => payload[field] !== undefined)) {
+    return symbolCustomRunMode.deriveRunModeFromLegacyFlags({ ...existing, ...payload });
+  }
+  return symbolCustomRunMode.getRunMode(existing);
+}
+
+// A config can only be switched to live once research marked it validated or
+// live_ready. Checked when saving so the UI shows the reason immediately,
+// instead of the live runtime silently skipping it later.
+function assertLiveModeAllowed(existing = {}, payload = {}) {
+  if (resolveNextRunMode(existing, payload) !== symbolCustomRunMode.RUN_MODE_LIVE) return;
+  const status = String(payload.status !== undefined ? payload.status : existing.status || '').trim();
+  if (symbolCustomRunMode.LIVE_READY_STATUSES.includes(status)) return;
+  const error = new Error(`Run mode "live" needs status ${symbolCustomRunMode.LIVE_READY_STATUSES.join(' or ')} (current: ${status || 'draft'})`);
+  error.statusCode = 400;
+  error.details = [{ field: 'runMode', message: error.message }];
+  throw error;
 }
 
 async function listSymbolCustoms(filter = {}) {
@@ -172,8 +198,9 @@ async function getSymbolCustomsBySymbol(symbol) {
 }
 
 async function createSymbolCustom(payload = {}, options = {}) {
+  assertLiveModeAllowed({}, payload);
   const created = await SymbolCustom.create(payload);
-  if (created.isPrimaryLive === true) {
+  if (symbolCustomRunMode.runsLive(created)) {
     await enforceSinglePrimaryLive(created.symbol, created._id, options);
   }
 
@@ -181,12 +208,17 @@ async function createSymbolCustom(payload = {}, options = {}) {
 }
 
 async function updateSymbolCustom(id, payload = {}, options = {}) {
+  const existing = await SymbolCustom.findById(id);
+  if (!existing) {
+    return null;
+  }
+  assertLiveModeAllowed(existing, payload);
   const updated = await SymbolCustom.update(id, payload);
   if (!updated) {
     return null;
   }
 
-  if (updated.isPrimaryLive === true) {
+  if (symbolCustomRunMode.runsLive(updated)) {
     await enforceSinglePrimaryLive(updated.symbol, updated._id, options);
   }
 
@@ -205,17 +237,18 @@ async function duplicateSymbolCustom(id, overrides = {}, options = {}) {
 
   let effectiveRecord = duplicated;
   const postDuplicatePatch = {};
-  for (const field of ['paperEnabled', 'liveEnabled', 'isPrimaryLive', 'allowLive']) {
+  for (const field of ['runMode', 'paperEnabled', 'liveEnabled', 'isPrimaryLive', 'allowLive']) {
     if (overrides[field] !== undefined) {
       postDuplicatePatch[field] = overrides[field];
     }
   }
 
   if (Object.keys(postDuplicatePatch).length > 0) {
+    assertLiveModeAllowed(duplicated, postDuplicatePatch);
     effectiveRecord = await SymbolCustom.update(duplicated._id, postDuplicatePatch);
   }
 
-  if (effectiveRecord.isPrimaryLive === true) {
+  if (symbolCustomRunMode.runsLive(effectiveRecord)) {
     await enforceSinglePrimaryLive(effectiveRecord.symbol, effectiveRecord._id, options);
   }
 

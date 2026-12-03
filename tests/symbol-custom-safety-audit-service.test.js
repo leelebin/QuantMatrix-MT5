@@ -21,7 +21,7 @@ function loadAuditService({ symbolCustoms = [] } = {}) {
   jest.doMock('../src/models/SymbolCustom', () => SymbolCustom);
   jest.doMock('../src/config/db', () => ({ optimizerRunsDb }));
   jest.doMock('../src/services/tradeExecutor', () => tradeExecutor);
-  jest.doMock('../src/services/backtestEngine', () => backtestEngine);
+  jest.doMock('../src/services/backtestEngine', () => backtestEngine, { virtual: true });
   jest.doMock('../src/routes/symbolCustomRoutes', () => jest.fn());
   jest.doMock('../src/services/symbolCustomReportService', () => ({
     buildSymbolCustomReport: jest.fn(),
@@ -91,19 +91,19 @@ describe('symbolCustomSafetyAuditService', () => {
     expect(getCheck(audit, 'placeholder does not trade')).toEqual(expect.objectContaining({
       status: 'PASS',
     }));
-    expect(getCheck(audit, 'symbolCustom paper runtime default disabled')).toEqual(expect.objectContaining({
+    expect(getCheck(audit, 'symbolCustom paper runtime default off')).toEqual(expect.objectContaining({
       status: 'PASS',
     }));
     expect(getCheck(audit, 'symbolCustom live runtime execution path gated')).toEqual(expect.objectContaining({
       status: 'PASS',
     }));
-    expect(getCheck(audit, 'paper runtime scheduler env gated')).toEqual(expect.objectContaining({
+    expect(getCheck(audit, 'paper runtime scheduler starts with server')).toEqual(expect.objectContaining({
       status: 'PASS',
     }));
-    expect(getCheck(audit, 'symbolCustom live runtime default disabled')).toEqual(expect.objectContaining({
+    expect(getCheck(audit, 'symbolCustom live runtime default off')).toEqual(expect.objectContaining({
       status: 'PASS',
     }));
-    expect(getCheck(audit, 'symbolCustom live execution env gated')).toEqual(expect.objectContaining({
+    expect(getCheck(audit, 'symbolCustom live execution needs Start Trading')).toEqual(expect.objectContaining({
       status: 'PASS',
     }));
     expect(getCheck(audit, 'symbolCustom live runtime readiness gated')).toEqual(expect.objectContaining({
@@ -151,30 +151,6 @@ describe('symbolCustomSafetyAuditService', () => {
     expect(getCheck(audit, 'placeholder still does not require candles')).toEqual(expect.objectContaining({
       status: 'PASS',
     }));
-    expect(getCheck(audit, 'USDJPY_JPY_MACRO_REVERSAL_V1 is registered')).toEqual(expect.objectContaining({
-      status: 'PASS',
-    }));
-    expect(getCheck(audit, 'USDJPY paper scope enabled live blocked')).toEqual(expect.objectContaining({
-      status: 'PASS',
-    }));
-    expect(getCheck(audit, 'USDJPY_JPY_MACRO_REVERSAL_V1 does not reference six strategies')).toEqual(expect.objectContaining({
-      status: 'PASS',
-    }));
-    expect(getCheck(audit, 'USDJPY_JPY_MACRO_REVERSAL_V1 does not reference tradeExecutor')).toEqual(expect.objectContaining({
-      status: 'PASS',
-    }));
-    expect(getCheck(audit, 'USDJPY_JPY_MACRO_REVERSAL_V1 does not reference riskManager')).toEqual(expect.objectContaining({
-      status: 'PASS',
-    }));
-    expect(getCheck(audit, 'USDJPY_JPY_MACRO_REVERSAL_V1 does not reference old backtestEngine')).toEqual(expect.objectContaining({
-      status: 'PASS',
-    }));
-    expect(getCheck(audit, 'USDJPY guardrails are paper/backtest-only')).toEqual(expect.objectContaining({
-      status: 'PASS',
-    }));
-    expect(getCheck(audit, 'USDJPY live remains blocked after guardrail changes')).toEqual(expect.objectContaining({
-      status: 'PASS',
-    }));
     expect(getCheck(audit, 'evaluation service does not call tradeExecutor')).toEqual(expect.objectContaining({
       status: 'PASS',
     }));
@@ -197,9 +173,6 @@ describe('symbolCustomSafetyAuditService', () => {
       status: 'PASS',
     }));
     expect(getCheck(audit, 'preset comparison does not call six strategies')).toEqual(expect.objectContaining({
-      status: 'PASS',
-    }));
-    expect(getCheck(audit, 'USDJPY live remains blocked for preset comparison')).toEqual(expect.objectContaining({
       status: 'PASS',
     }));
     expect(getCheck(audit, 'candidate validation does not call tradeExecutor')).toEqual(expect.objectContaining({
@@ -315,9 +288,9 @@ describe('symbolCustomSafetyAuditService', () => {
     const audit = await service.runSymbolCustomPhase1SafetyAudit();
 
     expect(getCheck(audit, 'paper runtime marks source symbolCustom').status).toBe('PASS');
-    expect(getCheck(audit, 'paper runtime requires paperEnabled true').status).toBe('PASS');
-    expect(getCheck(audit, 'paper runtime keeps liveEnabled records observable').status).toBe('PASS');
-    expect(getCheck(audit, 'paper runtime uses explicit logic allow-list').status).toBe('PASS');
+    expect(getCheck(audit, 'paper runtime requires runMode paper or live').status).toBe('PASS');
+    expect(getCheck(audit, 'paper runtime keeps live configs observable').status).toBe('PASS');
+    expect(getCheck(audit, 'paper runtime only runs registered logic').status).toBe('PASS');
     expect(getCheck(audit, 'symbolCustom paper trades include metadata').status).toBe('PASS');
   });
 });

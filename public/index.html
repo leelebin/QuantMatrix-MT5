@@ -1956,7 +1956,8 @@ tr:hover{background:var(--bg3)}
     </div>
   </div>
 </div>
-<script src="/vendor/plotly-2.35.2.min.js"></script>
+<script src="/vendor/lightweight-charts-5.2.1.standalone.production.js"></script>
+<script src="/js/backtestLwChart.js"></script>
 <script src="/js/i18nUi.js"></script>
 <script src="/js/directionControlUi.js"></script>
 <script src="/js/symbolCustomManager.js"></script>
@@ -8183,9 +8184,7 @@ function renderBacktestResult(data, resultElementId='btResult', canvasId='equity
 function resetSingleBacktestChart(message='Run a single backtest to load chart data', fallbackTradeEvents=[]) {
   const chartEl = document.getElementById('btChart');
   resetBacktestWindowedChartState();
-  if (chartEl && window.Plotly) {
-    try { Plotly.purge(chartEl); } catch (e) {}
-  }
+  if (window.BacktestLwChart) BacktestLwChart.destroy();
   if (chartEl) {
     chartEl.innerHTML = '<div class="bt-chart-empty">' + escapeHtml(message) + '</div>';
     chartEl.dataset.hasChartWarning = '';
@@ -8370,6 +8369,7 @@ function selectBacktestTrade(tradeId) {
   const trade = backtestChartEvents.find((item) => String(item.tradeId) === String(tradeId)) || null;
   renderSingleBacktestTradeDetail(trade);
   renderSingleBacktestTradeEvents(backtestChartEvents);
+  if (window.BacktestLwChart) BacktestLwChart.setSelectedTrade(selectedBacktestTradeId);
 }
 
 function getActiveSingleBacktestResult() {
@@ -8403,39 +8403,16 @@ function setBacktestTradeFocusButtonLoading(isLoading, message='') {
   }
 }
 
-function getTradeFocusExtraPrices(trade) {
-  return [trade && trade.entryPrice, trade && trade.exitPrice]
-    .map((value) => Number(value))
-    .filter((value) => Number.isFinite(value));
-}
-
 async function applyBacktestTradeFocusRange(chartData, trade, focusRange) {
   const chartEl = document.getElementById('btChart');
-  if (!chartEl || !window.Plotly || !chartEl._fullLayout) {
+  if (!chartEl || !window.BacktestLwChart || !BacktestLwChart.isReady()) {
     throw new Error('Backtest chart is not ready yet.');
   }
   const rememberedRange = rememberWindowedBacktestChartViewport(chartData, focusRange);
   const targetRange = rememberedRange || focusRange;
-  const relayout = {
-    'xaxis.range': [targetRange.from, targetRange.to],
-  };
-  const yRange = getFiniteCandlePriceRange(
-    chartData && chartData.candles,
-    targetRange,
-    getTradeFocusExtraPrices(trade)
-  );
-  if (yRange) {
-    relayout['yaxis.range'] = yRange;
-  }
-
-  backtestWindowedChartState.suppressRelayout = true;
-  try {
-    await Plotly.relayout(chartEl, relayout);
-  } finally {
-    setTimeout(() => {
-      backtestWindowedChartState.suppressRelayout = false;
-    }, 0);
-  }
+  // The price axis auto-fits the visible candles, which always include the fills.
+  BacktestLwChart.setVisibleRange(targetRange);
+  BacktestLwChart.setSelectedTrade(trade && trade.tradeId);
   chartEl.scrollIntoView({ behavior: 'smooth', block: 'center' });
 }
 
@@ -8478,23 +8455,6 @@ async function focusBacktestTradeOnChart(tradeId) {
       );
       activeChartData = loadedChartData || getActiveSingleBacktestChartData() || activeChartData;
     }
-    if (!isWindowedBacktestChartData(activeChartData)
-      && Array.isArray(activeChartData.candles)
-      && activeChartData.candles.length > 1800) {
-      const focusedChartData = {
-        ...activeChartData,
-        defaultVisibleRange: { from: focusRange.from, to: focusRange.to },
-      };
-      const activeResult = getActiveSingleBacktestResult();
-      if (activeResult) activeResult.chartData = focusedChartData;
-      await renderSingleBacktestChart(
-        focusedChartData,
-        activeResult,
-        getActiveSingleBacktestRenderMeta(),
-        backtestChartEvents.slice()
-      );
-      activeChartData = focusedChartData;
-    }
     selectBacktestTrade(trade.tradeId);
     setBacktestTradeFocusButtonLoading(true, 'Focusing chart...');
     await applyBacktestTradeFocusRange(activeChartData, trade, focusRange);
@@ -8504,86 +8464,6 @@ async function focusBacktestTradeOnChart(tradeId) {
     appendBacktestChartWarning('Failed to focus trade on chart: ' + (error.message || error), 'error');
     setBacktestTradeFocusButtonLoading(false, 'Focus failed.');
   }
-}
-
-function getPlotlyAxisName(prefix, index) {
-  return index === 0 ? prefix : prefix + (index + 1);
-}
-
-function computePanelDomains(count) {
-  if (count <= 1) return [{ from: 0, to: 1 }];
-  const gap = 0.025;
-  const priceHeight = 0.46;
-  const remaining = 1 - priceHeight - (gap * (count - 1));
-  const secondaryHeight = remaining / (count - 1);
-  const domains = [];
-  let top = 1;
-  for (let i = 0; i < count; i++) {
-    const height = i === 0 ? priceHeight : secondaryHeight;
-    domains.push({ from: top - height, to: top });
-    top = top - height - gap;
-  }
-  return domains;
-}
-
-function buildPanelTrace(panel, series, rowIndex, options = {}) {
-  const xaxis = getPlotlyAxisName('x', rowIndex);
-  const yaxis = getPlotlyAxisName('y', rowIndex);
-  const x = (series.values || []).map((point) => point.time);
-  const y = (series.values || []).map((point) => point.value);
-
-  if (series.type === 'histogram') {
-    return {
-      type: 'bar',
-      name: series.title || series.id,
-      x,
-      y,
-      xaxis,
-      yaxis,
-      marker: {
-        color: (series.values || []).map((point) => point.color || series.color || '#64748b'),
-      },
-      opacity: panel.kind === 'volume' ? 0.85 : 0.75,
-      hovertemplate: '%{x}<br>' + escapeHtml(series.title || series.id) + ': %{y}<extra></extra>',
-    };
-  }
-
-  return {
-    type: options.useGpuScatter ? 'scattergl' : 'scatter',
-    mode: 'lines',
-    name: series.title || series.id,
-    x,
-    y,
-    xaxis,
-    yaxis,
-    line: {
-      color: series.color || '#3b82f6',
-      width: panel.kind === 'price' ? 1.7 : 1.5,
-      dash: series.dash || 'solid',
-    },
-    hovertemplate: '%{x}<br>' + escapeHtml(series.title || series.id) + ': %{y}<extra></extra>',
-  };
-}
-
-function buildMarkerHover(trade, stage) {
-  const price = stage === 'entry' ? trade.entryPrice : trade.exitPrice;
-  const time = stage === 'entry' ? trade.entryTime : trade.exitTime;
-  const reason = stage === 'entry'
-    ? (trade.entryReason || trade.setupReason || '--')
-    : (trade.exitReason || '--');
-  return [
-    'Trade #' + trade.tradeId,
-    (stage === 'entry' ? 'Entry' : 'Exit') + ' ' + trade.direction,
-    fmtTradeTime(time),
-    '@ ' + num(price),
-    reason,
-  ].join('<br>');
-}
-
-function buildMarkerHoverWithPlotTime(trade, stage, point) {
-  const base = buildMarkerHover(trade, stage);
-  if (!point || !point.snapped) return base;
-  return base + '<br>Plotted on candle: ' + fmtTradeTime(point.x);
 }
 
 function createBacktestWindowedChartState() {
@@ -8659,12 +8539,10 @@ function getFullWindowedChartRange(chartData) {
 }
 
 function getRenderedBacktestChartRange() {
-  const chartEl = document.getElementById('btChart');
-  const range = chartEl && chartEl._fullLayout && chartEl._fullLayout.xaxis
-    ? chartEl._fullLayout.xaxis.range
-    : null;
-  if (!Array.isArray(range) || !range[0] || !range[1]) return null;
-  return { from: range[0], to: range[1] };
+  if (!window.BacktestLwChart || !BacktestLwChart.isReady()) return null;
+  const range = BacktestLwChart.getVisibleRange();
+  if (!range || !range.from || !range.to) return null;
+  return range;
 }
 
 function rememberWindowedBacktestChartViewport(chartData, requestedRange) {
@@ -8785,14 +8663,6 @@ function getVisibleRangeForLoadedWindow(chartData, requestedRange = null) {
     from: new Date(fromMs).toISOString(),
     to: new Date(toMs).toISOString(),
   };
-}
-
-function extractRelayoutXRange(event) {
-  if (!event) return null;
-  const from = event['xaxis.range[0]'] || (Array.isArray(event['xaxis.range']) ? event['xaxis.range'][0] : null);
-  const to = event['xaxis.range[1]'] || (Array.isArray(event['xaxis.range']) ? event['xaxis.range'][1] : null);
-  if (!from || !to) return null;
-  return { from, to };
 }
 
 function buildWindowedChartUrl(chartData, from, to) {
@@ -8980,75 +8850,11 @@ async function preloadFullWindowedBacktestChart(chartData, backtestResult, overr
   }
 }
 
-function scheduleCachedWindowedBacktestChartRender(chartData, backtestResult, overrideMeta, fallbackTradeEvents, range, forceOverview = false) {
-  const cachedChartData = getCachedFullWindowedChartData(chartData);
-  if (!cachedChartData) return;
-  const utils = getBacktestPageUtils();
-  const fullRange = getFullWindowedChartRange(cachedChartData);
-  const targetRange = forceOverview ? fullRange : range;
-  if (!targetRange || !targetRange.from || !targetRange.to) return;
-  const rememberedRange = rememberWindowedBacktestChartViewport(cachedChartData, targetRange) || targetRange;
-
-  const decision = utils.getWindowedChartDisplayDecision
-    ? utils.getWindowedChartDisplayDecision(cachedChartData, rememberedRange, {
-      mode: backtestWindowedChartState.renderMode,
-      renderRange: backtestWindowedChartState.renderRange,
-    }, { maxRawCandles: 1800 })
-    : { valid: true, visibleRange: rememberedRange, shouldRerender: true };
-  if (!decision.valid || !decision.shouldRerender) return;
-  const viewportSeq = backtestWindowedChartState.viewportSeq;
-
-  if (backtestWindowedChartState.localRenderTimer) {
-    clearTimeout(backtestWindowedChartState.localRenderTimer);
-  }
-  backtestWindowedChartState.localRenderTimer = setTimeout(async () => {
-    backtestWindowedChartState.localRenderTimer = null;
-    if (viewportSeq !== backtestWindowedChartState.viewportSeq) return;
-    const activeCachedChartData = getCachedFullWindowedChartData(cachedChartData);
-    if (!activeCachedChartData) return;
-    const nextChartData = {
-      ...activeCachedChartData,
-      defaultVisibleRange: getRememberedWindowedBacktestChartViewport(activeCachedChartData)
-        || decision.visibleRange
-        || rememberedRange,
-    };
-    backtestWindowedChartState.cachedChartData = nextChartData;
-    if (backtestResult) backtestResult.chartData = nextChartData;
-    await renderSingleBacktestChart(
-      nextChartData,
-      backtestResult,
-      overrideMeta,
-      fallbackTradeEvents,
-      { visibleRange: getRememberedWindowedBacktestChartViewport(nextChartData) || decision.visibleRange || rememberedRange }
-    );
-  }, 80);
-}
-
-function scheduleWindowedBacktestChartLoad(chartData, backtestResult, overrideMeta, fallbackTradeEvents, from, to) {
-  if (!isWindowedBacktestChartData(chartData)) return;
-  if (!from || !to || isRangeCoveredByLoadedWindow(chartData, from, to)) return;
-
-  if (backtestWindowedChartState.debounceTimer) {
-    clearTimeout(backtestWindowedChartState.debounceTimer);
-  }
-  backtestWindowedChartState.debounceTimer = setTimeout(() => {
-    loadWindowedBacktestChart(chartData, backtestResult, overrideMeta, fallbackTradeEvents, from, to);
-  }, 250);
-}
-
 function relayoutWindowedChartToSafeRange(chartEl, safeRange) {
-  if (!chartEl || !window.Plotly || !safeRange || !safeRange.adjusted || !safeRange.from || !safeRange.to) {
+  if (!chartEl || !window.BacktestLwChart || !safeRange || !safeRange.adjusted || !safeRange.from || !safeRange.to) {
     return false;
   }
-
-  backtestWindowedChartState.suppressRelayout = true;
-  Plotly.relayout(chartEl, { 'xaxis.range': [safeRange.from, safeRange.to] })
-    .finally(() => {
-      setTimeout(() => {
-        backtestWindowedChartState.suppressRelayout = false;
-      }, 0);
-  });
-  return true;
+  return BacktestLwChart.setVisibleRange(safeRange);
 }
 
 function appendBacktestChartWarning(message, tone='warning') {
@@ -9061,101 +8867,16 @@ function appendBacktestChartWarning(message, tone='warning') {
   );
 }
 
-function getFiniteCandlePriceRange(candles = [], range = null, extraPrices = []) {
-  const fromMs = range && range.from ? toChartRangeMs(range.from) : null;
-  const toMs = range && range.to ? toChartRangeMs(range.to) : null;
-  const hasRange = fromMs !== null && toMs !== null;
-  const minMs = hasRange ? Math.min(fromMs, toMs) : null;
-  const maxMs = hasRange ? Math.max(fromMs, toMs) : null;
-  const finiteExtraPrices = (Array.isArray(extraPrices) ? extraPrices : [extraPrices])
-    .map((value) => Number(value))
-    .filter((value) => Number.isFinite(value));
-
-  const collect = (respectRange) => {
-    const lows = [];
-    const highs = [];
-    (Array.isArray(candles) ? candles : []).forEach((candle) => {
-      const candleMs = toChartRangeMs(candle && candle.time);
-      if (respectRange && hasRange && (candleMs === null || candleMs < minMs || candleMs > maxMs)) {
-        return;
-      }
-      const low = Number(candle && candle.low);
-      const high = Number(candle && candle.high);
-      if (Number.isFinite(low)) lows.push(low);
-      if (Number.isFinite(high)) highs.push(high);
-    });
-    finiteExtraPrices.forEach((price) => {
-      lows.push(price);
-      highs.push(price);
-    });
-    return { lows, highs };
-  };
-
-  let collected = collect(true);
-  if (!collected.lows.length || !collected.highs.length) {
-    collected = collect(false);
-  }
-  if (!collected.lows.length || !collected.highs.length) return null;
-
-  const low = Math.min(...collected.lows);
-  const high = Math.max(...collected.highs);
-  if (!Number.isFinite(low) || !Number.isFinite(high)) return null;
-  const span = high - low;
-  const pad = span > 0 ? span * 0.05 : Math.max(1, Math.abs(high || low) * 0.0005);
-  return [low - pad, high + pad];
-}
-
-function chartHasVisibleCandles(chartEl, candles = []) {
-  if (!Array.isArray(candles) || candles.length === 0) return true;
-  if (!chartEl || !chartEl.querySelector('.main-svg')) return false;
-  const fullDataHasCandles = Array.isArray(chartEl._fullData)
-    && chartEl._fullData.some((trace) => (
-      trace
-      && trace.type === 'candlestick'
-      && trace.visible !== false
-      && Array.isArray(trace.x)
-      && trace.x.length > 0
-    ));
-  if (fullDataHasCandles) return true;
-  return chartEl.querySelectorAll('.candlesticklayer path, .ohlclayer path, .trace.candlestick path').length > 0;
-}
-
-function buildFallbackChartLayout(layout, candles, visibleRange) {
-  const fallbackLayout = JSON.parse(JSON.stringify(layout || {}));
-  Object.keys(fallbackLayout).forEach((key) => {
-    if (key.indexOf('xaxis') === 0 && fallbackLayout[key]) {
-      fallbackLayout[key].rangebreaks = [];
-    }
-  });
-
-  const safeRange = getVisibleRangeForLoadedWindow({ candles }, visibleRange || {});
-  if (safeRange && safeRange.from && safeRange.to) {
-    fallbackLayout.xaxis = {
-      ...(fallbackLayout.xaxis || {}),
-      range: [safeRange.from, safeRange.to],
-    };
-  }
-
-  const priceRange = getFiniteCandlePriceRange(candles, safeRange || visibleRange);
-  if (priceRange) {
-    fallbackLayout.yaxis = {
-      ...(fallbackLayout.yaxis || {}),
-      range: priceRange,
-    };
-  }
-
-  return fallbackLayout;
-}
-
 function renderSingleBacktestChart(chartData, backtestResult, overrideMeta=null, fallbackTradeEvents=[], renderOptions={}) {
   const chartEl = document.getElementById('btChart');
   const metaEl = document.getElementById('btChartMeta');
   const warningEl = document.getElementById('btChartWarning');
   if (!chartEl) return;
 
-  if (!chartData || !window.Plotly) {
-    const emptyMessage = !window.Plotly
-      ? 'Plotly failed to load'
+  const chartLibReady = Boolean(window.LightweightCharts && window.BacktestLwChart);
+  if (!chartData || !chartLibReady) {
+    const emptyMessage = !chartLibReady
+      ? 'Chart library failed to load'
       : ((overrideMeta && overrideMeta.noChartMessage) || 'No chart data returned for this backtest');
     resetSingleBacktestChart(emptyMessage, fallbackTradeEvents);
     renderCandleDiagnosticsPanel(backtestResult && backtestResult.candleDiagnostics, chartData);
@@ -9177,27 +8898,15 @@ function renderSingleBacktestChart(chartData, backtestResult, overrideMeta=null,
     resetBacktestWindowedChartState();
   }
 
-  if (!isWindowedChart && window.Plotly && chartEl._fullLayout) {
-    try { Plotly.purge(chartEl); } catch (error) {}
-  }
-  if (!isWindowedChart) chartEl.innerHTML = '';
   chartEl.dataset.hasChartWarning = '';
   const utils = getBacktestPageUtils();
   const fullBacktestTradeEvents = Array.isArray(chartData.tradeEvents) && chartData.tradeEvents.length > 0
     ? chartData.tradeEvents.slice()
     : fallbackTradeEvents.slice();
-  const renderModel = utils.buildChartRenderModel
-    ? utils.buildChartRenderModel(chartData, fullBacktestTradeEvents, {
-      selectedTradeId: selectedBacktestTradeId,
-      maxCandles: 1800,
-      maxPanelPoints: 2200,
-      maxTradeMarkers: 450,
-      visibleRange: requestedVisibleRange,
-    })
-    : { chartData, tradeEvents: fullBacktestTradeEvents, meta: { mode: 'raw' } };
-  const renderChartData = renderModel.chartData || chartData;
-  const chartTradeEvents = Array.isArray(renderModel.tradeEvents) ? renderModel.tradeEvents : fullBacktestTradeEvents;
-  const renderMeta = renderModel.meta || {};
+  // The canvas chart draws every loaded raw candle and every trade, so no display
+  // aggregation or marker capping is needed any more.
+  const renderChartData = chartData;
+  const renderMeta = { mode: 'raw' };
   const warningParts = [];
   if (backtestResult && backtestResult.parameterPresetResolution && backtestResult.parameterPresetResolution.fallbackUsed) {
     warningParts.push('Optimized preset was requested, but no matching optimizer result was found. This run used Default parameters.');
@@ -9213,7 +8922,7 @@ function renderSingleBacktestChart(chartData, backtestResult, overrideMeta=null,
   }
   if (chartData.windowing && chartData.windowing.enabled) {
     if (getCachedFullWindowedChartData(chartData)) {
-      warningParts.push('Complete raw candle history is loaded in this browser session. Pan and zoom use the local cache; the chart switches to raw candles when the visible range is small enough.');
+      warningParts.push('Complete raw candle history is loaded in this browser session. Pan and zoom run locally on every raw candle.');
     } else {
       warningParts.push('Preparing the complete raw candle history for this chart. Chart controls are briefly disabled so the view cannot jump while data is loading.');
     }
@@ -9265,273 +8974,46 @@ function renderSingleBacktestChart(chartData, backtestResult, overrideMeta=null,
   renderSingleBacktestTradeEvents(backtestChartEvents);
   renderSingleBacktestTradeDetail(selectedTrade);
 
-  const panels = Array.isArray(renderChartData.panels) ? renderChartData.panels : [];
-  const panelCount = panels.length;
-  const domains = computePanelDomains(panelCount || 1);
-  const traces = [];
   const candles = renderChartData.candles || [];
-  const snapTradeTime = utils.buildCandleTimeSnapper
-    ? utils.buildCandleTimeSnapper(candles)
-    : ((time) => ({ time, originalTime: time, snapped: false, candleIndex: null, distanceMs: null }));
-  const useGpuScatter = utils.shouldUseGpuScatter
-    ? utils.shouldUseGpuScatter(renderChartData, chartTradeEvents)
-    : false;
-  const rangebreaks = utils.buildChartRangebreaks
-    ? utils.buildChartRangebreaks(renderChartData)
-    : [];
+  if (!candles.length) {
+    resetSingleBacktestChart((overrideMeta && overrideMeta.noChartMessage) || 'No candles returned for this backtest', fullBacktestTradeEvents);
+    return;
+  }
+  const chartKey = getWindowedBacktestChartCacheKey(chartData)
+    || [chartData.symbol, chartData.strategy, chartData.effectiveTimeframe,
+      chartData.period && chartData.period.start, chartData.period && chartData.period.end,
+      (backtestResult && (backtestResult._id || backtestResult.id)) || ''].join('|');
   const visibleRange = renderChartData.defaultVisibleRange && renderChartData.defaultVisibleRange.from && renderChartData.defaultVisibleRange.to
     ? renderChartData.defaultVisibleRange
-    : getChartCandleRange(candles);
-  const priceAxisRange = getFiniteCandlePriceRange(candles, visibleRange);
-  if (isWindowedChart) {
-    backtestWindowedChartState.renderMode = renderMeta.mode || null;
-    backtestWindowedChartState.renderRange = renderMeta.renderRange || getChartCandleRange(candles);
-  }
+    : (requestedVisibleRange || getChartCandleRange(candles));
 
-  panels.forEach((panel, panelIndex) => {
-    const xaxis = getPlotlyAxisName('x', panelIndex);
-    const yaxis = getPlotlyAxisName('y', panelIndex);
-    if (panelIndex === 0) {
-      traces.push({
-        type: 'candlestick',
-        name: 'Candles',
-        x: candles.map((candle) => candle.time),
-        open: candles.map((candle) => candle.open),
-        high: candles.map((candle) => candle.high),
-        low: candles.map((candle) => candle.low),
-        close: candles.map((candle) => candle.close),
-        xaxis,
-        yaxis,
-        increasing: { line: { color: '#10b981' }, fillcolor: '#10b981' },
-        decreasing: { line: { color: '#ef4444' }, fillcolor: '#ef4444' },
-        hoverlabel: { namelength: -1 },
-      });
-
-      const buyEntries = chartTradeEvents.filter((trade) => trade.direction === 'BUY' && trade.entryTime);
-      const sellEntries = chartTradeEvents.filter((trade) => trade.direction === 'SELL' && trade.entryTime);
-      const exits = chartTradeEvents.filter((trade) => trade.exitTime);
-
-      const tradePaths = utils.buildTradePathSegments
-        ? utils.buildTradePathSegments(chartTradeEvents, snapTradeTime)
-        : { x: [], y: [], customdata: [], text: [] };
-      if (tradePaths.x.length > 0) {
-        traces.push({
-          type: 'scatter',
-          mode: 'lines',
-          name: 'Entry -> Exit',
-          x: tradePaths.x,
-          y: tradePaths.y,
-          xaxis,
-          yaxis,
-          line: { color: 'rgba(226,232,240,0.55)', width: 1.2, dash: 'dot' },
-          customdata: tradePaths.customdata,
-          text: tradePaths.text,
-          hovertemplate: '%{text}<extra></extra>',
-          connectgaps: false,
-          showlegend: true,
-        });
-      }
-
-      const markerTrace = (name, rows, symbol, color, stage) => {
-        const points = rows.map((trade) => {
-          const point = utils.buildTradeMarkerPoint
-            ? utils.buildTradeMarkerPoint(trade, stage, snapTradeTime)
-            : {
-              x: stage === 'entry' ? trade.entryTime : trade.exitTime,
-              y: stage === 'entry' ? trade.entryPrice : trade.exitPrice,
-              snapped: false,
-            };
-          return { trade, point };
-        }).filter((item) => item.point.x && Number.isFinite(Number(item.point.y)));
-
-        return {
-          type: 'scatter',
-          mode: 'markers',
-          name,
-          x: points.map((item) => item.point.x),
-          y: points.map((item) => Number(item.point.y)),
-          xaxis,
-          yaxis,
-          marker: {
-            symbol,
-            size: 10,
-            color,
-            line: { width: 1, color: '#0f172a' },
-          },
-          customdata: points.map((item) => [String(item.trade.tradeId)]),
-          text: points.map((item) => buildMarkerHoverWithPlotTime(item.trade, stage, item.point)),
-          hovertemplate: '%{text}<extra></extra>',
-        };
-      };
-
-      if (buyEntries.length > 0) traces.push(markerTrace('Buy Entry', buyEntries, 'triangle-up', '#10b981', 'entry'));
-      if (sellEntries.length > 0) traces.push(markerTrace('Sell Entry', sellEntries, 'triangle-down', '#ef4444', 'entry'));
-      if (exits.length > 0) traces.push(markerTrace('Exit', exits, 'diamond', '#e2e8f0', 'exit'));
-    }
-
-    (panel.series || []).forEach((series) => {
-      traces.push(buildPanelTrace(panel, series, panelIndex, { useGpuScatter }));
+  try {
+    BacktestLwChart.render(chartEl, {
+      key: chartKey,
+      candles,
+      trades: fullBacktestTradeEvents,
+      panels: renderChartData.panels,
+      visibleRange,
+      selectedTradeId: selectedBacktestTradeId,
+      onTradeClick: (tradeId) => selectBacktestTrade(tradeId),
+      onViewportChange: isWindowedChart
+        ? (range) => { if (range) rememberWindowedBacktestChartViewport(chartData, range); }
+        : null,
     });
-
-    (panel.referenceLines || []).forEach((value) => {
-      traces.push({
-        type: 'scatter',
-        mode: 'lines',
-        name: panel.title + ' ' + value,
-        x: (renderChartData.candles || []).map((candle) => candle.time),
-        y: (renderChartData.candles || []).map(() => value),
-        xaxis,
-        yaxis,
-        line: { color: 'rgba(148,163,184,0.45)', width: 1, dash: 'dot' },
-        hoverinfo: 'skip',
-        showlegend: false,
-      });
-    });
-  });
-
-  const layout = {
-    margin: { l: 56, r: 18, t: 10, b: 30 },
-    paper_bgcolor: '#0a0e17',
-    plot_bgcolor: '#0a0e17',
-    font: { color: '#e2e8f0' },
-    showlegend: true,
-    legend: { orientation: 'h', y: 1.05, x: 0 },
-    hovermode: 'x unified',
-    hoversubplots: 'axis',
-    hoverdistance: 100,
-    spikedistance: -1,
-    dragmode: 'pan',
-    uirevision: isWindowedChart ? 'backtest-window-' + backtestWindowedChartState.cacheKey : undefined,
-  };
-
-  panels.forEach((panel, panelIndex) => {
-    const axisKey = panelIndex === 0 ? '' : String(panelIndex + 1);
-    layout['xaxis' + axisKey] = {
-      domain: [0, 1],
-      anchor: 'y' + axisKey,
-      showticklabels: panelIndex === panels.length - 1,
-      showgrid: true,
-      gridcolor: '#1f2937',
-      rangeslider: { visible: false },
-      matches: panelIndex === 0 ? undefined : 'x',
-      tickfont: { color: '#94a3b8' },
-      showspikes: true,
-      spikemode: 'across',
-      spikesnap: 'cursor',
-      spikedash: 'dot',
-      spikethickness: 1,
-      spikecolor: 'rgba(226,232,240,0.35)',
-      rangebreaks,
-    };
-    layout['yaxis' + axisKey] = {
-      domain: [domains[panelIndex].from, domains[panelIndex].to],
-      showgrid: true,
-      gridcolor: '#1f2937',
-      zeroline: false,
-      tickfont: { color: '#94a3b8' },
-      title: { text: panel.title, font: { size: 11, color: '#94a3b8' } },
-    };
-    if (panel.referenceLines && panel.referenceLines.length > 0) {
-      layout['yaxis' + axisKey].range = [0, 100];
-    }
-    if (panelIndex === 0 && priceAxisRange) {
-      layout['yaxis' + axisKey].range = priceAxisRange;
-    }
-  });
-
-  if (visibleRange && visibleRange.from && visibleRange.to) {
-    layout.xaxis = {
-      ...(layout.xaxis || {}),
-      range: [visibleRange.from, visibleRange.to],
-    };
-  }
-
-  if (typeof chartEl.removeAllListeners === 'function') {
-    chartEl.removeAllListeners('plotly_click');
-    chartEl.removeAllListeners('plotly_relayout');
-  }
-
-  const bindChartInteractions = () => {
-    chartEl.on('plotly_click', (event) => {
-      const firstPoint = event && event.points && event.points[0];
-      const tradeId = firstPoint && firstPoint.customdata && firstPoint.customdata[0];
-      if (tradeId) {
-        selectBacktestTrade(tradeId);
-      }
-    });
-    if (isWindowedChart) {
-      chartEl.on('plotly_relayout', (event) => {
-        if (backtestWindowedChartState.suppressRelayout) return;
-        const cachedChartData = getCachedFullWindowedChartData(chartData);
-        if (event && event['xaxis.autorange'] && cachedChartData) {
-          const fullRange = rememberWindowedBacktestChartViewport(cachedChartData, getFullWindowedChartRange(cachedChartData))
-            || getFullWindowedChartRange(cachedChartData);
-          scheduleCachedWindowedBacktestChartRender(
-            cachedChartData,
-            backtestResult,
-            overrideMeta,
-            fallbackTradeEvents,
-            fullRange,
-            true
-          );
-          return;
-        }
-        const range = extractRelayoutXRange(event);
-        if (!range) return;
-        const visibleRange = rememberWindowedBacktestChartViewport(cachedChartData || chartData, range) || range;
-        if (cachedChartData) {
-          scheduleCachedWindowedBacktestChartRender(
-            cachedChartData,
-            backtestResult,
-            overrideMeta,
-            fallbackTradeEvents,
-            visibleRange
-          );
-          return;
-        }
-        if (backtestWindowedChartState.preloadState === 'loading') return;
-        scheduleWindowedBacktestChartLoad(
-          chartData,
-          backtestResult,
-          overrideMeta,
-          fallbackTradeEvents,
-          visibleRange.from,
-          visibleRange.to
-        );
-      });
-    }
-  };
-
-  const finalizeChartRender = () => {
-    bindChartInteractions();
-    if (isWindowedChart
-      && !getCachedFullWindowedChartData(chartData)
-      && backtestWindowedChartState.preloadState === 'idle') {
-      preloadFullWindowedBacktestChart(chartData, backtestResult, overrideMeta, fallbackTradeEvents);
-    }
-  };
-
-  const renderConfig = {
-    responsive: true,
-    displaylogo: false,
-    modeBarButtonsToRemove: ['lasso2d', 'select2d', 'autoScale2d'],
-    scrollZoom: true,
-  };
-
-  return Plotly.react(chartEl, traces, layout, renderConfig).then(() => {
-    if (!chartHasVisibleCandles(chartEl, candles)) {
-      appendBacktestChartWarning('Primary chart render produced no visible candles, so the chart was redrawn with a safe raw-candle range.');
-      const fallbackLayout = buildFallbackChartLayout(layout, candles, visibleRange);
-      return Plotly.react(chartEl, traces, fallbackLayout, renderConfig).then(() => {
-        finalizeChartRender();
-      });
-    }
-    finalizeChartRender();
-  }).catch((error) => {
+  } catch (error) {
     const message = error && error.message ? error.message : 'Unknown chart render error';
+    BacktestLwChart.destroy();
     chartEl.innerHTML = '<div class="bt-chart-empty">Chart render failed: ' + escapeHtml(message) + '</div>';
     appendBacktestChartWarning('Chart render failed: ' + message, 'error');
-  });
+    return Promise.resolve();
+  }
+
+  if (isWindowedChart
+    && !getCachedFullWindowedChartData(chartData)
+    && backtestWindowedChartState.preloadState === 'idle') {
+    preloadFullWindowedBacktestChart(chartData, backtestResult, overrideMeta, fallbackTradeEvents);
+  }
+  return Promise.resolve();
 }
 
 function ensureEquityCurveHover(canvas) {

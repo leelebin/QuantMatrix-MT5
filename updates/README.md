@@ -47,7 +47,10 @@
 | 1 | `fix-paper-close-reconciliation.bat` | 修日志刷屏「Close reconciliation pending: BROKER_ENTRY_VOLUME_ANCHOR_UNAVAILABLE」（每 15 分钟约 180 次）。原因：12-02 模拟盘 3 笔 US30 SELL 的止损/止盈价没按品种小数位取整（如 51357.30032579708），券商存成 51357.3，系统认为"保护价不一致"，开仓 1 秒后就自动平掉（亏 0.33 / 0.33 / 0.43 美元）；本地却仍记为持仓，而且平仓记账要求的"入场手数凭证"名字对不上，所以每次同步都失败。修改：① 开单前把止损止盈按券商价格精度取整（模拟盘和实盘都改了，否则实盘每笔单也会被立刻平掉）；② 模拟盘自己的入场成交记录可以作为平仓记账凭证，这 3 笔重启后会自动记为已平仓；③ 11-30 卡在"待对账"的 XAGUSD 单（订单 123107176）也是同一原因，重启后会自动重新核对；④ 同一笔单对不上账时，状态显示为"待对账"，日志每小时最多 1 行并写明是哪一笔。bat 先跑相关测试，再重新启动。代码备份 `backups\paper-close-recon-20261203\` | 已运行（12-03 19:36 由 Claude 用下面的自动版远程执行，测试 58 个全部通过并已重启）|
 | — | `run-fix-unattended.bat` | 第 1 步的无人值守版：自动停掉占用 5000 端口的旧程序、跑测试、重启，不需要按键；记录写到 `logs\fix-20261203-run.log` | 已运行 |
 | — | `restore-paper-close-fix.bat` | 撤销第 1 步的代码修改（把 7 个文件放回原样） | 仅需要时用 |
+| 2 | `apply-backtest-speed-and-chart.bat` | 回测提速 + 回测 K 线图换新。① US30 区间剥头皮策略回测约快 6 倍（1 年 5 分钟线单遍 24.5 秒 → 3.9 秒，三种成本场景合计约 80 秒 → 约 15 秒）：策略原来每根 K 线都重新解析同一套参数并整份深拷贝，现在每套参数只解析一次；逐笔交易和权益曲线与改动前完全一致（哈希比对）。② 回测图表从 Plotly（SVG，最多 1800 根，拖动后整图重画）换成 TradingView Lightweight Charts 5.2.1（canvas），一次画全部原始 K 线（1 年约 7 万根），拖动缩放在本地完成；进出场标记画在成交价上，点标记可选中交易；没有 K 线的时段（周末、休市）自动收起。bat 先跑相关测试再重启。代码备份 `backups\backtest-speed-20261203\` | 待运行 |
+| — | `restore-backtest-speed-and-chart.bat` | 撤销第 2 步（放回 `public\index.html` 和 US30 策略文件） | 仅需要时用 |
 
 说明：
 - 第 1 步重启后要在首页重新按一次 Start Paper Trading，平仓同步才会运行。
 - 改动的文件：`src\utils\brokerSettlementContract.js`、`src\services\paperTradingService.js`、`tradeExecutor.js`、`mt5Service.js`、`riskAccountingJournal.js`、`positionCloseCoordinator.js`、`mt5_bridge.py`；新增测试 `tests\paper-close-entry-anchor-20261203.test.js`。
+- 第 2 步改动的文件：`src\symbolCustom\logics\Us30ProbabilityRangeScalperV1.js`、`public\index.html`；新增 `public\js\backtestLwChart.js`、`public\vendor\lightweight-charts-5.2.1.standalone.production.js`、测试 `tests\backtest-lw-chart.test.js`、`tests\us30-probability-range-scalper-parameter-cache.test.js`。重启后浏览器按一次 Ctrl+F5。
